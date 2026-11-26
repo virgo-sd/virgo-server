@@ -1255,7 +1255,8 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS alliance_chat_settings (alliance_id INTEGER PRIMARY KEY REFERENCES alliances(id) ON DELETE CASCADE, chat_enabled BOOLEAN NOT NULL DEFAULT true, muted_until TIMESTAMPTZ);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS alliance_chat_mutes (alliance_id INTEGER NOT NULL REFERENCES alliances(id) ON DELETE CASCADE, commander_id INTEGER NOT NULL, until TIMESTAMPTZ NOT NULL, by_commander_id INTEGER, PRIMARY KEY (alliance_id, commander_id));`);
         await pool.query(`CREATE TABLE IF NOT EXISTS report_context_log (id SERIAL PRIMARY KEY, report_id INTEGER, admin_commander_id INTEGER, alliance_id INTEGER, row_id INTEGER, lines INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
-        await pool.query(`ALTER TABLE player_reports ADD COLUMN IF NOT EXISTS context_ref TEXT NOT NULL DEFAULT '';`);   // NEU 07.11.2026 (§51): gewaehlte Sprache je Konto (gilt auf jedem Geraet)
+        // FIX 26.11.2026 (Datenbank-Umzug): player_reports wird erst weiter unten angelegt. Auf einer LEEREN Datenbank brach der gesamte Start hier ab ("relation player_reports does not exist"). Jetzt tolerant; die Spalte wird nach dem Anlegen der Tabelle (siehe unten) nochmal sicher ergaenzt.
+        await pool.query(`ALTER TABLE player_reports ADD COLUMN IF NOT EXISTS context_ref TEXT NOT NULL DEFAULT '';`).catch(() => {});   // NEU 07.11.2026 (§51): Verweis auf die gemeldete Chat-Zeile
 
         // -------------------------------------------------------
         // NEU (13.09.): Virgo-Shop-Artikelkatalog. Bewusst in Postgres,
@@ -1616,6 +1617,7 @@ async function initDatabase() {
         await pool.query(`ALTER TABLE player_reports ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new';`);
         await pool.query(`ALTER TABLE player_reports ADD COLUMN IF NOT EXISTS context TEXT NOT NULL DEFAULT '';`);
         await pool.query(`ALTER TABLE player_reports ADD COLUMN IF NOT EXISTS handled_at TIMESTAMPTZ;`);
+        await pool.query(`ALTER TABLE player_reports ADD COLUMN IF NOT EXISTS context_ref TEXT NOT NULL DEFAULT '';`);   // FIX 26.11.2026: hier existiert die Tabelle sicher (siehe oben)
         await pool.query(`UPDATE player_reports SET status = 'done' WHERE status = 'new' AND created_at < TIMESTAMPTZ '2026-11-01 00:00:00+00';`);   // Altmeldungen vor dem neuen System gelten als erledigt (laufen nicht ins Fenster)
         await pool.query(`CREATE TABLE IF NOT EXISTS player_blocks (
             blocker_commander_id INTEGER NOT NULL, blocked_commander_id INTEGER NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
