@@ -133,10 +133,11 @@ const PLAYFAB_BASE_URL  = `https://${PLAYFAB_TITLE_ID}.playfabapi.com`;
 //
 // Render-Umgebungsvariablen:
 //   AUTH_MODE    off     = komplett aus (Notausschalter)
-//                log     = beobachten, nur ins Log schreiben, blockiert NICHTS (Standard)
-//                enforce = die in AUTH_ENFORCE genannten Gruppen wirklich erzwingen
-//   AUTH_ENFORCE Kommagetrennte Gruppen, z.B. "admin" oder "admin,player".
-//                Leer = nichts wird erzwungen, auch nicht bei AUTH_MODE=enforce.
+//                log     = beobachten, nur ins Log schreiben, blockiert NICHTS
+//                enforce = die in AUTH_ENFORCE genannten Gruppen wirklich erzwingen (STANDARD seit 27.11.2026, SR-023)
+//   AUTH_ENFORCE Kommagetrennte Gruppen, z.B. "admin" oder "admin,player". STANDARD seit 27.11.2026 (SR-023): "admin,player".
+//                Ist die Variable gesetzt, aber leer, wird nichts erzwungen, auch nicht bei AUTH_MODE=enforce.
+//                Nicht gesetzt (z.B. neuer Render-Dienst) = Standard "admin,player" (sicher voreingestellt).
 //
 // Gruppen (siehe AUTH_POLICY): public, keyed, internal = keine Ticket-Pruefung;
 // player = gueltiges Ticket + Identitaets-Angaben muessen zum Ticket passen;
@@ -144,8 +145,10 @@ const PLAYFAB_BASE_URL  = `https://${PLAYFAB_TITLE_ID}.playfabapi.com`;
 // Neue Endpunkte fallen automatisch in 'player' (sicher als Standard).
 // Es werden keine Tickets und keine Klartext-Personendaten geloggt.
 // -------------------------------------------------------
-const AUTH_MODE = (process.env.AUTH_MODE || 'log').toLowerCase();
-const AUTH_ENFORCE_GROUPS = (process.env.AUTH_ENFORCE || '')
+// SR-023 (27.11.2026): SICHER VORAUSGESTELLT. Fehlen die Render-Variablen, wird trotzdem erzwungen (frueher: nur beobachten).
+// Produktion setzt beide Werte ausdruecklich (AUTH_MODE=enforce, AUTH_ENFORCE=admin,player): dort aendert sich nichts.
+const AUTH_MODE = (process.env.AUTH_MODE || 'enforce').toLowerCase();
+const AUTH_ENFORCE_GROUPS = (process.env.AUTH_ENFORCE !== undefined ? process.env.AUTH_ENFORCE : 'admin,player')
     .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 const AUTH_TICKET_TTL_MS    = 5 * 60 * 1000;
 const AUTH_COMMANDER_TTL_MS = 10 * 60 * 1000;
@@ -500,6 +503,13 @@ app.use(async (req, res, next) => {
         .json({ success: false, error: problem.reason === 'SESSION-ERSETZT' ? 'Dein Konto wurde auf einem anderen Gerät angemeldet.' : 'Nicht autorisiert.', code: problem.reason });
 });
 console.log(`[Auth] Modus: ${AUTH_MODE}, erzwungene Gruppen: ${AUTH_ENFORCE_GROUPS.length ? AUTH_ENFORCE_GROUPS.join(',') : '(keine)'}`);
+// SR-023 (27.11.2026): laute Warnung, falls die Identitaetspruefung nicht voll erzwungen wird (z.B. Variable versehentlich geloescht/veraendert).
+if (AUTH_MODE !== 'enforce' || !AUTH_ENFORCE_GROUPS.includes('player') || !AUTH_ENFORCE_GROUPS.includes('admin')) {
+    console.warn('[Auth][WARNUNG] ############################################################');
+    console.warn(`[Auth][WARNUNG] Identitaetspruefung ist NICHT voll erzwungen (Modus ${AUTH_MODE}, Gruppen ${AUTH_ENFORCE_GROUPS.length ? AUTH_ENFORCE_GROUPS.join(',') : '(keine)'}).`);
+    console.warn('[Auth][WARNUNG] Sollwert fuer Produktion: AUTH_MODE=enforce und AUTH_ENFORCE=admin,player. Render-Variablen pruefen!');
+    console.warn('[Auth][WARNUNG] ############################################################');
+}
 
 // #####################################################################
 // §02b  SICHERHEITS-HELFER (NEU 07.10.2026, Sicherheitsrunde)
@@ -2043,6 +2053,9 @@ app.get('/attackTrace/:fleetId', async (req, res) => {
 app.get('/attackTraces/recent', async (req, res) => {
     const commanderId = parseInt(req.query.commanderId, 10);
     if (!commanderId) return res.status(400).json({ success: false, error: 'commanderId erforderlich' });
+    // SR-023 (27.11.2026): Identitaet NUR aus dem Ticket, unabhaengig von AUTH_MODE/AUTH_ENFORCE - nur die eigenen Akten.
+    const caller = await requireCaller(req, res, { commanderId });
+    if (!caller) return;
     const limit = Math.min(parseInt(req.query.limit) || 20, 100);
     const traces = await getRecentAttackTraces(commanderId, limit);
     res.json({ success: true, traces });
@@ -2476,6 +2489,9 @@ app.get('/alliances/:id/internal', async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const commanderId = parseInt(req.query.commanderId, 10);
     if (!id || !commanderId) return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
+    // SR-023 (27.11.2026): Identitaet NUR aus dem Ticket, unabhaengig von AUTH_MODE/AUTH_ENFORCE - die Mitgliedschaft gilt fuer den bewiesenen Commander.
+    const caller = await requireCaller(req, res, { commanderId });
+    if (!caller) return;
     try {
         const m = await pool.query(
             'SELECT 1 FROM alliance_members WHERE alliance_id = $1 AND commander_id = $2', [id, commanderId]);
@@ -4480,6 +4496,9 @@ app.post('/supportMessage', async (req, res) => {
 });
 
 app.get('/supportMessages', async (req, res) => {
+    // 27.11.2026 (SR-023) ABGESCHALTET: Das Spiel ruft diese Route nicht mehr auf (Support-Postfach seit §47 ueber /admin/support mit eigenem
+    // ADMIN_KEY, Betriebswerkzeug betrieb.js). Offen haette sie das ganze Postfach ausgeliefert, falls die zentrale Identitaetspruefung je nicht erzwingt.
+    return res.status(410).json({ success: false, error: 'Nicht mehr verfuegbar.' });
     const requesterCommanderId = parseInt(req.query.requesterCommanderId, 10);
     if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
         return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen Support-Nachrichten einsehen.' });
