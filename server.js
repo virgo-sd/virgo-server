@@ -794,6 +794,20 @@ async function requireCaller(req, res, claimed = {}) {
     return caller;
 }
 
+// SR-027 (28.11.2026, Sicherheits-Chat): Admin-Funktionen pruefen die Identitaet IMMER aus dem Ticket - unabhaengig von AUTH_MODE/AUTH_ENFORCE der
+// zentralen Wache und nicht nur an der vom Spiel mitgeschickten Nummer (die jeder faelschen koennte). claimedId = die mitgeschickte Commander-ID
+// (falls vorhanden): sie muss zum Ticket passen. Antwortet bei Fehlern selbst (401/403) und gibt dann null zurueck.
+async function requireAdminCaller(req, res, claimedId) {
+    const noClaim = claimedId === undefined || claimedId === null || claimedId === '';
+    const caller = await requireCaller(req, res, noClaim ? {} : { commanderId: claimedId });
+    if (!caller) return null;
+    if (!ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) {
+        res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+        return null;
+    }
+    return caller;
+}
+
 // Anzeigename + (geprueftes) Koordinatenfeld eines angemeldeten Spielers. Der Name kommt aus unserer Highscore-Tabelle
 // (vom Server geschrieben), nicht aus dem Body; die Koordinate wird nur uebernommen, wenn sie dem Spieler laut
 // oeffentlichen Systemdaten wirklich gehoert (sonst null -> es gehen keine Mails dorthin).
@@ -2191,14 +2205,13 @@ app.get('/announcements', async (req, res) => {
 app.post('/announcements', async (req, res) => {
     const { senderCommanderId, senderName, senderAvatarIndex, text } = req.body;
 
-    if (!ADMIN_COMMANDER_IDS.includes(senderCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur TheVirgoDominion darf hier posten.' });
+    if (!(await requireAdminCaller(req, res, senderCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!text || !text.trim())
         return res.status(400).json({ success: false, error: 'Kein Text' });
 
     try {
         const result = await pool.query(
-            'INSERT INTO announcements (sender_commander_id, sender_name, sender_avatar_index, text) VALUES ($1, $2, $3, $4) RETURNING *',
+            'INSERT INTO announcements(sender_commander_id, sender_name, sender_avatar_index, text) VALUES ($1, $2, $3, $4) RETURNING *',
             [senderCommanderId, senderName || 'TheVirgoDominion', senderAvatarIndex || 0, text.trim()]
         );
         res.json({ success: true, announcement: result.rows[0] });
@@ -2212,8 +2225,7 @@ app.put('/announcements/:id/done', async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const { requesterCommanderId, isDone } = req.body;
 
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur TheVirgoDominion darf das Häkchen ändern.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!id) return res.status(400).json({ success: false, error: 'Ungueltige ID' });
 
     try {
@@ -2252,8 +2264,7 @@ app.get('/virgodom-messages', async (req, res) => {
 app.post('/virgodom-messages', async (req, res) => {
     const { senderCommanderId, senderName, senderAvatarIndex, text } = req.body;
 
-    if (!ADMIN_COMMANDER_IDS.includes(senderCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur TheVirgoDominion darf hier posten.' });
+    if (!(await requireAdminCaller(req, res, senderCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!text || !text.trim())
         return res.status(400).json({ success: false, error: 'Kein Text' });
 
@@ -3319,8 +3330,7 @@ async function getAllianceByDisplayId(displayId) {
 
 app.put('/alliances/admin/:displayId/rename', async (req, res) => {
     const { requesterCommanderId, newName } = req.body;
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!newName || newName.length < 6 || newName.length > 30)
         return res.status(400).json({ success: false, error: 'Name muss 6-30 Zeichen haben' });
 
@@ -3338,8 +3348,7 @@ app.put('/alliances/admin/:displayId/rename', async (req, res) => {
 
 app.put('/alliances/admin/:displayId/retag', async (req, res) => {
     const { requesterCommanderId, newTag } = req.body;
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!newTag || newTag.length < 3 || newTag.length > 6)
         return res.status(400).json({ success: false, error: 'Tag muss 3-6 Zeichen haben' });
 
@@ -3361,8 +3370,7 @@ app.put('/alliances/admin/:displayId/retag', async (req, res) => {
 
 app.put('/alliances/admin/:displayId/redescribe', async (req, res) => {
     const { requesterCommanderId, newDescription } = req.body;
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if ((newDescription || '').length > ALLIANCE_DESCRIPTION_MAX)
         return res.status(400).json({ success: false, error: `Beschreibung zu lang (max. ${ALLIANCE_DESCRIPTION_MAX} Zeichen)` });
 
@@ -3382,8 +3390,7 @@ app.put('/alliances/admin/:displayId/redescribe', async (req, res) => {
 // dieselbe "Allianz verlassen"-Mail wie beim normalen Austritt.
 app.post('/alliances/admin/:displayId/kick-everyone', async (req, res) => {
     const { requesterCommanderId } = req.body;
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
 
     try {
         const alliance = await getAllianceByDisplayId(req.params.displayId);
@@ -3413,8 +3420,7 @@ app.post('/alliances/admin/:displayId/kick-everyone', async (req, res) => {
 // Mitgliedschaften werden per ON DELETE CASCADE automatisch mit entfernt.
 app.delete('/alliances/admin/:displayId', async (req, res) => {
     const { requesterCommanderId } = req.body;
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
 
     try {
         const alliance = await getAllianceByDisplayId(req.params.displayId);
@@ -4363,8 +4369,7 @@ app.post('/report-player', async (req, res) => {
 app.post('/admin/giveAccountResource', async (req, res) => {
     const { requesterCommanderId, targetCommanderId, ressIndex, amount } = req.body;
 
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!targetCommanderId || ressIndex == null || ressIndex < 0 || ressIndex > 4 || !amount)
         return res.status(400).json({ success: false, error: 'Fehlende oder ungültige Parameter (ressIndex muss 0-4 sein, entspricht Ress06-Ress10)' });
 
@@ -4438,8 +4443,7 @@ app.put('/legal-texts/:key', async (req, res) => {
     const { requesterCommanderId, content } = req.body;
     const key = req.params.key;
 
-    if (!ADMIN_COMMANDER_IDS.includes(requesterCommanderId))
-        return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen Rechtstexte ändern.' });
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;   // SR-027: Admin aus dem Ticket
     if (!key || typeof content !== 'string')
         return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
 
@@ -11908,7 +11912,8 @@ async function inventoryResolveTarget(term) {
 }
 
 app.post('/admin/inventory/grant', async (req, res) => {
-    const itemId   = req.body && typeof req.body.itemId === 'string' ? req.body.itemId : '';
+    if (!(await requireAdminCaller(req, res))) return;   // SR-027: eigene Admin-Pruefung aus dem Ticket (vorher nur die zentrale Wache)
+    const itemId  = req.body && typeof req.body.itemId === 'string' ? req.body.itemId : '';
     const quantity = marketStrictInt(req.body && req.body.quantity);
     const term     = req.body && (req.body.targetPlayFabId || req.body.targetCommanderId);
     try {
