@@ -694,8 +694,19 @@ async function sendSupportEmail(subject, text) {
 }
 
 // WORTFILTER-START (erzeugt von Tools/Wortfilter/wortfilter.js - NICHT von Hand aendern)
-var WF_STRONG = ["arschloch","wichser","hurensohn","hurenkind","schlampe","schwuchtel","untermensch","vergewaltig","kinderficker","kinderporno","hakenkreuz","siegheil","heilhitler","adolfhitler","judensau","nigger","niggah","faggot","motherfucker","cocksucker","bastard","fotze","orospu","yarrak","sikeyim","pimmel","wixxer","spasti","behinderter","mongoloid","kanake"];
+var WF_STRONG = ["arschloch","wichser","hurensohn","hurenkind","schlampe","schwuchtel","untermensch","vergewaltig","kinderficker","kinderporno","hakenkreuz","siegheil","heilhitler","adolfhitler","judensau","nigger","niggah","faggot","motherfucker","cocksucker","bastard","fotze","orospu","yarrak","sikeyim","pimmel","wixxer","spasti","behinderter","mongoloid","kanake","hitler","scheiss","fucker","fucking","wichsen","pisser","rapist"];
 var WF_WORDS = ["nazi","nazis","neger","fick","ficken","fickt","ficker","hure","huren","nutte","sex","porn","porno","fuck","fucker","fucking","shit","bitch","cunt","dick","cock","pussy","anal","penis","vagina","arsch","scheiss","spast","amk","aq","hitler","isis","rape","rapist","whore","slut","retard","pedo","paedo","pisser","wixer","wichsen","schwul","tranny"];
+var WF_AFFIX = ["sex","porn","nazi","fuck","fick","shit","bitch","whore","slut","cunt","pussy","hitler","hure","nutte","neger"];
+var WF_AFFIX_OK = ["sexta","sextant","sexagesim","sussex","essex","middlesex","unisex","nazir","nazim","fickle","shiitake","sexton","huren"];
+function wfAffixHit(t) {   // t = geglaettetes Einzelwort; Treffer, wenn ein Begriff am Anfang/Ende steht und das Wort nicht auf der Ausnahmeliste ist
+    var k;
+    for (k = 0; k < WF_AFFIX_OK.length; k++) if (t.indexOf(wfCollapse(WF_AFFIX_OK[k])) >= 0) return null;
+    for (k = 0; k < WF_AFFIX.length; k++) {
+        var a = wfCollapse(WF_AFFIX[k]);
+        if (t.length > a.length && (t.indexOf(a) === 0 || t.lastIndexOf(a) === t.length - a.length)) return WF_AFFIX[k];
+    }
+    return null;
+}
 function wfCollapse(s) { return s.replace(/(.)\1+/g, '$1'); }
 function wfNormalize(text, oneAs) {
     var map = { '0': 'o', '1': oneAs, '3': 'e', '4': 'a', '5': 's', '7': 't', '@': 'a', '$': 's', '!': 'i', '|': 'i', '+': 't' };
@@ -705,7 +716,7 @@ function wfNormalize(text, oneAs) {
 // Gibt den gefundenen Begriff zurueck oder null
 function wordFilterHit(text) {
     if (!text) return null;
-    var variants = ['i', 'l'];   // die Ziffer 1 kann i oder l bedeuten
+    var variants = ['i', 'l', ''];   // die Ziffer 1 kann i oder l bedeuten - oder nur eine angehaengte Zahl sein ("Hitler1")
     for (var v = 0; v < variants.length; v++) {
         var norm = wfNormalize(text, variants[v]);
         var squashed = wfCollapse(norm.replace(/[^a-z]/g, ''));
@@ -716,6 +727,9 @@ function wordFilterHit(text) {
             if (!tokens[i]) continue;
             var t = wfCollapse(tokens[i]);
             for (var j = 0; j < WF_WORDS.length; j++) if (t === wfCollapse(WF_WORDS[j])) return WF_WORDS[j];
+            var tt = t.replace(/^x+|x+$/g, '');   // Rahmen wie "xXNaziXx"
+            if (tt && tt !== t) { for (var j2 = 0; j2 < WF_WORDS.length; j2++) if (tt === wfCollapse(WF_WORDS[j2])) return WF_WORDS[j2]; }
+            var af = wfAffixHit(t) || (tt ? wfAffixHit(tt) : null); if (af) return af;
         }
     }
     return null;
