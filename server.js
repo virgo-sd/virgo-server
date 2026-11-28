@@ -427,8 +427,13 @@ async function authCheckClaims(req, playFabId, group) {
             return { reason: 'PLAYFABID-ABWEICHUNG', detail: `Feld ${field}` };
     }
 
+    // SR-024 (28.11.2026): Bei POST /alliances/:id/chat-admin/mute steht im Body "commanderId" fuer das ZIEL (das stummzuschaltende Mitglied),
+    // nicht fuer den Anrufer. Die Wache wuerde den Gruender sonst mit COMMANDERID-ABWEICHUNG abweisen. Die Rechte prueft der Handler selbst
+    // (requireCaller = Ticket, allianceCanModerate = Gruender dieser Allianz oder Admin, Ziel muss Mitglied sein). Nur DIESES Feld auf DIESER Route.
+    const targetIdRoute = req.method === 'POST' && /^\/alliances\/\d+\/chat-admin\/mute$/.test(req.path || '');
     let actual;
     for (const field of AUTH_COMMANDERID_FIELDS) {
+        if (targetIdRoute && field === 'commanderId') continue;
         const claimed = claimedValue(field);
         if (claimed === undefined || claimed === null || claimed === '') continue;
         if (actual === undefined) actual = await authCommanderIdFor(playFabId);
