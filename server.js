@@ -15684,6 +15684,29 @@ app.post('/account/password-link', async (req, res) => {
     }
 });
 
+// SR-028 (28.11.2026, Sicherheits-Chat): "Bestaetigungsmail erneut senden". PlayFabs Regel "VerifyUpdatedEmail" startet NUR, wenn sich die Kontakt-Adresse AENDERT
+// (Test 28.11.: gleiche Adresse nochmal setzen = keine Mail, obwohl das Spiel "verschickt" meldet). Dieser Weg schickt die Vorlage direkt (Server-API SendEmailFromTemplate).
+// Ruht, bis die Render-Variable EMAIL_VERIFY_TEMPLATE_ID (ID der PlayFab-E-Mail-Vorlage "Email Verification") gesetzt ist; ohne sie ehrliche Antwort 503 NICHT-EINGERICHTET.
+// Der Client (EmailVerificationPopup.ResendClicked) muss diese Route aufrufen - das ist eine Unity-Aenderung (siehe Vault Bau-Protokoll).
+app.post('/account/resend-verification', async (req, res) => {
+    const caller = await requireCaller(req, res);
+    if (!caller) return;
+    if (rateLimited('resendver|' + caller.playFabId, 4, 3600000)) return res.status(429).json({ success: false, error: 'Du hast die Mail schon mehrmals angefordert. Bitte versuche es in einer Stunde wieder.' });
+    const templateId = String(process.env.EMAIL_VERIFY_TEMPLATE_ID || '').trim();
+    if (!templateId) return res.status(503).json({ success: false, code: 'NICHT-EINGERICHTET', error: 'Das erneute Senden ist gerade nicht möglich. Bitte ändere stattdessen die Adresse oder schreib uns über den Support.' });
+    try {
+        const s = await emailStateOf(caller.playFabId);
+        if (s.state === 'none') return res.status(409).json({ success: false, error: 'Es ist noch keine E-Mail-Adresse eingetragen.' });
+        if (s.state === 'verified') return res.json({ success: true, state: 'verified', sentTo: maskMail(s.email) });
+        await playfabServer('/Server/SendEmailFromTemplate', { PlayFabId: caller.playFabId, EmailTemplateId: templateId });
+        res.json({ success: true, state: 'pending', sentTo: maskMail(s.email) });
+    } catch (error) {
+        const d = error && error.response && error.response.data;
+        console.error('[ResendVerification] Fehler:', (d && d.error) || error.message);
+        res.status(500).json({ success: false, error: 'Das hat leider nicht geklappt. Bitte versuche es später erneut.' });
+    }
+});
+
 // #####################################################################
 // §21  SERVERSTART (app.listen)
 // #####################################################################
