@@ -2374,7 +2374,10 @@ function sanitizeRichText(raw) {
     let s = String(raw == null ? '' : raw).replace(/\r\n?/g, '\n');
     // Steuer-/Zero-Width-/Bidi-Zeichen raus (bleiben: \n und \t)
     s = s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '');
-    s = s.replace(/<\/?[a-zA-Z][^<>]*>/g, (tag) => {
+    // SR-025 (28.11.2026, Sicherheits-Chat): Die Bereinigung laeuft in einer SCHLEIFE (siehe unten). Ein einziger Durchgang liess verschachtelte
+    // Tags durch ("<ma<x>rk=#ff0>" wurde nach dem Entfernen von "<x>" zu einem gueltigen, verbotenen "<mark=#ff0>").
+    const richTagRe = /<\/?[a-zA-Z][^<>]*>/g;
+    const richTagMap = (tag) => {
         const inner = tag.slice(1, -1).trim();
         let m;
         if ((m = /^(\/?)(b|i|u|s)$/i.exec(inner))) return `<${m[1]}${m[2].toLowerCase()}>`;
@@ -2386,7 +2389,15 @@ function sanitizeRichText(raw) {
         }
         if ((m = /^align\s*=\s*"?(left|center|right)"?$/i.exec(inner))) return `<align=${m[1].toLowerCase()}>`;
         return ''; // alles andere: entfernen
-    });
+    };
+    // Wiederholen, bis sich nichts mehr aendert (erlaubte Tags werden auf sich selbst abgebildet, der Text ist dann stabil).
+    for (let pass = 0; pass < 8; pass++) {
+        const next = s.replace(richTagRe, richTagMap);
+        if (next === s) break;
+        s = next;
+    }
+    // Sicherheitsnetz: Ist der Text nach 8 Durchgaengen noch nicht stabil (absichtlich extrem tief verschachtelt), alle Spitzklammern entfernen.
+    if (s.replace(richTagRe, richTagMap) !== s) s = s.replace(/[<>]/g, '');
     s = s.replace(/\n{4,}/g, '\n\n\n');                 // hoechstens 2 Leerzeilen am Stueck
     s = s.split('\n').slice(0, 60).join('\n');         // hoechstens 60 Zeilen
     return s;
