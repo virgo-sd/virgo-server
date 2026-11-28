@@ -570,12 +570,21 @@ const RATE_RULES = [
 ];
 app.use((req, res, next) => {
     if (req.method === 'OPTIONS' || req.path === '/serverTick') return next();
-    const who = req.auth && req.auth.playFabId ? 'p:' + req.auth.playFabId : 'anon';
-    let blocked = rateLimited(`general|${who}`, who === 'anon' ? 600 : 900, 60000);
+    // SR-029 (28.11.2026): Nicht angemeldete Anfragen teilen sich NICHT mehr einen Zaehler (sonst konnte einer alle aussperren). Jetzt: ein Zaehler je
+    // IP (nur im Arbeitsspeicher, hoechstens 1 Minute, wird nie gespeichert) + eine hohe Gesamtgrenze 'anon' als Notbremse gegen Massenfluten.
+    const loggedIn = !!(req.auth && req.auth.playFabId);
+    const who = loggedIn ? 'p:' + req.auth.playFabId : 'anon';
+    let blocked = false;
+    if (!loggedIn) {
+        blocked = rateLimited('general|anon', 6000, 60000) ||
+                  (rateBuckets.size < 100000 && rateLimited('general|ip:' + gateClientIp(req), 600, 60000));
+    } else {
+        blocked = rateLimited(`general|${who}`, 900, 60000);
+    }
     if (!blocked) {
         for (const [method, pattern, name, limit, windowMs] of RATE_RULES) {
             if ((method === '*' || method === req.method) && pattern.test(req.path)) {
-                blocked = rateLimited(`${name}|${who}`, limit, windowMs);
+                blocked = rateLimited(`${name}|${loggedIn ? who : 'ip:' + gateClientIp(req)}`, limit, windowMs);
                 break;
             }
         }
