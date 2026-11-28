@@ -9104,6 +9104,10 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             summary.publicChatDeleted = pubRows2.rowCount;
             if (typeof pubCache !== 'undefined') pubCache.clear();
             await client.query('DELETE FROM alliance_chat_mutes WHERE commander_id = $1', [commanderId]);
+            // SR-032 (28.11.2026): Die KI-Begruessung ("Name (ID n)") steht im Globalen Chat und in agi_messages; Name+ID des geloeschten Spielers dort durch den Platzhalter ersetzen
+            const agiRe = '([ ,]|^)[^,]*\\(ID ' + String(Number(commanderId)) + '\\)';
+            await client.query("UPDATE agi_messages SET text_de = regexp_replace(text_de, $1, '\\1' || $2), text_en = regexp_replace(text_en, $1, '\\1' || $2) WHERE kind = 'welcome' AND (text_de ~ $1 OR text_en ~ $1)", [agiRe, DELETED_COMMANDER_NAME]);
+            await client.query("UPDATE public_chat SET text = regexp_replace(text, $1, '\\1' || $2), text_en = regexp_replace(text_en, $1, '\\1' || $2) WHERE kind = 'agi' AND (text ~ $1 OR text_en ~ $1)", [agiRe, DELETED_COMMANDER_NAME]);
         }
 
         const highscore = await client.query(
@@ -15349,6 +15353,7 @@ app.get('/account/export', async (req, res) => {
             tagesaufgaben_ereignisse: await part('SELECT * FROM daily_events WHERE commander_id = $1 ORDER BY created_at DESC', [id], 300),
             planeten:                await part('SELECT * FROM planet_registry WHERE owner_commander_id = $1', [id]),
             oeffentliche_chats:      await part('SELECT id, channel, text, kind, created_at FROM public_chat WHERE sender_commander_id = $1 ORDER BY id DESC', [id], 2000),
+            allianz_chat:            await part('SELECT id, alliance_id, text, kind, created_at FROM alliance_chat WHERE sender_commander_id = $1 ORDER BY id DESC', [id], 2000),   // SR-032 (28.11.2026): Allianz-Chat gehoert in die Auskunft (Art. 15)
             private_nachrichten:     await part('SELECT id, sender_id, recipient_id, text, kind, created_at FROM dm_messages WHERE sender_id = $1 OR recipient_id = $1 ORDER BY id DESC', [id], 2000),
             geschenkkisten:          await part('SELECT * FROM giftbox_claims WHERE playfab_id = $1', [pf]),
             geraete_angemeldet_bleiben: await part('SELECT created_at, last_used_at, expires_at FROM remember_tokens WHERE playfab_id = $1 ORDER BY created_at DESC', [pf], 20)
@@ -15371,7 +15376,7 @@ app.get('/account/export', async (req, res) => {
             highscore: 'Rangliste (Punkte)', beziehungen: 'Beziehungen zu anderen Spielern', allianz_mitgliedschaft: 'Allianz-Mitgliedschaft',
             allianz_bewerbungen: 'Allianz-Bewerbungen', allianzkasse_buchungen: 'Buchungen in der Allianzkasse', handel_angebote: 'Handelsangebote',
             transporte: 'Transporte', stationierte_flotten: 'Stationierte Flotten', kaempfe_uebersicht: 'Kämpfe (Übersicht)', piratenangriffe: 'Piratenangriffe',
-            erfolge: 'Erfolge', tagesaufgaben_abgeholt: 'Abgeholte Tagesaufgaben', tagesaufgaben_ereignisse: 'Tagesaufgaben-Ereignisse', planeten: 'Planeten', private_nachrichten: 'Private Nachrichten', oeffentliche_chats: 'Zeilen in Global-/Handels-/Event-Chat',
+            erfolge: 'Erfolge', tagesaufgaben_abgeholt: 'Abgeholte Tagesaufgaben', tagesaufgaben_ereignisse: 'Tagesaufgaben-Ereignisse', planeten: 'Planeten', private_nachrichten: 'Private Nachrichten', oeffentliche_chats: 'Zeilen in Global-/Handels-/Event-Chat', allianz_chat: 'Zeilen im Allianz-Chat',
             geschenkkisten: 'Geschenkkisten', geraete_angemeldet_bleiben: 'Geräte mit "Angemeldet bleiben"'
         };
         const lines = ['DEINE GESPEICHERTEN DATEN', 'Stand: ' + out.erstellt_am.replace('T', ' ').slice(0, 16) + ' UTC', '',
