@@ -15364,10 +15364,18 @@ app.get('/account/export', async (req, res) => {
             if (r && r.Data && r.Data.commander_data) spielstand = JSON.parse(r.Data.commander_data.Value);
         } catch (e) { spielstand = { hinweis: 'nicht lesbar' }; }
         if (spielstand && JSON.stringify(spielstand).length > 1500000) { spielstand.inbox = '(Postfach wegen der Größe weggelassen - auf Anfrage per E-Mail)'; }
+        // SR-020 (29.11.2026): Auskunft nennt auch E-Mail-Adresse samt Bestaetigungs-Status und die Zustimmung zu Spielregeln/AGB (Version, Zeitpunkt, Weg) - Art. 15 DSGVO
+        let emailInfo = { hinweis: 'nicht lesbar' };
+        try { const es = await emailStateOf(pf); emailInfo = { status: es.state, adresse: es.email }; } catch (e) { /* bleibt "nicht lesbar" */ }
+        let agbInfo = { hinweis: 'nicht lesbar' };
+        try {
+            const ar = await playfabServer('/Server/GetUserData', { PlayFabId: pf, Keys: ['legal_acceptance'] });
+            agbInfo = (ar && ar.Data && ar.Data.legal_acceptance) ? JSON.parse(ar.Data.legal_acceptance.Value) : { hinweis: 'keine Zustimmung gespeichert' };
+        } catch (e) { /* bleibt "nicht lesbar" */ }
         const out = {
             erstellt_am: new Date().toISOString(),
             hinweis: 'Kopie deiner bei uns gespeicherten Daten. Daten anderer Spieler (z. B. Kampfbericht-Inhalte) sind nicht enthalten. Fragen: virgo.space.dominion@gmail.com',
-            konto: { playFabId: pf, commanderId: id },
+            konto: { playFabId: pf, commanderId: id, email: emailInfo, zustimmung_spielregeln_agb: agbInfo },
             datenbank: postgres,
             spielstand
         };
@@ -15380,7 +15388,10 @@ app.get('/account/export', async (req, res) => {
             geschenkkisten: 'Geschenkkisten', geraete_angemeldet_bleiben: 'Geräte mit "Angemeldet bleiben"'
         };
         const lines = ['DEINE GESPEICHERTEN DATEN', 'Stand: ' + out.erstellt_am.replace('T', ' ').slice(0, 16) + ' UTC', '',
-            'Commander-ID: ' + id, 'Spielername: ' + ((spielstand && spielstand.visibleName) || '(unbekannt)'), '', 'EINTRÄGE JE BEREICH'];
+            'Commander-ID: ' + id, 'Spielername: ' + ((spielstand && spielstand.visibleName) || '(unbekannt)'),
+            'E-Mail-Adresse: ' + (emailInfo.adresse ? emailInfo.adresse + ' (' + (emailInfo.status === 'verified' ? 'bestätigt' : 'nicht bestätigt') + ')' : (emailInfo.status === 'none' ? 'keine eingetragen' : 'nicht lesbar')),
+            'Zustimmung Spielregeln und AGB: ' + (agbInfo.version ? 'Version ' + agbInfo.version + (agbInfo.acceptedAtUtc ? ', am ' + String(agbInfo.acceptedAtUtc).replace('T', ' ').slice(0, 16) + ' UTC' : '') + (agbInfo.via === 'register' ? ' (bei der Registrierung)' : '') : (agbInfo.hinweis || 'unbekannt')),
+            '', 'EINTRÄGE JE BEREICH'];
         for (const k of Object.keys(labels)) {
             const v = postgres[k];
             lines.push('  ' + labels[k] + ': ' + (Array.isArray(v) ? v.length : 'nicht lesbar'));
