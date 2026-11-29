@@ -9105,7 +9105,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             if (typeof pubCache !== 'undefined') pubCache.clear();
             await client.query('DELETE FROM alliance_chat_mutes WHERE commander_id = $1', [commanderId]);
             // SR-032 (28.11.2026): Die KI-Begruessung ("Name (ID n)") steht im Globalen Chat und in agi_messages; Name+ID des geloeschten Spielers dort durch den Platzhalter ersetzen
-            const agiRe = '([ ,]|^)[^,]*\\(ID ' + String(Number(commanderId)) + '\\)';
+            const agiRe = '(, |^)[^,]*\\(ID ' + String(Number(commanderId)) + '\\)';
             await client.query("UPDATE agi_messages SET text_de = regexp_replace(text_de, $1, '\\1' || $2), text_en = regexp_replace(text_en, $1, '\\1' || $2) WHERE kind = 'welcome' AND (text_de ~ $1 OR text_en ~ $1)", [agiRe, DELETED_COMMANDER_NAME]);
             await client.query("UPDATE public_chat SET text = regexp_replace(text, $1, '\\1' || $2), text_en = regexp_replace(text_en, $1, '\\1' || $2) WHERE kind = 'agi' AND (text ~ $1 OR text_en ~ $1)", [agiRe, DELETED_COMMANDER_NAME]);
         }
