@@ -1764,6 +1764,12 @@ async function initDatabase() {
             coord TEXT NOT NULL DEFAULT '', points INTEGER NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_pve_points_log_commander ON pve_points_log (commander_id, created_at DESC);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_pve_points_log_alliance ON pve_points_log (alliance_id);`);
+        // NEU 02.12.2026 (§64 Bauprüfung Stufe A, T4): Ledger der zuletzt vom SERVER bestaetigten Gebaeudestufen je Planet + Protokoll auffaelliger Aenderungen (nur Protokoll)
+        await pool.query(`CREATE TABLE IF NOT EXISTS building_ledger (
+            coord TEXT PRIMARY KEY, commander_id INTEGER NOT NULL, levels JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS integrity_log (
+            id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_integrity_log_commander ON integrity_log (commander_id, id DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS npc_raids (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL, sector_id INTEGER NOT NULL, won BOOLEAN NOT NULL DEFAULT false,
             loot_total BIGINT NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, day_key TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
@@ -6334,7 +6340,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -6786,6 +6792,89 @@ function produceWithFinishedBuilds(planet, commander, coord, elapsedSeconds, now
     return { planet: p, finished, applied };
 }
 
+// #####################################################################
+// §64  BAUPRUEFUNG STUFE A (NEU 02.12.2026, T4) - NUR PROTOKOLL, ändert nichts am Spiel
+//      Der Client schreibt Gebaeudestufen selbst (UpdateUserData). Der Tick merkt sich deshalb je Planet die zuletzt vom SERVER bestaetigten Stufen
+//      (building_ledger) und vergleicht beim naechsten Tick, was der Client dazwischen geschrieben hat. Auffaelliges kommt in integrity_log
+//      (Admin: "#bau" im Spieler-Info-Feld). Es wird NICHTS zurueckgesetzt (das waere Stufe B, siehe Vault-Plan).
+//      Pruefungen: Stufe gesunken / Sprung (mehrere Stufen in einem Tick-Abstand) / Stufe ueber dem Maximum / gesperrtes Gebaeude / Voraussetzung bei Erstbau nicht erfuellt.
+//      Zahlen in BUILD_GUARD. Reine Rechnung: buildGuardCompare (testbar), Speichern: buildGuardRecord.
+// #####################################################################
+const BUILD_GUARD = { maxLevel: 18, jumpTotal: 8, jumpOne: 2, jumpOneMinLevel: 6, lockedBuildings: [10, 11], shipyard: 5, lab: 6, treasury: 12,
+    shipyardNeedsHq: 3, shipyardNeedsMines: 3, labNeedsHq: 5, treasuryNeedsHq: 7, findingsPerPlanet: 8 };
+
+// oldLv = zuletzt bestaetigte Stufen, newLv = vom Client geschriebene Stufen (gelesen im Tick). Gibt eine Liste { kind, idx, from, to, text }.
+function buildGuardCompare(oldLv, newLv) {
+    const out = [];
+    if (!Array.isArray(oldLv) || !Array.isArray(newLv)) return out;   // kein Vergleich moeglich
+    const o = oldLv, n = newLv;
+    const len = Math.max(o.length, n.length);
+    let totalUp = 0;
+    const at = (a, i) => Math.max(0, Number(a[i]) || 0);
+    for (let i = 0; i < len; i++) {
+        const from = at(o, i), to = at(n, i);
+        if (to > BUILD_GUARD.maxLevel) out.push({ kind: 'above_max', idx: i, from, to, text: 'Stufe ' + to + ' liegt ueber dem Maximum ' + BUILD_GUARD.maxLevel });
+        if (to < from) { out.push({ kind: 'level_down', idx: i, from, to, text: 'Stufe gesunken von ' + from + ' auf ' + to }); continue; }
+        if (to === from) continue;
+        totalUp += to - from;
+        if (to - from >= BUILD_GUARD.jumpOne && to >= BUILD_GUARD.jumpOneMinLevel) out.push({ kind: 'jump', idx: i, from, to, text: '+' + (to - from) + ' Stufen in einem Tick-Abstand (' + from + ' -> ' + to + ')' });
+        if (BUILD_GUARD.lockedBuildings.includes(i)) out.push({ kind: 'locked', idx: i, from, to, text: 'gesperrtes Gebaeude (Alpha) wurde gebaut' });
+        if (from === 0) {                                  // Voraussetzungen nur beim ERSTBAU pruefen (aeltere Konten duerfen Altlasten haben)
+            const hq = at(n, 0);
+            const mines = [1, 2, 3, 4].every(k => at(n, k) >= BUILD_GUARD.shipyardNeedsMines);
+            if (i === BUILD_GUARD.shipyard && (hq < BUILD_GUARD.shipyardNeedsHq || !mines)) out.push({ kind: 'req', idx: i, from, to, text: 'Werft ohne Voraussetzung (Kommandozentrale ' + BUILD_GUARD.shipyardNeedsHq + ' und Minen ' + BUILD_GUARD.shipyardNeedsMines + ')' });
+            if (i === BUILD_GUARD.lab && hq < BUILD_GUARD.labNeedsHq) out.push({ kind: 'req', idx: i, from, to, text: 'Labor ohne Kommandozentrale ' + BUILD_GUARD.labNeedsHq });
+            if (i === BUILD_GUARD.treasury && hq < BUILD_GUARD.treasuryNeedsHq) out.push({ kind: 'req', idx: i, from, to, text: 'Schatzkammer ohne Kommandozentrale ' + BUILD_GUARD.treasuryNeedsHq });
+        }
+    }
+    if (totalUp >= BUILD_GUARD.jumpTotal) out.push({ kind: 'jump_total', idx: -1, from: 0, to: totalUp, text: 'insgesamt +' + totalUp + ' Stufen auf einem Planeten in einem Tick-Abstand' });
+    return out.slice(0, BUILD_GUARD.findingsPerPlanet);
+}
+
+// Nach dem Schreiben des Planeten im Tick: Ledger vergleichen (Befunde protokollieren) und auf die bestaetigten Stufen setzen.
+// readLevels = was der Client geschrieben hatte, finalLevels = was der Tick gespeichert hat (inkl. serverseitig abgeschlossener Bauten).
+async function buildGuardRecord(commanderId, coord, readLevels, finalLevels, now) {
+    try {
+        if (!Array.isArray(finalLevels)) return [];
+        const row = await pool.query('SELECT commander_id, levels FROM building_ledger WHERE coord = $1', [String(coord)]);
+        let findings = [];
+        const prev = row.rows[0];
+        if (prev && Number(prev.commander_id) === Number(commanderId)) {
+            findings = buildGuardCompare(typeof prev.levels === 'string' ? JSON.parse(prev.levels) : prev.levels, readLevels);
+            for (const fd of findings)
+                await pool.query('INSERT INTO integrity_log (commander_id, coord, kind, detail, created_at) VALUES ($1, $2, $3, $4, $5)',
+                    [Number(commanderId), String(coord), fd.kind, JSON.stringify({ idx: fd.idx, from: fd.from, to: fd.to, text: fd.text }), now]);
+        }
+        // Erste Beobachtung oder anderer Besitzer (Kolonisation/Invasion): nur Grundstand setzen, nichts pruefen
+        await pool.query(
+            `INSERT INTO building_ledger (coord, commander_id, levels, updated_at) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (coord) DO UPDATE SET commander_id = EXCLUDED.commander_id, levels = EXCLUDED.levels, updated_at = EXCLUDED.updated_at`,
+            [String(coord), Number(commanderId), JSON.stringify(finalLevels.map(v => Math.max(0, Number(v) || 0))), now]);
+        return findings;
+    } catch (e) {
+        console.error('[Bauprüfung] Fehler:', e.message);
+        return [];
+    }
+}
+
+const BUILD_GUARD_NAMES = ['Kommandozentrale', 'Energie', 'H2-Speicher', 'Metall', 'Werkzeuge', 'Werft', 'Labor', '', '', '', 'Schild', 'Orbitale Verteidigung', 'Schatzkammer'];
+// Admin: #bau (letzte Befunde) | #bau <Commander-ID> (Befunde dieses Spielers)
+async function buildBuildGuardAdminReport(raw) {
+    const t = raw.split(/\s+/).slice(1);
+    const id = t[0] && /^\d+$/.test(t[0]) ? Number(t[0]) : null;
+    const r = id
+        ? await pool.query('SELECT commander_id, coord, kind, detail, created_at FROM integrity_log WHERE commander_id = $1 ORDER BY id DESC LIMIT 40', [id])
+        : await pool.query('SELECT commander_id, coord, kind, detail, created_at FROM integrity_log ORDER BY id DESC LIMIT 40');
+    const led = await pool.query('SELECT COUNT(*)::int AS n FROM building_ledger');
+    const head = 'Bauprüfung Stufe A (nur Protokoll, es wird nichts zurückgesetzt). Ledger: ' + led.rows[0].n + ' Planeten.\nBefehle: #bau | #bau <Commander-ID>\n';
+    if (r.rows.length === 0) return head + (id ? 'Commander ' + id + ': keine Befunde.' : 'Keine Befunde.');
+    return head + r.rows.map(x => {
+        const d = typeof x.detail === 'string' ? JSON.parse(x.detail) : (x.detail || {});
+        const name = d.idx >= 0 && BUILD_GUARD_NAMES[d.idx] ? ' (' + BUILD_GUARD_NAMES[d.idx] + ')' : '';
+        return formatTimestamp(new Date(x.created_at)) + '  ' + x.commander_id + '  ' + x.coord + '  ' + x.kind + name + ': ' + (d.text || '');
+    }).join('\n');
+}
+
 async function serverTickHandler(req, res) {
     if (!serverTickAuthorized(req))
         return res.status(401).json({ success: false, error: 'Nicht autorisiert.' });
@@ -6856,6 +6945,7 @@ async function serverTickHandler(req, res) {
                             const elapsedSeconds = Math.max(0, (now - lastTick) / 1000);
 
                             // NEU 02.12.2026: fertige Bauauftraege dieses Planeten werden hier abgeschlossen (siehe produceWithFinishedBuilds)
+                            const readLevels = Array.isArray(planet.buildings) ? planet.buildings.slice() : null;   // NEU 02.12.2026 (§64): was der Client geschrieben hat
                             const built = produceWithFinishedBuilds(planet, commander, coord, elapsedSeconds, now);
                             const updatedPlanet = built.planet;
                             updatedPlanet.lastProductionTickUtc = now.toISOString();
@@ -6865,6 +6955,8 @@ async function serverTickHandler(req, res) {
                                 Data: { [planetKey]: JSON.stringify(updatedPlanet) },
                                 Permission: 'Private'
                             });
+
+                            if (readLevels) await buildGuardRecord(commander.commanderId, coord, readLevels, updatedPlanet.buildings, now);   // NEU 02.12.2026 (§64): nur Protokoll
 
                             // Erst NACH dem erfolgreichen Schreiben des Planeten den Auftrag aus dem Commander nehmen (scheitert das Schreiben,
                             // bleibt der Auftrag stehen und wird im naechsten Tick erneut - dann ohne Wirkung - abgeschlossen).
@@ -9264,6 +9356,8 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM gift_share WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
             await client.query('DELETE FROM pirate_crate_loot WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
             await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
+            await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
+            await client.query('DELETE FROM integrity_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
             const dmRows = await client.query('DELETE FROM dm_messages WHERE sender_id = $1 OR recipient_id = $1', [commanderId]);   // NEU 07.11.2026 (§53): Privatnachrichten (gesendet und empfangen)
             summary.privateMessagesDeleted = dmRows.rowCount;
@@ -9523,6 +9617,10 @@ async function buildPlayerInspectionReport(rawQuery) {
     // NEU 04.10.2026: Inventar-Werkzeug (§28) — Befehle mit "#inv" am Anfang
     if (/^\s*#inv\b/i.test(String(rawQuery || '')))
         return await buildInventoryAdminReport(String(rawQuery).trim());
+
+    // NEU 02.12.2026: Bauprüfung-Protokoll (§64) — Befehle mit "#bau" am Anfang
+    if (/^\s*#bau\b/i.test(String(rawQuery || '')))
+        return await buildBuildGuardAdminReport(String(rawQuery).trim());
 
     // NEU 08.11.2026: Geschenk-Anteil-Werkzeug (§58) — Befehle mit "#gift" am Anfang
     if (/^\s*#gift\b/i.test(String(rawQuery || '')))
