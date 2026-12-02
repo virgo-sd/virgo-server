@@ -12177,12 +12177,9 @@ app.post('/inventory/use', async (req, res) => {
             let planet = null;
             if (needsPlanet) {
                 if (!commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
-                // NEU 02.12.2026 (T1 Kisten-Fairplay): Kisten mit Planeten-Inhalt (Rohstoffe, Schiffe) duerfen NUR auf dem Heimatplaneten geoeffnet werden.
-                // Sonst koennte man neben einem Feind eine Kolonie gruenden und dort ohne Wartezeit beliebig viele Schiffe/Rohstoffe oeffnen.
-                // Heimat = Server-Heimat (§57), sonst Hauptplanet, sonst erste Kolonie (gleiche Rueckfall-Regel wie bei Rueckgaben).
-                const homeCoord = marketReturnCoord(commander, await homeCoordOf(who.commanderId));
-                if (homeCoord !== target)
-                    return { status: 403, body: { success: false, error: 'Kisten können nur auf deinem Heimatplaneten geöffnet werden.' + (homeCoord ? ' (Heimat: ' + homeCoord + ')' : ''), homeCoord: homeCoord || '' } };   // LOCALIZE
+                // 02.12.2026: Die kurz eingebaute Regel "nur auf der Heimat oeffnen" wurde wieder ENTFERNT (Altan: war nicht gemeint).
+                // Gemeint ist das Kistenlager (T5): Kisten haben einen Ort (neue Kisten entstehen auf der Heimat), reisen per Container,
+                // sind raubbar und werden dort geoeffnet, wo sie liegen.
                 planet = planets[target];
                 if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
             }
