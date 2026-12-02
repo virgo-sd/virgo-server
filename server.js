@@ -8485,7 +8485,9 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         try {
             let pirateKills = 0;
             for (let i = 0; i < 10; i++) pirateKills += Math.max(0, (npcCtx.before[i] || 0) - (defenderAfterWarships[i] || 0));
-            const crateItem = await pirateCrateDecide(attackerCommander.commanderId, destCoord, pirateKills);
+            // GEAENDERT 02.12.2026 (T1): Abschlag je Posten (lootFactor) und "grau"-Pruefung (Kampfkraft Flotte gegen Posten vor dem Kampf)
+            const crateItem = await pirateCrateDecide(attackerCommander.commanderId, destCoord, pirateKills, undefined,
+                { factor: npcCtx.lootFactor, attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });
             if (crateItem) {
                 await pirateCrateRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, crateItem);
                 report.lootCrate = crateItem;
@@ -11586,15 +11588,26 @@ async function giftTransportLimits(playFabId, commander, commanderId, thisFleetI
 }
 
 // ---- Piraten-Kisten ----
-const PIRATE_CRATE_MIN_KILLS = 10, PIRATE_CRATE_DAILY_MAX = 2;
+// GEAENDERT 02.12.2026 (T1): Kiste bei JEDEM Sieg mit mindestens 1 zerstoertem Schiff (vorher 10). Deckel 10 je 24 h (vorher 2).
+// Abschlag je Stuetzpunkt: die Fall-Wahrscheinlichkeit ist der Beute-Faktor des Postens (1. Angriff 100 %, 2. 50 %, 3. 25 %, danach 10 % je 24 h; npcCtx.lootFactor).
+// Graue Ziele (eigene Flotte mindestens PIRATE_CRATE_GREY_RATIO mal so stark wie der Posten) geben keine Kiste. Alle Zahlen hier anpassbar.
+const PIRATE_CRATE_MIN_KILLS = 1, PIRATE_CRATE_DAILY_MAX = 10, PIRATE_CRATE_GREY_RATIO = 8;
 
-// Wuerfelt, ob (und welche) Kiste faellt. rng nur fuer Tests. Gibt den Inventar-Schluessel der HANDELBAREN Kleinen Kiste oder null.
-async function pirateCrateDecide(commanderId, coord, kills, rng) {
+// Wuerfelt, ob (und welche) Kiste faellt. Gibt den Inventar-Schluessel der HANDELBAREN Kleinen Kiste oder null.
+// opts (alle optional): factor = Beute-Faktor des Postens 0..1 (Standard 1), attackerPower/npcPower = Kampfkraft (fuer "grau"), roll = Zufall fuer den Faktor (nur Tests).
+// rng nur fuer Tests (Auswahl der Kiste).
+async function pirateCrateDecide(commanderId, coord, kills, rng, opts) {
     if (!(Number(kills) >= PIRATE_CRATE_MIN_KILLS)) return null;
+    const o = opts || {};
+    const attackerPower = Number(o.attackerPower) || 0, npcPower = Number(o.npcPower) || 0;
+    if (npcPower > 0 && attackerPower >= npcPower * PIRATE_CRATE_GREY_RATIO) return null;   // grau: harmloses Ziel
     const day = await pool.query("SELECT COUNT(*)::int AS n FROM pirate_crate_loot WHERE commander_id = $1 AND created_at > now() - interval '24 hours'", [Number(commanderId)]);
     if (day.rows[0].n >= PIRATE_CRATE_DAILY_MAX) return null;
-    const base = await pool.query("SELECT COUNT(*)::int AS n FROM pirate_crate_loot WHERE commander_id = $1 AND coord = $2 AND created_at > now() - interval '24 hours'", [Number(commanderId), String(coord)]);
-    if (base.rows[0].n >= 1) return null;
+    const factor = o.factor === undefined ? 1 : Math.max(0, Math.min(1, Number(o.factor)));
+    if (factor < 1) {
+        const roll = o.roll !== undefined ? Number(o.roll) : Math.random();
+        if (!(roll < factor)) return null;
+    }
     const r = typeof rng === 'function' ? rng() : Math.random();
     return 'crate_res_' + Math.min(4, Math.floor(r * 5)) + '_t';
 }
@@ -11961,6 +11974,12 @@ app.post('/inventory/use', async (req, res) => {
             let planet = null;
             if (needsPlanet) {
                 if (!commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
+                // NEU 02.12.2026 (T1 Kisten-Fairplay): Kisten mit Planeten-Inhalt (Rohstoffe, Schiffe) duerfen NUR auf dem Heimatplaneten geoeffnet werden.
+                // Sonst koennte man neben einem Feind eine Kolonie gruenden und dort ohne Wartezeit beliebig viele Schiffe/Rohstoffe oeffnen.
+                // Heimat = Server-Heimat (§57), sonst Hauptplanet, sonst erste Kolonie (gleiche Rueckfall-Regel wie bei Rueckgaben).
+                const homeCoord = marketReturnCoord(commander, await homeCoordOf(who.commanderId));
+                if (homeCoord !== target)
+                    return { status: 403, body: { success: false, error: 'Kisten können nur auf deinem Heimatplaneten geöffnet werden.' + (homeCoord ? ' (Heimat: ' + homeCoord + ')' : ''), homeCoord: homeCoord || '' } };   // LOCALIZE
                 planet = planets[target];
                 if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
             }
