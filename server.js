@@ -11342,7 +11342,7 @@ app.post('/market/create', async (req, res) => {
 
             if (isCrate) {
                 // Kisten kommen aus dem Inventar - NUR handelbare (_t); Geschenk-Kisten (ohne _t) sind nie im Handel
-                if (!(await marketInventoryRemove(who.playFabId, kind, index, amount, coord, await crateHomeFor(commander))))
+                if (!(await marketInventoryRemove(who.playFabId, kind, index, amount, crateEnforce() ? coord : '', await crateHomeFor(commander))))
                     return { status: 400, body: { success: false, error: 'Nicht genug handelbare Kisten auf dieser Kolonie.' } };   // LOCALIZE
             } else {
             if (marketHave(planet, kind, index) < amount)
@@ -12003,6 +12003,10 @@ function inventoryNeedsPlanet(def) {
 //      Heimatwechsel wird das auf die alte Heimat festgeschrieben (crateSettleForPlayer), damit der Wechsel keine Kisten mitnimmt.
 //      Gleicher Spieler-Lock wie bisher (withMarketLock). Weitere Schritte: Container-Transport, Raub, Plaetze/Lieferstau.
 // #####################################################################
+// Schalter: Wird "nur dort oeffnen/verkaufen, wo die Kiste liegt" erzwungen? Standard AUS, bis der Container-Transport (Schritt 2) live ist -
+// sonst kaeme niemand an seine Kisten auf anderen Kolonien. Orte werden trotzdem schon gefuehrt. Einschalten: Render-Variable CRATE_LOCATION_ENFORCE=true.
+function crateEnforce() { return process.env.CRATE_LOCATION_ENFORCE === 'true'; }
+
 function crateIsLocated(itemId) { const d = INVENTORY_ITEMS[itemId]; return !!d && inventoryNeedsPlanet(d); }
 
 function crateLocMap(inv) {
@@ -12323,7 +12327,7 @@ app.post('/inventory/use', async (req, res) => {
                 // erreicht man per Container-Transport). Die Regel "nur auf der Heimat" (kurz am 02.12.) gibt es nicht mehr.
                 home = await crateHomeFor(commander);
                 const here = crateAtCount(inv, itemId, target, home);
-                if (here < quantity)
+                if (crateEnforce() && here < quantity)
                     return { status: 400, body: { success: false, atPlanet: here, remaining: have,
                         error: here > 0 ? `Auf diesem Planeten liegen nur ${here} davon.` : 'Diese Kisten liegen nicht auf diesem Planeten. Transportiere sie mit einem Containerschiff hierher.' } };   // LOCALIZE
                 planet = planets[target];
@@ -12351,7 +12355,11 @@ app.post('/inventory/use', async (req, res) => {
             // 1) Kiste(n) aus dem Inventar entfernen ...
             const invBefore = JSON.parse(JSON.stringify(inv));   // fuer die Rueckbuchung (Bestand UND Orte)
             let remaining = have - quantity;
-            if (needsPlanet) { crateRemoveAt(inv, itemId, target, home, quantity); remaining = Number(inv.items[itemId]) || 0; }
+            if (needsPlanet) {
+                if (!crateRemoveAt(inv, itemId, target, home, quantity)) crateRemoveAt(inv, itemId, '', home, quantity);   // Schalter AUS: notfalls von irgendwo
+                crateNormalize(inv);
+                remaining = Number(inv.items[itemId]) || 0;
+            }
             else if (remaining > 0) inv.items[itemId] = remaining; else delete inv.items[itemId];
             await inventorySave(who.playFabId, inv);
 
