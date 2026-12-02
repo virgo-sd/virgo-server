@@ -4911,6 +4911,7 @@ app.post('/home/set', async (req, res) => {
         if (cur.rows.length && String(cur.rows[0].coord) === coord) return res.json({ success: true, coord, waitSeconds: cur.rows[0].wait, unchanged: true });
         if (cur.rows.length && cur.rows[0].wait > 0)
             return homeFail(res, 429, 'Die Heimat kann erst in ' + homeWaitText(cur.rows[0].wait) + ' gewechselt werden.', { waitSeconds: cur.rows[0].wait });
+        try { await crateSettleForPlayer(caller.playFabId, me); } catch (e) { console.error('[Kistenlager] Festschreiben vor Heimatwechsel fehlgeschlagen:', e.message); return homeFail(res, 500, 'Interner Serverfehler.'); }   // NEU 02.12.2026 (§65)
         await pool.query('INSERT INTO commander_home (commander_id, coord, changed_at) VALUES ($1, $2, now()) ON CONFLICT (commander_id) DO UPDATE SET coord = EXCLUDED.coord, changed_at = now()', [me, coord]);
         console.log('[Heimat] Commander ' + me + ' -> ' + coord);
         res.json({ success: true, coord, waitSeconds: HOME_CHANGE_HOURS * 3600 });
@@ -9070,8 +9071,8 @@ async function processReturn(playFabId, commander, fleet, log) {
     // NEU 08.11.2026 (§58): Piraten-Kiste kommt mit der Flotte an
     let crateLine = '';
     try {
-        const crate = await pirateCrateClaim(playFabId, fleet.fleetId);
-        if (crate) crateLine = ` Beute: 1x ${inventoryItemLabel(crate)} liegt in deinem Inventar.`;   // LOCALIZE
+        const crate = await pirateCrateClaim(playFabId, fleet.fleetId, fleet.destinationCoord);
+        if (crate) crateLine = ` Beute: 1x ${inventoryItemLabel(crate)} liegt auf ${fleet.destinationCoord}.`;   // LOCALIZE
     } catch (e) { console.error('[Piraten-Kiste] Rueckflug:', e.message); }
 
     await sendMail(commander, 'Flotte zurückgekehrt',
@@ -11062,15 +11063,14 @@ function marketRemove(planet, kind, index, amount) {
 }
 
 // NEU 08.11.2026: Kisten im Inventar bewegen (Aufrufer haelt den Spieler-Lock). Gibt false zurueck, wenn nicht genug da sind (nur beim Abziehen).
-async function marketInventoryAdd(playFabId, kind, index, amount) {
-    const inv = await inventoryLoad(playFabId), id = marketCrateItemId(kind, index);
-    inv.items[id] = Math.min(INVENTORY_MAX_STACK, (Number(inv.items[id]) || 0) + amount);
+async function marketInventoryAdd(playFabId, kind, index, amount, coord) {   // coord (NEU §65): Planet, auf dem die Kisten landen
+    const inv = crateNormalize(await inventoryLoad(playFabId)), id = marketCrateItemId(kind, index);
+    crateAddAt(inv, id, coord, amount);
     await inventorySave(playFabId, inv);
 }
-async function marketInventoryRemove(playFabId, kind, index, amount) {
-    const inv = await inventoryLoad(playFabId), id = marketCrateItemId(kind, index), have = Number(inv.items[id]) || 0;
-    if (have < amount) return false;
-    if (have - amount > 0) inv.items[id] = have - amount; else delete inv.items[id];
+async function marketInventoryRemove(playFabId, kind, index, amount, coord, home) {   // coord/home (NEU §65): Kisten nur von dem Planeten, auf dem sie liegen
+    const inv = crateNormalize(await inventoryLoad(playFabId)), id = marketCrateItemId(kind, index);
+    if (!crateRemoveAt(inv, id, coord, home, amount)) return false;
     await inventorySave(playFabId, inv);
     return true;
 }
@@ -11342,8 +11342,8 @@ app.post('/market/create', async (req, res) => {
 
             if (isCrate) {
                 // Kisten kommen aus dem Inventar - NUR handelbare (_t); Geschenk-Kisten (ohne _t) sind nie im Handel
-                if (!(await marketInventoryRemove(who.playFabId, kind, index, amount)))
-                    return { status: 400, body: { success: false, error: 'Nicht genug handelbare Kisten im Inventar.' } };
+                if (!(await marketInventoryRemove(who.playFabId, kind, index, amount, coord, await crateHomeFor(commander))))
+                    return { status: 400, body: { success: false, error: 'Nicht genug handelbare Kisten auf dieser Kolonie.' } };   // LOCALIZE
             } else {
             if (marketHave(planet, kind, index) < amount)
                 return { status: 400, body: { success: false, error: 'Nicht genug Vorrat auf diesem Planeten.' } };
@@ -11369,7 +11369,7 @@ app.post('/market/create', async (req, res) => {
             } catch (insertError) {
                 console.error('[Handel] create: Angebot anlegen fehlgeschlagen, buche Ware zurueck:', insertError.message);
                 try {
-                    if (isCrate) await marketInventoryAdd(who.playFabId, kind, index, amount);
+                    if (isCrate) await marketInventoryAdd(who.playFabId, kind, index, amount, coord);
                     else { marketAdd(planet, kind, index, amount); await marketSaveEntries(who.playFabId, { [marketPlanetKey(coord)]: planet }); }
                 } catch (refundError) {
                     console.error('[Handel] create: RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + amount + 'x ' + kind + ' ' + index + '):', refundError.message);
@@ -11512,7 +11512,7 @@ app.post('/market/cancel', async (req, res) => {
                 const player = await marketLoadPlayer(who.playFabId, []);
                 if (!player) { await revert(); return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } }; }
                 if (marketIsCrate(offer.item_kind)) {   // NEU 08.11.2026: Kisten gehen zurueck ins Inventar
-                    await marketInventoryAdd(who.playFabId, offer.item_kind, offer.resource_index, offer.amount);
+                    await marketInventoryAdd(who.playFabId, offer.item_kind, offer.resource_index, offer.amount, marketReturnCoord(player.commander, offer.seller_coord));
                     console.log(`[Handel] Angebot ${offerId} von Commander ${who.commanderId} zurueckgezogen (Kisten)`);
                     return { status: 200, body: { success: true, offerId, returned: { coord: '', kind: offer.item_kind, itemIndex: offer.resource_index, amount: offer.amount, inventory: true } } };
                 }
@@ -11583,7 +11583,7 @@ app.post('/market/deliver', async (req, res) => {
                 // Kisten: eigener Schritt mit eigener Rueckgabe - die Planeten sind schon gebucht und duerfen bei einem Inventar-Fehler NICHT noch einmal gebucht werden
                 for (const r of crateRows) {
                     try {
-                        await marketInventoryAdd(who.playFabId, r.item_kind, r.resource_index, r.amount);
+                        await marketInventoryAdd(who.playFabId, r.item_kind, r.resource_index, r.amount, marketReturnCoord(player.commander, r.buyer_coord));
                         out.push({ id: r.id, coord: '', inventory: true, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, sellerName: r.seller_name });
                     } catch (crateError) {
                         console.error('[Handel] deliver: Kisten-Gutschrift fehlgeschlagen (Angebot ' + r.id + '), bleibt offen:', crateError.message);
@@ -11680,7 +11680,7 @@ app.post('/market/claim', async (req, res) => {
                 if (Object.keys(entries).length > 0) await marketSaveEntries(who.playFabId, entries);
                 for (const r of crateReturns) {   // eigener Schritt: schlaegt er fehl, bleibt NUR dieses Angebot offen (die Planeten sind schon gebucht)
                     try {
-                        await marketInventoryAdd(who.playFabId, r.item_kind, r.resource_index, r.amount);
+                        await marketInventoryAdd(who.playFabId, r.item_kind, r.resource_index, r.amount, marketReturnCoord(commander, r.seller_coord));
                         returnsOut.push({ coord: '', inventory: true, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount });
                     } catch (crateError) {
                         console.error('[Handel] claim: Kisten-Rueckgabe fehlgeschlagen (Angebot ' + r.id + '), bleibt offen:', crateError.message);
@@ -11820,12 +11820,12 @@ async function pirateCrateRecord(commanderId, returnFleetId, coord, itemId) {
 }
 
 // Beim Landen der Rueckflug-Flotte: die Kiste ins Inventar legen (genau einmal). Gibt den Schluessel zurueck oder null.
-async function pirateCrateClaim(playFabId, returnFleetId) {
+async function pirateCrateClaim(playFabId, returnFleetId, atCoord) {   // atCoord (NEU §65): Planet, auf dem die Flotte landet
     const r = await pool.query('UPDATE pirate_crate_loot SET granted = true WHERE fleet_id = $1 AND granted = false RETURNING id, item_id', [String(returnFleetId)]);
     if (r.rows.length === 0) return null;
     const row = r.rows[0];
     try {
-        await inventoryGrant(playFabId, row.item_id, 1);
+        await inventoryGrant(playFabId, row.item_id, 1, atCoord);
         return row.item_id;
     } catch (e) {
         console.error('[Piraten-Kiste] Gutschrift fehlgeschlagen (Flotte ' + returnFleetId + '), bleibt offen:', e.message);
@@ -11995,6 +11995,145 @@ function inventoryNeedsPlanet(def) {
     return def.kind !== 'resource' || def.index <= 4;
 }
 
+// #####################################################################
+// §65  KISTENLAGER (NEU 02.12.2026, T5 - Schritt 1: Orte)
+//      Kisten mit Planeten-Inhalt (Ress01-05, Schiffe) HABEN EINEN ORT und werden dort geoeffnet, wo sie liegen. Konto-Kisten (Ress06-10) bleiben ortlos.
+//      Speicher: im selben Inventar-JSON wie bisher (PlayFab Internal Data "inventory"): items = Gesamtzahl je Kiste, loc = { Koordinate: { Kiste: Anzahl } }.
+//      Was in items steht, aber in keinem loc: "noch ohne Ort" = liegt auf der HEIMAT (neue Kisten aus Erfolgen, Quests, Shop, Geschenk ...). Vor einem
+//      Heimatwechsel wird das auf die alte Heimat festgeschrieben (crateSettleForPlayer), damit der Wechsel keine Kisten mitnimmt.
+//      Gleicher Spieler-Lock wie bisher (withMarketLock). Weitere Schritte: Container-Transport, Raub, Plaetze/Lieferstau.
+// #####################################################################
+function crateIsLocated(itemId) { const d = INVENTORY_ITEMS[itemId]; return !!d && inventoryNeedsPlanet(d); }
+
+function crateLocMap(inv) {
+    if (!inv.loc || typeof inv.loc !== 'object' || Array.isArray(inv.loc)) inv.loc = {};
+    return inv.loc;
+}
+
+function crateLocatedTotal(inv, itemId) {
+    const loc = crateLocMap(inv);
+    let sum = 0;
+    for (const c of Object.keys(loc)) sum += Number(loc[c] && loc[c][itemId]) || 0;
+    return sum;
+}
+
+// bringt loc in Ordnung: nur bekannte ortsgebundene Kisten, ganze Zahlen > 0, Summe nie ueber dem Bestand (z. B. nach einem Admin-Abzug)
+function crateNormalize(inv) {
+    if (!inv.items || typeof inv.items !== 'object') inv.items = {};
+    const loc = crateLocMap(inv);
+    for (const c of Object.keys(loc)) {
+        const row = loc[c];
+        if (!row || typeof row !== 'object') { delete loc[c]; continue; }
+        for (const id of Object.keys(row)) {
+            const n = Math.floor(Number(row[id]));
+            if (!crateIsLocated(id) || !(n > 0)) delete row[id]; else row[id] = n;
+        }
+    }
+    const ids = new Set();
+    for (const c of Object.keys(loc)) for (const id of Object.keys(loc[c])) ids.add(id);
+    for (const id of ids) {
+        let over = crateLocatedTotal(inv, id) - (Number(inv.items[id]) || 0);
+        for (const c of Object.keys(loc)) {
+            if (over <= 0) break;
+            const take = Math.min(over, Number(loc[c][id]) || 0);
+            if (take > 0) { loc[c][id] -= take; over -= take; }
+            if (!loc[c][id]) delete loc[c][id];
+        }
+    }
+    for (const c of Object.keys(loc)) if (Object.keys(loc[c]).length === 0) delete loc[c];
+    if (Object.keys(loc).length === 0) delete inv.loc;
+    return inv;
+}
+
+function crateUnplaced(inv, itemId) {
+    return Math.max(0, (Number(inv.items[itemId]) || 0) - crateLocatedTotal(inv, itemId));
+}
+
+// Anzahl dieser Kiste auf dem Planeten coord (home = Heimat des Spielers; dort zaehlen auch die Kisten ohne Ort)
+function crateAtCount(inv, itemId, coord, home) {
+    const loc = crateLocMap(inv);
+    let n = Number(loc[coord] && loc[coord][itemId]) || 0;
+    if (coord && coord === home) n += crateUnplaced(inv, itemId);
+    return n;
+}
+
+// { Koordinate: Anzahl } fuer die Anzeige (Kisten ohne Ort stehen bei der Heimat)
+function crateLocationsOf(inv, itemId, home) {
+    const loc = crateLocMap(inv), out = {};
+    for (const c of Object.keys(loc)) { const n = Number(loc[c] && loc[c][itemId]) || 0; if (n > 0) out[c] = n; }
+    const un = crateUnplaced(inv, itemId);
+    if (un > 0 && home) out[home] = (out[home] || 0) + un;
+    return out;
+}
+
+// Kisten ohne Ort fest auf die Heimat legen. Gibt true zurueck, wenn sich etwas geaendert hat.
+function crateSettle(inv, home) {
+    if (!home) return false;
+    let changed = false;
+    const loc = crateLocMap(inv);
+    for (const id of Object.keys(inv.items)) {
+        if (!crateIsLocated(id)) continue;
+        const un = crateUnplaced(inv, id);
+        if (un <= 0) continue;
+        if (!loc[home]) loc[home] = {};
+        loc[home][id] = (Number(loc[home][id]) || 0) + un;
+        changed = true;
+    }
+    return changed;
+}
+
+// Kisten gutschreiben; mit coord liegen sie dort, ohne coord "ohne Ort" (= Heimat). Gibt die tatsaechlich gutgeschriebene Menge zurueck.
+function crateAddAt(inv, itemId, coord, n) {
+    const cur = Number(inv.items[itemId]) || 0;
+    const now = Math.min(INVENTORY_MAX_STACK, cur + n);
+    const added = now - cur;
+    inv.items[itemId] = now;
+    if (added > 0 && coord && crateIsLocated(itemId)) {
+        const loc = crateLocMap(inv);
+        if (!loc[coord]) loc[coord] = {};
+        loc[coord][itemId] = (Number(loc[coord][itemId]) || 0) + added;
+    }
+    return added;
+}
+
+// Kisten entfernen: ortsgebunden nur von dem Planeten coord (Heimat: auch die ohne Ort); false, wenn dort nicht genug liegen.
+function crateRemoveAt(inv, itemId, coord, home, n) {
+    if (!(n > 0)) return false;
+    const have = Number(inv.items[itemId]) || 0;
+    if (have < n) return false;
+    if (crateIsLocated(itemId) && coord) {
+        if (crateAtCount(inv, itemId, coord, home) < n) return false;
+        const loc = crateLocMap(inv);
+        const fromLoc = Math.min(n, Number(loc[coord] && loc[coord][itemId]) || 0);
+        if (fromLoc > 0) {
+            loc[coord][itemId] -= fromLoc;
+            if (!loc[coord][itemId]) delete loc[coord][itemId];
+            if (Object.keys(loc[coord]).length === 0) delete loc[coord];
+        }
+    }
+    if (have - n > 0) inv.items[itemId] = have - n; else delete inv.items[itemId];
+    return true;
+}
+
+// Heimat des Spielers: Server-Heimat (§57), sonst Hauptplanet, sonst erste Kolonie
+async function crateHomeFor(commander) {
+    let h = '';
+    try { if (typeof homeCoordOf === 'function') h = await homeCoordOf(commander.commanderId); } catch (e) { console.error('[Kistenlager] Heimat nicht lesbar:', e.message); }
+    return marketReturnCoord(commander, h) || '';
+}
+
+// Vor einem Heimatwechsel: Kisten ohne Ort auf die ALTE Heimat festschreiben
+async function crateSettleForPlayer(playFabId, commanderId) {
+    return await withMarketLock(playFabId, async () => {
+        const player = await marketLoadPlayer(playFabId, []);
+        if (!player) return false;
+        const home = await crateHomeFor(player.commander);
+        const inv = crateNormalize(await inventoryLoad(playFabId));
+        if (crateSettle(inv, home)) { await inventorySave(playFabId, inv); return true; }
+        return false;
+    });
+}
+
 async function inventoryLoad(playFabId) {
     const result = await playfabServer('/Server/GetUserInternalData', { PlayFabId: playFabId, Keys: [INVENTORY_KEY] });
     const raw = result && result.Data && result.Data[INVENTORY_KEY] && result.Data[INVENTORY_KEY].Value;
@@ -12050,16 +12189,17 @@ async function iccGuard(playFabId, commander) {
 }
 
 // Gegenstaende gutschreiben (Admin, spaeter Shop/Quests/...). Gibt die neue Anzahl zurueck.
-async function inventoryGrant(playFabId, itemId, quantity) {
+async function inventoryGrant(playFabId, itemId, quantity, coord) {
     if (!INVENTORY_ITEMS[itemId]) throw new Error('Unbekannter Gegenstand: ' + itemId);
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > INVENTORY_MAX_STACK) throw new Error('Ungültige Anzahl (1 bis ' + INVENTORY_MAX_STACK + ').');
     return await withMarketLock(playFabId, async () => {
         const inv = await inventoryLoad(playFabId);
         const now = Number(inv.items[itemId]) || 0;
         if (now + quantity > INVENTORY_MAX_STACK) throw new Error(`Zu viele ${itemId} (Obergrenze ${INVENTORY_MAX_STACK}).`);
-        inv.items[itemId] = now + quantity;
+        crateNormalize(inv);
+        crateAddAt(inv, itemId, coord, quantity);   // NEU 02.12.2026 (§65): mit coord liegt die Kiste dort, sonst auf der Heimat
         await inventorySave(playFabId, inv);
-        console.log(`[Inventar] +${quantity}x ${itemId} fuer ${playFabId} (jetzt ${inv.items[itemId]})`);
+        console.log(`[Inventar] +${quantity}x ${itemId} fuer ${playFabId}${coord ? ' auf ' + coord : ''} (jetzt ${inv.items[itemId]})`);
         return inv.items[itemId];
     });
 }
@@ -12131,15 +12271,17 @@ app.get('/inventory', async (req, res) => {
     const who = await marketIdentity(req);
     if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
     try {
-        const inv = await inventoryLoad(who.playFabId);
+        const inv = crateNormalize(await inventoryLoad(who.playFabId));
+        const player = await marketLoadPlayer(who.playFabId, []);   // NEU 02.12.2026 (§65): Heimat fuer die Anzeige der Kisten ohne Ort
+        const homeCoord = player ? await crateHomeFor(player.commander) : '';
         const items = Object.keys(inv.items)
             .filter(id => INVENTORY_ITEMS[id] && Number(inv.items[id]) > 0)
-            .map(id => ({ itemId: id, count: Number(inv.items[id]) }));
+            .map(id => ({ itemId: id, count: Number(inv.items[id]), at: crateIsLocated(id) ? crateLocationsOf(inv, id, homeCoord) : {} }));
         const catalog = Object.keys(INVENTORY_ITEMS).map(id => {
             const d = INVENTORY_ITEMS[id];
             return { itemId: id, group: d.group, kind: d.kind, index: d.index, amount: d.amount, needsPlanet: inventoryNeedsPlanet(d), tradable: !!d.tradable };
         });
-        res.json({ success: true, items, catalog, maxUse: INVENTORY_MAX_USE_QUANTITY });
+        res.json({ success: true, items, catalog, maxUse: INVENTORY_MAX_USE_QUANTITY, homeCoord });
     } catch (error) {
         console.error('[Inventar] GET Fehler:', error.message);
         marketFail(res, 500, 'Inventar konnte nicht geladen werden.');
@@ -12166,7 +12308,7 @@ app.post('/inventory/use', async (req, res) => {
 
     try {
         const outcome = await withMarketLock(who.playFabId, async () => {
-            const inv = await inventoryLoad(who.playFabId);
+            const inv = crateNormalize(await inventoryLoad(who.playFabId));
             const have = Number(inv.items[itemId]) || 0;
             if (have < quantity)
                 return { status: 400, body: { success: false, error: `Du hast nur ${have} davon.`, remaining: have } };
@@ -12174,12 +12316,16 @@ app.post('/inventory/use', async (req, res) => {
             const player = await marketLoadPlayer(who.playFabId, needsPlanet ? [target] : []);
             if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
             const { commander, planets } = player;
-            let planet = null;
+            let planet = null, home = '';
             if (needsPlanet) {
                 if (!commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
-                // 02.12.2026: Die kurz eingebaute Regel "nur auf der Heimat oeffnen" wurde wieder ENTFERNT (Altan: war nicht gemeint).
-                // Gemeint ist das Kistenlager (T5): Kisten haben einen Ort (neue Kisten entstehen auf der Heimat), reisen per Container,
-                // sind raubbar und werden dort geoeffnet, wo sie liegen.
+                // NEU 02.12.2026 (§65 Kistenlager): geoeffnet wird dort, wo die Kiste LIEGT (neue Kisten liegen auf der Heimat; andere Kolonien
+                // erreicht man per Container-Transport). Die Regel "nur auf der Heimat" (kurz am 02.12.) gibt es nicht mehr.
+                home = await crateHomeFor(commander);
+                const here = crateAtCount(inv, itemId, target, home);
+                if (here < quantity)
+                    return { status: 400, body: { success: false, atPlanet: here, remaining: have,
+                        error: here > 0 ? `Auf diesem Planeten liegen nur ${here} davon.` : 'Diese Kisten liegen nicht auf diesem Planeten. Transportiere sie mit einem Containerschiff hierher.' } };   // LOCALIZE
                 planet = planets[target];
                 if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
             }
@@ -12203,8 +12349,10 @@ app.post('/inventory/use', async (req, res) => {
             if (giftTrack) await giftShareAdd(who.commanderId, def.kind, def.index, total);
 
             // 1) Kiste(n) aus dem Inventar entfernen ...
-            const remaining = have - quantity;
-            if (remaining > 0) inv.items[itemId] = remaining; else delete inv.items[itemId];
+            const invBefore = JSON.parse(JSON.stringify(inv));   // fuer die Rueckbuchung (Bestand UND Orte)
+            let remaining = have - quantity;
+            if (needsPlanet) { crateRemoveAt(inv, itemId, target, home, quantity); remaining = Number(inv.items[itemId]) || 0; }
+            else if (remaining > 0) inv.items[itemId] = remaining; else delete inv.items[itemId];
             await inventorySave(who.playFabId, inv);
 
             // 2) ... dann den Inhalt gutschreiben; scheitert das, kommt die Kiste zurueck.
@@ -12214,8 +12362,7 @@ app.post('/inventory/use', async (req, res) => {
                 console.error('[Inventar] use: Gutschrift fehlgeschlagen, buche Kiste zurueck:', saveError.message);
                 try { if (giftTrack) await giftShareAdd(who.commanderId, def.kind, def.index, -total); } catch (e3) { console.error('[Geschenk-Anteil] Rueckbuchung fehlgeschlagen:', e3.message); }
                 try {
-                    inv.items[itemId] = have;
-                    await inventorySave(who.playFabId, inv);
+                    await inventorySave(who.playFabId, invBefore);
                 } catch (revertError) {
                     console.error('[Inventar] use: RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + quantity + 'x ' + itemId + '):', revertError.message);
                 }
