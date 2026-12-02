@@ -6699,16 +6699,18 @@ function mergeCommanderForTickWrite(originalJson, mine, freshJson) {
     const same = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
     const result = fresh;
 
+    // idKey: Feldname ODER Funktion (NEU 02.12.2026: Bauauftraege haben keine eigene ID, ihr Schluessel setzt sich aus mehreren Feldern zusammen)
     const mergeById = (key, idKey) => {
+        const idOf = typeof idKey === 'function' ? idKey : (x => x && x[idKey]);
         const orig = Array.isArray(original[key]) ? original[key] : [];
         const mi = Array.isArray(mine[key]) ? mine[key] : [];
         const fr = Array.isArray(fresh[key]) ? fresh[key] : [];
-        const origIds = new Set(orig.map(x => x && x[idKey]));
-        const mineIds = new Set(mi.map(x => x && x[idKey]));
+        const origIds = new Set(orig.map(idOf));
+        const mineIds = new Set(mi.map(idOf));
         const removed = new Set([...origIds].filter(id => !mineIds.has(id)));        // vom Tick entfernt
-        const frIds = new Set(fr.map(x => x && x[idKey]));
-        const out = fr.filter(x => !(x && removed.has(x[idKey])));
-        for (const x of mi) if (x && !origIds.has(x[idKey]) && !frIds.has(x[idKey])) out.push(x);   // vom Tick neu
+        const frIds = new Set(fr.map(idOf));
+        const out = fr.filter(x => !(x && removed.has(idOf(x))));
+        for (const x of mi) if (x && !origIds.has(idOf(x)) && !frIds.has(idOf(x))) out.push(x);   // vom Tick neu
         result[key] = out;
     };
 
@@ -6716,6 +6718,7 @@ function mergeCommanderForTickWrite(originalJson, mine, freshJson) {
         if (same(mine[key], original[key])) continue;                 // der Tick hat dieses Feld nicht veraendert
         if (key === 'activeFleets') mergeById('activeFleets', 'fleetId');
         else if (key === 'inbox') mergeById('inbox', 'mailId');
+        else if (key === 'activeBuildOrders') mergeById('activeBuildOrders', buildOrderKey);   // NEU 02.12.2026: vom Tick abgeschlossene Bauten entfernen, neue des Clients behalten
         else if (key === 'activeResearch') {
             // Tick hat die Forschung abgeschlossen (null). Nur leeren, wenn der Client keine andere gestartet hat.
             const fr = fresh.activeResearch, orig = original.activeResearch;
@@ -6728,6 +6731,52 @@ function mergeCommanderForTickWrite(originalJson, mine, freshJson) {
         // sonst: Client hat es auch geaendert -> sein Stand bleibt
     }
     return { merged: true, commander: result };
+}
+
+// -------------------------------------------------------
+// NEU 02.12.2026: BAUABSCHLUSS IM TICK (Spieltest Altan: "Upgrade erst nach dem Einloggen gutgeschrieben")
+//   Bisher schloss nur der CLIENT Bauauftraege ab (beim Login). Der Tick rechnete in der Abwesenheit mit der ALTEN Stufe (alte Kapazitaet,
+//   alter Ertrag, alte Highscore-Punkte). Jetzt schliesst der Tick fertige Bauauftraege (commander.activeBuildOrders) je Planet ab: Produktion bis zur
+//   Fertigstellung mit der alten Stufe, danach mit der neuen. Der Client darf denselben Auftrag danach nochmal abschliessen (Setzen auf die Zielstufe
+//   ist wiederholbar; der Client senkt eine Stufe nie). Die Baukosten bucht weiterhin der Client beim Start des Baus.
+// -------------------------------------------------------
+const BUILD_ORDER_MAX_LEVEL = 18;     // = ECON_MAX_BUILDING_LEVEL = BuildingManager.MAX_BUILDING_LEVEL_ALPHA
+const BUILD_ORDER_MAX_INDEX = 19;     // Gebaeude-Indizes 0-19 (BuildingOrder.cs)
+function buildOrderKey(o) { return o ? [o.planetCoord, o.buildingIndex, o.targetLevel, o.startTimeUtc].join('|') : ''; }
+
+function finishedBuildOrdersFor(commander, coord, now) {
+    const list = Array.isArray(commander && commander.activeBuildOrders) ? commander.activeBuildOrders : [];
+    const endOf = o => new Date(o.endTimeUtc).getTime();
+    return list.filter(o => o && o.planetCoord === coord && o.endTimeUtc && !isNaN(endOf(o)) && endOf(o) <= now.getTime())
+               .sort((a, b) => endOf(a) - endOf(b));
+}
+
+// true, wenn die Stufe des Planeten dadurch hoeher wurde (schon erledigte oder ungueltige Auftraege aendern nichts)
+function applyBuildOrderToPlanet(planet, order) {
+    const idx = Number(order.buildingIndex), target = Number(order.targetLevel);
+    if (!Number.isInteger(idx) || idx < 0 || idx > BUILD_ORDER_MAX_INDEX) return false;
+    if (!Number.isInteger(target) || target < 1 || target > BUILD_ORDER_MAX_LEVEL) return false;
+    if (!planet || !Array.isArray(planet.buildings)) return false;
+    while (planet.buildings.length <= idx) planet.buildings.push(0);
+    if ((planet.buildings[idx] || 0) >= target) return false;
+    planet.buildings[idx] = target;
+    return true;
+}
+
+// Produktion eines Planeten seit dem letzten Tick; fertige Bauauftraege werden dabei zum Zeitpunkt ihrer Fertigstellung angewendet.
+function produceWithFinishedBuilds(planet, commander, coord, elapsedSeconds, now) {
+    const finished = finishedBuildOrdersFor(commander, coord, now);
+    if (!finished.length) return { planet: produceResources(planet, elapsedSeconds, commander), finished: [], applied: 0 };
+    let cursorMs = now.getTime() - elapsedSeconds * 1000;      // Zeitpunkt des letzten Ticks
+    let p = planet, applied = 0;
+    for (const o of finished) {
+        const endMs = new Date(o.endTimeUtc).getTime();
+        p = produceResources(p, Math.max(0, (Math.min(endMs, now.getTime()) - cursorMs) / 1000), commander);   // bis zur Fertigstellung: alte Stufe
+        if (applyBuildOrderToPlanet(p, o)) applied++;
+        if (endMs > cursorMs) cursorMs = endMs;
+    }
+    p = produceResources(p, Math.max(0, (now.getTime() - cursorMs) / 1000), commander);                        // danach: neue Stufe
+    return { planet: p, finished, applied };
 }
 
 async function serverTickHandler(req, res) {
@@ -6799,7 +6848,9 @@ async function serverTickHandler(req, res) {
                                 : now;
                             const elapsedSeconds = Math.max(0, (now - lastTick) / 1000);
 
-                            const updatedPlanet = produceResources(planet, elapsedSeconds, commander);
+                            // NEU 02.12.2026: fertige Bauauftraege dieses Planeten werden hier abgeschlossen (siehe produceWithFinishedBuilds)
+                            const built = produceWithFinishedBuilds(planet, commander, coord, elapsedSeconds, now);
+                            const updatedPlanet = built.planet;
                             updatedPlanet.lastProductionTickUtc = now.toISOString();
 
                             await playfabServer('/Server/UpdateUserData', {
@@ -6807,6 +6858,15 @@ async function serverTickHandler(req, res) {
                                 Data: { [planetKey]: JSON.stringify(updatedPlanet) },
                                 Permission: 'Private'
                             });
+
+                            // Erst NACH dem erfolgreichen Schreiben des Planeten den Auftrag aus dem Commander nehmen (scheitert das Schreiben,
+                            // bleibt der Auftrag stehen und wird im naechsten Tick erneut - dann ohne Wirkung - abgeschlossen).
+                            if (built.finished.length > 0) {
+                                const doneKeys = new Set(built.finished.map(buildOrderKey));
+                                commander.activeBuildOrders = commander.activeBuildOrders.filter(o => !doneKeys.has(buildOrderKey(o)));
+                                changed = true;
+                                log.push(`Bau fertig: ${playFabId} ${coord} (${built.applied} Stufe(n) uebernommen)`);
+                            }
 
                             commanderPlanetsForHighscore.push(updatedPlanet);
                         } catch(e) {}
@@ -8964,6 +9024,7 @@ app.post('/assignCommanderId', async (req, res) => {
     try {
         const result = await runCommanderIdExclusive(() => assignCommanderIdFor(playFabId));
         if (result.isNew) { console.log(`[Commander] ID ${result.commanderId} vergeben`); agiQueueWelcome(result.commanderId, 'Commander' + result.commanderId); }   // NEU 07.11.2026 (§54)
+        await addToActivePlayerIds(playFabId);   // NEU 02.12.2026: sofort in die Tick-/Highscore-Liste (siehe dort)
         res.json({
             success: true,
             commanderId: result.commanderId,
@@ -9202,13 +9263,43 @@ async function handOverColonies(playFabId, commanderId, colonies) {
     return { handedOver, skipped };
 }
 
+// NEU 02.12.2026: Aenderungen an ActivePlayerIds (lesen, aendern, schreiben) laufen in EINER Warteschlange, damit zwei gleichzeitige Aufrufe
+// des Servers sich nicht gegenseitig ueberschreiben. (Der CloudScript RegisterActivePlayer des Clients liest/schreibt weiter selbst - seltene Rennlage.)
+let activeIdsQueue = Promise.resolve();
+function runActiveIdsExclusive(task) {
+    const result = activeIdsQueue.then(task, task);
+    activeIdsQueue = result.catch(() => {});
+    return result;
+}
+
 async function removeFromActivePlayerIds(playFabId) {
-    const data = await playfabServer('/Server/GetTitleData', { Keys: ['ActivePlayerIds'] });
-    let ids = [];
-    try { ids = JSON.parse(data?.Data?.ActivePlayerIds || '[]'); } catch (e) { return; }
-    if (!Array.isArray(ids) || ids.indexOf(playFabId) === -1) return;
-    await playfabServer('/Server/SetTitleData',
-        { Key: 'ActivePlayerIds', Value: JSON.stringify(ids.filter(id => id !== playFabId)) });
+    return runActiveIdsExclusive(async () => {
+        const data = await playfabServer('/Server/GetTitleData', { Keys: ['ActivePlayerIds'] });
+        let ids = [];
+        try { ids = JSON.parse(data?.Data?.ActivePlayerIds || '[]'); } catch (e) { return; }
+        if (!Array.isArray(ids) || ids.indexOf(playFabId) === -1) return;
+        await playfabServer('/Server/SetTitleData',
+            { Key: 'ActivePlayerIds', Value: JSON.stringify(ids.filter(id => id !== playFabId)) });
+    });
+}
+
+// NEU 02.12.2026 (Spieltest: neu registrierte Konten fehlten in der Highscore): Der Server-Tick und damit der Highscore-Eintrag arbeiten nur die Liste
+// ActivePlayerIds ab. Der Client trug sich bisher nur beim Laden eines VORHANDENEN Commanders ein (erst beim zweiten Login). Jetzt traegt der Server
+// das Konto schon bei der Vergabe der Commander-ID ein. Idempotent; ein Fehler wird nur geloggt (die Vergabe der ID darf daran nie scheitern).
+async function addToActivePlayerIds(playFabId) {
+    if (!playFabId) return false;
+    try {
+        return await runActiveIdsExclusive(async () => {
+            const data = await playfabServer('/Server/GetTitleData', { Keys: ['ActivePlayerIds'] });
+            let ids = [];
+            try { ids = JSON.parse(data?.Data?.ActivePlayerIds || '[]'); } catch (e) { return false; }   // unlesbare Liste NIE ueberschreiben
+            if (!Array.isArray(ids)) return false;
+            if (ids.indexOf(playFabId) !== -1) return true;
+            ids.push(playFabId);
+            await playfabServer('/Server/SetTitleData', { Key: 'ActivePlayerIds', Value: JSON.stringify(ids) });
+            return true;
+        });
+    } catch (e) { console.error('[ActivePlayerIds] Eintragen fehlgeschlagen:', e && e.message); return false; }
 }
 
 async function deleteAccountCompletely(playFabId) {
