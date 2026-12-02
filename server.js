@@ -1767,6 +1767,11 @@ async function initDatabase() {
         // NEU 02.12.2026 (§64 Bauprüfung Stufe A, T4): Ledger der zuletzt vom SERVER bestaetigten Gebaeudestufen je Planet + Protokoll auffaelliger Aenderungen (nur Protokoll)
         await pool.query(`CREATE TABLE IF NOT EXISTS building_ledger (
             coord TEXT PRIMARY KEY, commander_id INTEGER NOT NULL, levels JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        // NEU 02.12.2026 (§65 Kistenlager Schritt 2): Kisten, die per Containerschiff unterwegs sind (der Server fuehrt die Zeit, nicht der Client)
+        await pool.query(`CREATE TABLE IF NOT EXISTS crate_shipments (
+            id SERIAL PRIMARY KEY, fleet_id TEXT NOT NULL UNIQUE, commander_id INTEGER NOT NULL, origin_coord TEXT NOT NULL, dest_coord TEXT NOT NULL,
+            items JSONB NOT NULL, departed_at TIMESTAMPTZ NOT NULL, arrive_at TIMESTAMPTZ NOT NULL, settled BOOLEAN NOT NULL DEFAULT false, settled_at TIMESTAMPTZ NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_crate_shipments_open ON crate_shipments (commander_id) WHERE settled = false;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS integrity_log (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_integrity_log_commander ON integrity_log (commander_id, id DESC);`);
@@ -6341,7 +6346,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -8828,6 +8833,40 @@ function flightFuelPerPoint(table, idx, engine) {
 }
 function flightCanFly(table, idx, engine) { const r = table[idx]; return !!r && engine >= 1 && engine <= 4 && r[engine - 1] > 0; }
 
+// Treibstoffbedarf (Wasserstoff) einer Flotte fuer die Strecke; w/s = Schiffszahlen (10 Kriegsschiffe, 6 Zivilschiffe), points = Entfernung in Punkten
+function fleetFuelNeed(w, s, engine, points, fuelFactor) {
+    let fuel = 0;
+    for (let i = 0; i < 10; i++) fuel += w[i] * flightFuelPerPoint(FLIGHT_WARSHIP_FUEL, i, engine);
+    for (let i = 0; i < 6; i++)  fuel += s[i] * flightFuelPerPoint(FLIGHT_SHIP_FUEL, i, engine);
+    const speedFactor = Math.min(1, Math.max(FLIGHT_MIN_FUEL_SPEED, Number(fuelFactor) || 1));   // Client: 100 % ... 25 % (langsamer = weniger Treibstoff, aber laengere Flugzeit)
+    return Math.round(fuel * points * speedFactor);
+}
+
+// NEU 02.12.2026 (T5 Schritt 2, Kisten-Transport): freier Laderaum der Flotte nach Treibstoff und Rohstoff-Ladung (0, wenn nichts passt)
+function fleetCargoFree(fleet) {
+    try {
+        const engine = Math.floor(Number(fleet.engineLevel) || 1);
+        if (engine < 1 || engine > 4) return 0;
+        const w = flightCounts(fleet.warships, 10), s = flightCounts(fleet.ships, 6);
+        const points = fleetDistancePoints(fleet.originCoord, fleet.destinationCoord);
+        if (points === null) return 0;
+        const cargo = v2CargoCapacity(w, s);
+        const load = (Array.isArray(fleet.ressources) ? fleet.ressources : []).reduce((a, b) => a + (Number(b) > 0 ? Number(b) : 0), 0);
+        return Math.max(0, cargo - fleetFuelNeed(w, s, engine, points, fleet.fuelFactor) - load);
+    } catch (e) { return 0; }
+}
+
+// NEU 02.12.2026 (T5 Schritt 2): passen Abflug und Ankunft der Flotte zur Soll-Flugzeit? (gleiche Toleranz wie beim Flottenstart, Punkt 5)
+function fleetFlightTimeOk(fleet) {
+    try {
+        const dep = Date.parse(fleet.departureUtc), arr = Date.parse(fleet.arrivalUtc);
+        if (!Number.isFinite(dep) || !Number.isFinite(arr) || arr < dep) return false;
+        const engine = Math.floor(Number(fleet.engineLevel) || 1);
+        const expected = calculateFlightTime(fleet.originCoord, fleet.destinationCoord, engine, fleet.fuelFactor || 1);
+        return (arr - dep) / 1000 >= expected * FLIGHT_TIME_TOLERANCE;
+    } catch (e) { return false; }
+}
+
 // Gibt null zurueck, wenn der Start in Ordnung ist, sonst { code, text } (deutscher Klartext fuer die Mail).
 function fleetLaunchProblem(fleet, commander) {
     try {
@@ -8849,11 +8888,7 @@ function fleetLaunchProblem(fleet, commander) {
         if (flyers === 0) return { code: 'noflyer', text: 'kein Schiff der Flotte fliegt diesen Antrieb' };
         if (need > capacity) return { code: 'slots', text: 'zu wenig Träger-Plätze für die mitfliegenden Schiffe' };
         // 4) Treibstoff + Ladung im Laderaum
-        let fuel = 0;
-        for (let i = 0; i < 10; i++) fuel += w[i] * flightFuelPerPoint(FLIGHT_WARSHIP_FUEL, i, engine);
-        for (let i = 0; i < 6; i++)  fuel += s[i] * flightFuelPerPoint(FLIGHT_SHIP_FUEL, i, engine);
-        const speedFactor = Math.min(1, Math.max(FLIGHT_MIN_FUEL_SPEED, Number(fleet.fuelFactor) || 1));   // Client: 100 % ... 25 % (langsamer = weniger Treibstoff, aber laengere Flugzeit)
-        fuel = Math.round(fuel * points * speedFactor);
+        const fuel = fleetFuelNeed(w, s, engine, points, fleet.fuelFactor);
         const cargo = v2CargoCapacity(w, s);
         const load = (Array.isArray(fleet.ressources) ? fleet.ressources : []).reduce((a, b) => a + (Number(b) > 0 ? Number(b) : 0), 0);
         if (fuel + load > cargo) return { code: 'cargo', text: `Treibstoff (${fuel}) und Ladung (${load}) passen nicht in den Laderaum (${cargo})` };
@@ -9358,6 +9393,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM pirate_crate_loot WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
             await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
+            await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
             await client.query('DELETE FROM integrity_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
             const dmRows = await client.query('DELETE FROM dm_messages WHERE sender_id = $1 OR recipient_id = $1', [commanderId]);   // NEU 07.11.2026 (§53): Privatnachrichten (gesendet und empfangen)
@@ -11325,6 +11361,7 @@ app.post('/market/create', async (req, res) => {
         return marketFail(res, 400, `Der Preis muss zwischen ${marketNum(bounds.min)} und ${marketNum(Math.min(bounds.max, MARKET_MAX_PRICE))} ${resName} liegen.`);
 
     try {
+        await crateShipmentsSettleSafe(who.playFabId, who.commanderId);   // NEU 02.12.2026 (§65 Schritt 2): angekommene Kisten sind verkaufbar
         const outcome = await withMarketLock(who.playFabId, async () => {
             const active = await pool.query(
                 `SELECT COUNT(*)::int AS n FROM market_offers
@@ -12138,6 +12175,142 @@ async function crateSettleForPlayer(playFabId, commanderId) {
     });
 }
 
+// ---------------------------------------------------------------------
+// Schritt 2 (NEU 02.12.2026): CONTAINER-TRANSPORT. Kisten reisen wie Rohstoffe mit einer Transport-Flotte zwischen EIGENEN Kolonien.
+//   POST /crates/ship { fleetId, items: { Kiste: Anzahl } }: Die Flotte steht (vom Client gestartet) in commander_data; der Server prueft Mission Transport,
+//     Hin-Kolonie und Ziel-Kolonie gehoeren dem Spieler, Flugzeit plausibel, Abflug gerade erst, freier Laderaum (nach Treibstoff und Rohstoffen) fuer
+//     5.000 je Kiste, Kisten liegen auf der Abflug-Kolonie. Die Kisten verlassen das Lager SOFORT und werden in crate_shipments gefuehrt; die Ankunftszeit
+//     steht beim Server (die Flotte selbst kann der Client nicht mehr beeinflussen). Zugestellt wird beim naechsten Zugriff (crateShipmentsSettle).
+//   Grenze (wie bei Rohstoffen): ob die Schiffe der Flotte wirklich existieren, prueft erst die spaetere Etappe "Besitz serverseitig".
+// ---------------------------------------------------------------------
+const CRATE_CARGO_UNITS = 5000;                  // Laderaum je Kiste
+const CRATE_SHIP_MAX_AGE_MS = 10 * 60 * 1000;    // die Flotte darf hoechstens so lange vor der Meldung gestartet sein
+const CRATE_SHIP_MAX_KINDS = 40;
+
+// { Kiste: Anzahl } pruefen; gibt { items, total } zurueck oder null bei Unsinn (unbekannte/ortlose Kiste, Anzahl < 1, Doppeldeutiges)
+function crateShipItems(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const keys = Object.keys(raw);
+    if (keys.length === 0 || keys.length > CRATE_SHIP_MAX_KINDS) return null;
+    const items = {}; let total = 0;
+    for (const id of keys) {
+        const n = marketStrictInt(raw[id]);
+        if (!Number.isInteger(n) || n < 1 || n > INVENTORY_MAX_STACK || !INVENTORY_ITEMS[id] || !crateIsLocated(id)) return null;
+        items[id] = n; total += n;
+    }
+    return { items, total };
+}
+
+// Zugestellte Sendungen (arrive_at erreicht) ins Inventar legen. Nimmt den Spieler-Lock selbst. Gibt die Zahl der Sendungen zurueck.
+async function crateShipmentsSettle(playFabId, commanderId) {
+    const due = await pool.query('SELECT 1 FROM crate_shipments WHERE commander_id = $1 AND settled = false AND arrive_at <= $2 LIMIT 1', [commanderId, new Date()]);
+    if (due.rows.length === 0) return 0;
+    return await withMarketLock(playFabId, async () => {
+        const claimed = await pool.query(
+            `UPDATE crate_shipments SET settled = true, settled_at = $2
+             WHERE id IN (SELECT id FROM crate_shipments WHERE commander_id = $1 AND settled = false AND arrive_at <= $2 ORDER BY id LIMIT 50)
+             RETURNING id, dest_coord, items`, [commanderId, new Date()]);
+        if (claimed.rows.length === 0) return 0;
+        try {
+            const player = await marketLoadPlayer(playFabId, []);
+            if (!player) throw new Error('Commander nicht gefunden');
+            const inv = crateNormalize(await inventoryLoad(playFabId));
+            for (const r of claimed.rows) {
+                const coord = marketReturnCoord(player.commander, r.dest_coord);   // Ziel nicht mehr deins (z. B. erobert): Heimat/Hauptplanet
+                const items = r.items && typeof r.items === 'object' ? r.items : {};
+                for (const id of Object.keys(items)) {
+                    const n = Math.floor(Number(items[id]));
+                    if (!INVENTORY_ITEMS[id] || !(n > 0)) continue;
+                    const added = crateAddAt(inv, id, coord, n);
+                    if (added < n) console.error(`[Kistenlager] Sendung ${r.id}: ${n - added}x ${id} passen nicht mehr ins Inventar (Obergrenze)`);
+                }
+            }
+            await inventorySave(playFabId, inv);
+            console.log(`[Kistenlager] Commander ${commanderId}: ${claimed.rows.length} Sendung(en) zugestellt`);
+            return claimed.rows.length;
+        } catch (e) {
+            console.error('[Kistenlager] Zustellung fehlgeschlagen, gebe Sendungen wieder frei:', e.message);
+            try { await pool.query('UPDATE crate_shipments SET settled = false, settled_at = NULL WHERE id = ANY($1::int[])', [claimed.rows.map(r => r.id)]); }
+            catch (re) { console.error('[Kistenlager] FREIGABE FEHLGESCHLAGEN (Sendungen ' + claimed.rows.map(r => r.id).join(',') + '):', re.message); }
+            throw e;
+        }
+    });
+}
+
+// wie crateShipmentsSettle, aber Fehler legen den Aufrufer nicht lahm (Inventar/Handel muessen weiter gehen)
+async function crateShipmentsSettleSafe(playFabId, commanderId) {
+    try { return await crateShipmentsSettle(playFabId, commanderId); }
+    catch (e) { console.error('[Kistenlager] Zustellung nicht moeglich:', e.message); return 0; }
+}
+
+app.post('/crates/ship', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    const fleetId = req.body && typeof req.body.fleetId === 'string' ? req.body.fleetId.trim() : '';
+    if (!fleetId || fleetId.length > 80) return marketFail(res, 400, 'Ungültige Flotte.');
+    const parsed = crateShipItems(req.body && req.body.items);
+    if (!parsed) return marketFail(res, 400, 'Ungültige Kisten.');
+
+    try {
+        await crateShipmentsSettleSafe(who.playFabId, who.commanderId);   // was schon angekommen ist, liegt jetzt auf dem Zielplaneten
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const dup = await pool.query('SELECT arrive_at FROM crate_shipments WHERE fleet_id = $1', [fleetId]);
+            if (dup.rows.length > 0) return { status: 409, body: { success: false, error: 'Diese Flotte hat ihre Kisten schon geladen.', duplicate: true } };
+
+            const player = await marketLoadPlayer(who.playFabId, []);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            const commander = player.commander;
+            const fleet = (Array.isArray(commander.activeFleets) ? commander.activeFleets : []).find(x => x && x.fleetId === fleetId);
+            if (!fleet) return { status: 404, body: { success: false, error: 'Flotte nicht gefunden. Starte die Flotte zuerst.' } };
+            if (Number(fleet.mission) !== TRANSPORT_MISSION_TRANSPORT || fleet.isReturnFlight) return { status: 400, body: { success: false, error: 'Das ist kein Transport.' } };
+            const origin = normalizeRegistryCoord(fleet.originCoord), dest = normalizeRegistryCoord(fleet.destinationCoord);
+            if (!origin || !dest || origin === dest) return { status: 400, body: { success: false, error: 'Ungültige Strecke.' } };
+            if (!Array.isArray(commander.colonies) || !commander.colonies.includes(origin) || !commander.colonies.includes(dest))
+                return { status: 403, body: { success: false, error: 'Kisten können nur zwischen deinen eigenen Kolonien transportiert werden.' } };   // LOCALIZE
+
+            const dep = Date.parse(fleet.departureUtc), arr = Date.parse(fleet.arrivalUtc), now = Date.now();
+            if (!Number.isFinite(dep) || !Number.isFinite(arr)) return { status: 400, body: { success: false, error: 'Ungültige Flugzeiten.' } };
+            if (dep < now - CRATE_SHIP_MAX_AGE_MS || dep > now + 5000) return { status: 409, body: { success: false, error: 'Die Kisten müssen beim Start der Flotte geladen werden.' } };   // LOCALIZE
+            if (!fleetFlightTimeOk(fleet)) return { status: 400, body: { success: false, error: 'Die Flugzeit der Flotte ist ungültig.' } };
+
+            const free = fleetCargoFree(fleet), need = parsed.total * CRATE_CARGO_UNITS;
+            if (need > free)
+                return { status: 400, body: { success: false, error: `Der Laderaum reicht nicht: ${marketNum(free)} frei, ${marketNum(need)} nötig (${marketNum(CRATE_CARGO_UNITS)} je Kiste).`, free, need } };   // LOCALIZE
+
+            const home = await crateHomeFor(commander);
+            const inv = crateNormalize(await inventoryLoad(who.playFabId));
+            const invBefore = JSON.parse(JSON.stringify(inv));
+            for (const id of Object.keys(parsed.items)) {
+                if (crateAtCount(inv, id, origin, home) < parsed.items[id])
+                    return { status: 400, body: { success: false, error: 'Auf der Abflug-Kolonie liegen nicht so viele Kisten.', itemId: id, atPlanet: crateAtCount(inv, id, origin, home) } };   // LOCALIZE
+            }
+            for (const id of Object.keys(parsed.items)) crateRemoveAt(inv, id, origin, home, parsed.items[id]);
+            crateNormalize(inv);
+
+            const arriveAt = new Date(Math.max(arr, dep));
+            const ins = await pool.query(
+                `INSERT INTO crate_shipments (fleet_id, commander_id, origin_coord, dest_coord, items, departed_at, arrive_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fleet_id) DO NOTHING RETURNING id`,
+                [fleetId, who.commanderId, origin, dest, JSON.stringify(parsed.items), new Date(dep), arriveAt]);
+            if (ins.rows.length === 0) return { status: 409, body: { success: false, error: 'Diese Flotte hat ihre Kisten schon geladen.', duplicate: true } };
+            try {
+                await inventorySave(who.playFabId, inv);
+            } catch (saveError) {
+                console.error('[Kistenlager] ship: Inventar nicht gespeichert, nehme Sendung zurueck:', saveError.message);
+                try { await pool.query('DELETE FROM crate_shipments WHERE id = $1', [ins.rows[0].id]); } catch (e2) { console.error('[Kistenlager] ship: SENDUNG NICHT ZURUECKGENOMMEN (id ' + ins.rows[0].id + '):', e2.message); }
+                try { await inventorySave(who.playFabId, invBefore); } catch (e3) { /* Inventar blieb ohnehin unveraendert */ }
+                throw saveError;
+            }
+            console.log(`[Kistenlager] Commander ${who.commanderId}: ${parsed.total} Kiste(n) von ${origin} nach ${dest} (Flotte ${fleetId}, Ankunft ${arriveAt.toISOString()})`);
+            return { status: 200, body: { success: true, fleetId, from: origin, to: dest, items: parsed.items, arriveAt: arriveAt.toISOString(), freeAfter: free - need } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Kistenlager] ship Fehler:', error.message);
+        marketFail(res, 500, 'Kisten konnten nicht geladen werden.');
+    }
+});
+
 async function inventoryLoad(playFabId) {
     const result = await playfabServer('/Server/GetUserInternalData', { PlayFabId: playFabId, Keys: [INVENTORY_KEY] });
     const raw = result && result.Data && result.Data[INVENTORY_KEY] && result.Data[INVENTORY_KEY].Value;
@@ -12275,6 +12448,7 @@ app.get('/inventory', async (req, res) => {
     const who = await marketIdentity(req);
     if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
     try {
+        await crateShipmentsSettleSafe(who.playFabId, who.commanderId);   // NEU 02.12.2026 (§65 Schritt 2): angekommene Kisten zuerst zustellen
         const inv = crateNormalize(await inventoryLoad(who.playFabId));
         const player = await marketLoadPlayer(who.playFabId, []);   // NEU 02.12.2026 (§65): Heimat fuer die Anzeige der Kisten ohne Ort
         const homeCoord = player ? await crateHomeFor(player.commander) : '';
@@ -12285,7 +12459,12 @@ app.get('/inventory', async (req, res) => {
             const d = INVENTORY_ITEMS[id];
             return { itemId: id, group: d.group, kind: d.kind, index: d.index, amount: d.amount, needsPlanet: inventoryNeedsPlanet(d), tradable: !!d.tradable };
         });
-        res.json({ success: true, items, catalog, maxUse: INVENTORY_MAX_USE_QUANTITY, homeCoord });
+        let shipments = [];
+        try {
+            const sh = await pool.query('SELECT fleet_id, origin_coord, dest_coord, items, arrive_at FROM crate_shipments WHERE commander_id = $1 AND settled = false ORDER BY arrive_at', [who.commanderId]);
+            shipments = sh.rows.map(r => ({ fleetId: r.fleet_id, from: r.origin_coord, to: r.dest_coord, items: r.items, arriveAt: new Date(r.arrive_at).toISOString() }));
+        } catch (e) { console.error('[Kistenlager] Sendungen nicht lesbar:', e.message); }
+        res.json({ success: true, items, catalog, maxUse: INVENTORY_MAX_USE_QUANTITY, homeCoord, shipments });
     } catch (error) {
         console.error('[Inventar] GET Fehler:', error.message);
         marketFail(res, 500, 'Inventar konnte nicht geladen werden.');
@@ -12311,6 +12490,7 @@ app.post('/inventory/use', async (req, res) => {
     if (needsPlanet && !target) return marketFail(res, 400, 'Bitte einen Planeten wählen.');
 
     try {
+        await crateShipmentsSettleSafe(who.playFabId, who.commanderId);   // NEU 02.12.2026 (§65 Schritt 2)
         const outcome = await withMarketLock(who.playFabId, async () => {
             const inv = crateNormalize(await inventoryLoad(who.playFabId));
             const have = Number(inv.items[itemId]) || 0;
