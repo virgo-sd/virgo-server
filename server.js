@@ -8565,6 +8565,19 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             try { await giftTransferOnLoot(defenderPfid, defenderCommander, ownerInfo ? ownerInfo.ownerCommanderId : defenderCommander.commanderId, attackerCommander.commanderId, lootedRessources); }
             catch (e) { console.error('[Geschenk-Anteil] Beute-Uebertrag fehlgeschlagen:', e.message); log.push(`Geschenk-Anteil bei Beute nicht übertragen: ${e.message}`); }
         }
+        // NEU 02.12.2026 (§65 Schritt 3): nach den Rohstoffen auch handelbare KISTEN des Planeten (nur gegen echte Spieler, Schalter CRATE_RAID_ENFORCE)
+        if (defenderPfid && defenderCommander && !npcCtx && !expelMode && crateRaidEnabled() && remaining >= TREASURY_CRATE_CARGO) {
+            try {
+                const flightSec = calculateFlightTime(destCoord, attackerFleet.originCoord, attackerFleet.engineLevel || 1, attackerFleet.fuelFactor || 1);
+                const raid = await crateRaid(defenderPfid, defenderCommander, defenderPlanet, destCoord, attackerCommander.commanderId,
+                    { fleetId: attackerFleet.fleetId + '-R', destCoord: attackerFleet.originCoord, arriveAt: new Date(now.getTime() + flightSec * 1000) }, now, remaining);
+                if (raid) {
+                    report.lootCrates = raid.taken;
+                    remaining -= raid.total * TREASURY_CRATE_CARGO;
+                    log.push('Kisten erbeutet: ' + raid.total + ' (geschuetzt ' + raid.protectedCount + ')');
+                }
+            } catch (e) { console.error('[Kistenlager] Raub fehlgeschlagen:', e.message); log.push('Kisten-Raub nicht moeglich: ' + e.message); }
+        }
     }
 
     // PHASE 7: Recycling (geht an den Verteidiger-Planeten, nur wenn bekannt; Piraten bekommen keine Truemmer)
@@ -9034,6 +9047,11 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         body = `Das planetare Schild hat gehalten. Wir mussten uns zurückziehen.`;
     } else {
         body = `${victory ? 'Sieg' : 'Niederlage'} bei ${report.planetCoord}.\nEigene Verluste: ${ownLosses}\nFeindliche Verluste: ${enemyLosses}`;
+        if (report.lootCrates && Object.keys(report.lootCrates).length > 0) {   // NEU 02.12.2026 (§65 Schritt 3)
+            const nCrates = Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0);
+            if (isAttackerMail) body += '\nErbeutete Kisten: ' + nCrates + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            else if (isPlanetOwner) body += '\nGeraubte Kisten: ' + nCrates;   // LOCALIZE
+        }
         if (isPlanetOwner) { const debris = stationedRecyclingText(report); if (debris) body += '\n' + debris; }   // NEU 18.10.2026 (§33): Truemmer auf dem Planeten
         if (report.terraformAborted)     // NEU 18.10.2026 (§32)
             body += isAttackerMail
@@ -12241,6 +12259,67 @@ async function crateShipmentsSettle(playFabId, commanderId) {
 async function crateShipmentsSettleSafe(playFabId, commanderId) {
     try { return await crateShipmentsSettle(playFabId, commanderId); }
     catch (e) { console.error('[Kistenlager] Zustellung nicht moeglich:', e.message); return 0; }
+}
+
+// ---------------------------------------------------------------------
+// Schritt 3 (NEU 02.12.2026): RAUB HANDELBARER KISTEN. Gewinnt ein Angreifer gegen einen ECHTEN Spieler (nicht Piraten, nicht Vertreiben), plundert er nach den
+// Rohstoffen auch HANDELBARE Kisten (Endung _t), die auf dem angegriffenen Planeten liegen - aber nur, was nach den Rohstoffen noch in seinen Laderaum passt
+// (5.000 je Kiste). Nicht handelbare Kisten (Server-Geschenke) und Konto-Kisten sind nie raubbar. Schutz: Anteil nach treasuryProtectedCrates (§61: 50 % + 1 PP je
+// Schatzkammer-Stufe + 0,5 PP je Stufe Wirtschaftslehre, max. 80 %) gilt fuer die GESAMTZAHL handelbarer Kisten auf dem Planeten; der Rest ist raubbar.
+// Die geraubten Kisten verlassen das Lager des Opfers sofort und kommen mit der Rueckflug-Flotte (fleetId-R) auf der Abflug-Kolonie des Angreifers an
+// (Sendung in crate_shipments, Ankunft = Ankunft der Rueckflug-Flotte). Schalter CRATE_RAID_ENFORCE (Render-Variable, Standard AUS): erst einschalten, wenn
+// der Client Kisten verladen kann - sonst koennten Spieler ihre Kisten nicht in Sicherheit bringen.
+// ---------------------------------------------------------------------
+function crateRaidEnabled() { return process.env.CRATE_RAID_ENFORCE === 'true'; }
+
+// Reine Rechnung: welche Kisten nimmt der Angreifer? Rueckgabe { taken: {Kiste: Anzahl}, total, raidable, protectedCount }
+function crateRaidPlan(inv, coord, home, treasuryLevel, economicsLevel, capacityLeft) {
+    const out = { taken: {}, total: 0, raidable: 0, protectedCount: 0 };
+    const rows = Object.keys(inv.items || {})
+        .filter(id => INVENTORY_ITEMS[id] && INVENTORY_ITEMS[id].tradable && crateIsLocated(id))
+        .map(id => ({ id, n: crateAtCount(inv, id, coord, home) })).filter(r => r.n > 0);
+    const total = rows.reduce((a, r) => a + r.n, 0);
+    if (total <= 0) return out;
+    out.protectedCount = treasuryProtectedCrates(total, treasuryLevel, economicsLevel);
+    out.raidable = total - out.protectedCount;
+    let budget = Math.min(out.raidable, Math.floor(Math.max(0, Number(capacityLeft) || 0) / CRATE_CARGO_UNITS));
+    rows.sort((a, b) => (b.n - a.n) || (a.id < b.id ? -1 : 1));   // die haeufigste Kiste zuerst (kein Liebling, nachvollziehbar)
+    for (const r of rows) {
+        if (budget <= 0) break;
+        const t = Math.min(r.n, budget);
+        out.taken[r.id] = t; out.total += t; budget -= t;
+    }
+    return out;
+}
+
+// Fuehrt den Raub aus: Kisten aus dem Lager des Opfers nehmen und als Sendung zum Angreifer legen. Gibt den Plan zurueck oder null (nichts geraubt / Schalter aus).
+// ship = { fleetId (Rueckflug-Flotte), destCoord (Abflug-Kolonie des Angreifers), arriveAt (Date) }
+async function crateRaid(defenderPfid, defender, planet, coord, attackerCommanderId, ship, now, capacityLeft) {
+    if (!crateRaidEnabled() || !(capacityLeft >= CRATE_CARGO_UNITS)) return null;
+    await crateShipmentsSettleSafe(defenderPfid, defender.commanderId);   // was beim Opfer gerade angekommen ist, liegt jetzt (und ist raubbar)
+    return await withMarketLock(defenderPfid, async () => {
+        const inv = crateNormalize(await inventoryLoad(defenderPfid));
+        const home = await crateHomeFor(defender);
+        const plan = crateRaidPlan(inv, coord, home, treasuryLevelOf(planet), defender.wirtschaftslehre, capacityLeft);
+        if (plan.total <= 0) return null;
+        const invBefore = JSON.parse(JSON.stringify(inv));
+        for (const id of Object.keys(plan.taken)) crateRemoveAt(inv, id, coord, home, plan.taken[id]);
+        crateNormalize(inv);
+        const ins = await pool.query(
+            'INSERT INTO crate_shipments (fleet_id, commander_id, origin_coord, dest_coord, items, departed_at, arrive_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fleet_id) DO NOTHING RETURNING id',
+            [ship.fleetId, attackerCommanderId, coord, ship.destCoord, JSON.stringify(plan.taken), now, ship.arriveAt]);
+        if (ins.rows.length === 0) return null;   // dieser Kampf wurde schon einmal ausgewertet
+        try {
+            await inventorySave(defenderPfid, inv);
+        } catch (saveError) {
+            console.error('[Kistenlager] Raub: Inventar des Opfers nicht gespeichert, nehme Sendung zurueck:', saveError.message);
+            try { await pool.query('DELETE FROM crate_shipments WHERE id = $1', [ins.rows[0].id]); } catch (e2) { console.error('[Kistenlager] Raub: SENDUNG NICHT ZURUECKGENOMMEN (id ' + ins.rows[0].id + '):', e2.message); }
+            try { await inventorySave(defenderPfid, invBefore); } catch (e3) { /* Inventar blieb ohnehin unveraendert */ }
+            throw saveError;
+        }
+        console.log('[Kistenlager] Raub auf ' + coord + ': Commander ' + attackerCommanderId + ' erbeutet ' + plan.total + ' Kiste(n) von Commander ' + defender.commanderId + ' (geschuetzt ' + plan.protectedCount + ', Ankunft ' + ship.arriveAt.toISOString() + ')');
+        return plan;
+    });
 }
 
 app.post('/crates/ship', async (req, res) => {
