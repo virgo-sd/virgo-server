@@ -1757,6 +1757,13 @@ async function initDatabase() {
             pair_key TEXT NOT NULL DEFAULT '', points INTEGER NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_combat_points_log_commander ON combat_points_log (commander_id, id DESC);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_combat_points_log_pair ON combat_points_log (pair_key, created_at);`);
+        // NEU 02.12.2026 (§63 PvE-Kampfpunkte, T3): eigener Pool je Allianz + Protokoll je Teilnehmer; NIE mit den PvP-Punkten (§38) vermischt
+        await pool.query(`ALTER TABLE alliances ADD COLUMN IF NOT EXISTS pve_points INTEGER NOT NULL DEFAULT 0;`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS pve_points_log (
+            id SERIAL PRIMARY KEY, report_id TEXT NOT NULL DEFAULT '', commander_id INTEGER NOT NULL, alliance_id INTEGER NULL,
+            coord TEXT NOT NULL DEFAULT '', points INTEGER NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_pve_points_log_commander ON pve_points_log (commander_id, created_at DESC);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_pve_points_log_alliance ON pve_points_log (alliance_id);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS npc_raids (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL, sector_id INTEGER NOT NULL, won BOOLEAN NOT NULL DEFAULT false,
             loot_total BIGINT NOT NULL DEFAULT 0, kills INTEGER NOT NULL DEFAULT 0, day_key TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
@@ -6327,7 +6334,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -7897,6 +7904,93 @@ app.get('/alliance-combat-points', async (req, res) => {
     }
 });
 
+// #####################################################################
+// §63  PvE-KAMPFPUNKTE (NEU 02.12.2026, T3)
+//      Eigener Zaehler fuer Kaempfe gegen PIRATEN, getrennt von den PvP-Kampfpunkten (§38): eigene Tabelle pve_points_log, eigener Allianz-Pool
+//      alliances.pve_points, eigene Liste. Punkte = zerstoerte Piratenschiffe nach Kampfkraft (1/3/7/100, wie PvP) + Sieg-Bonus,
+//      nie Minuspunkte. Anti-Farm: je Stuetzpunkt und 24 h sinkt der Wert (100/50/25/10 %), graue Posten zaehlen ein Viertel, Tagesdeckel je Commander.
+//      Alle Zahlen in PVE_POINTS (anpassbar). Reine Rechnung: pvePointsCompute (testbar), Speichern: pvePointsApply.
+// #####################################################################
+const PVE_POINTS = { win: 5, kill: 1, repeatFactors: [1.0, 0.5, 0.25, 0.1], windowHours: 24, greyFactor: 0.25, dailyMax: 2000 };
+
+// killsByType = zerstoerte Piratenschiffe je Typ (Index 0 = Warship01). Gibt ganze Punkte zurueck (0 = nichts).
+function pvePointsCompute(killsByType, won, repeatCount, grey) {
+    let weighted = 0;
+    for (let i = 0; i < 10; i++) weighted += Math.max(0, Number((killsByType || [])[i]) || 0) * (COMBAT_POINTS.weights[i] || 1);
+    if (weighted <= 0 && !won) return 0;
+    let raw = weighted * PVE_POINTS.kill + (won ? PVE_POINTS.win : 0);
+    if (grey) raw *= PVE_POINTS.greyFactor;
+    const factor = PVE_POINTS.repeatFactors[Math.min(Math.max(0, Number(repeatCount) || 0), PVE_POINTS.repeatFactors.length - 1)];
+    return Math.max(0, Math.round(raw * factor));
+}
+
+async function pvePointsApply(commanderId, coord, reportId, before, after, won, grey, now, log) {
+    try {
+        const kills = [];
+        for (let i = 0; i < 10; i++) kills.push(Math.max(0, ((before || [])[i] || 0) - ((after || [])[i] || 0)));
+        const since = new Date(now.getTime() - PVE_POINTS.windowHours * 3600000);
+        const rep = await pool.query('SELECT COUNT(*)::int AS n FROM pve_points_log WHERE commander_id = $1 AND coord = $2 AND created_at > $3', [Number(commanderId), String(coord), since]);
+        let points = pvePointsCompute(kills, won, (rep.rows[0] && rep.rows[0].n) || 0, grey);
+        if (points <= 0) return 0;
+        const day = await pool.query('SELECT COALESCE(SUM(points), 0)::int AS s FROM pve_points_log WHERE commander_id = $1 AND created_at > $2', [Number(commanderId), since]);
+        points = Math.min(points, Math.max(0, PVE_POINTS.dailyMax - ((day.rows[0] && day.rows[0].s) || 0)));
+        if (points <= 0) return 0;
+        const allianceId = await getAllianceIdForCommander(commanderId);
+        await pool.query('INSERT INTO pve_points_log (report_id, commander_id, alliance_id, coord, points, detail, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+            [String(reportId || ''), Number(commanderId), allianceId, String(coord), points, JSON.stringify({ kills, won: !!won, grey: !!grey }), now]);
+        if (allianceId) await pool.query('UPDATE alliances SET pve_points = pve_points + $2 WHERE id = $1', [allianceId, points]);
+        if (log) log.push('PvE-Kampfpunkte: ' + commanderId + ' +' + points);
+        return points;
+    } catch (e) {
+        console.error('[PvE-Kampfpunkte] Fehler:', e.message);
+        if (log) log.push('PvE-Kampfpunkte Fehler: ' + e.message);
+        return 0;
+    }
+}
+
+// Eigene PvE-Kampfpunkte (Summe, Anzahl Kaempfe, Rang unter allen Spielern)
+app.get('/pve-points/me', async (req, res) => {
+    const caller = await requireCaller(req, res); if (!caller) return;
+    try {
+        const me = await pool.query('SELECT COALESCE(SUM(points), 0)::int AS total, COUNT(*)::int AS fights FROM pve_points_log WHERE commander_id = $1', [Number(caller.commanderId)]);
+        const total = me.rows[0].total;
+        const better = await pool.query('SELECT COUNT(*)::int AS n FROM (SELECT commander_id, SUM(points) AS s FROM pve_points_log GROUP BY commander_id) t WHERE t.s > $1', [total]);
+        res.json({ success: true, total, fights: me.rows[0].fights, rank: total > 0 ? better.rows[0].n + 1 : 0 });
+    } catch (error) {
+        console.error('[PvE-Kampfpunkte] me Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Die PvE-Kampfpunkte sind gerade nicht erreichbar.' });   // LOCALIZE
+    }
+});
+
+// Allianzinterne PvE-Liste (nur Mitglieder), gleiche Form wie /alliance-combat-points
+app.get('/alliance-pve-points', async (req, res) => {
+    const commanderId = parseInt(req.query.commanderId, 10);
+    if (!commanderId) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });   // LOCALIZE
+    const caller = await requireCaller(req, res, { commanderId });
+    if (!caller) return;
+    try {
+        const allianceId = await getAllianceIdForCommander(caller.commanderId);
+        if (!allianceId) return res.status(404).json({ success: false, noAlliance: true, error: 'Du bist in keiner Allianz.' });   // LOCALIZE
+        const a = await pool.query('SELECT name, tag, pve_points FROM alliances WHERE id = $1', [allianceId]);
+        if (a.rows.length === 0) return res.status(404).json({ success: false, error: 'Allianz nicht gefunden.' });   // LOCALIZE
+        const sums = await pool.query(
+            `SELECT l.commander_id, SUM(l.points)::int AS points, COUNT(*)::int AS fights, MAX(h.commander_name) AS name
+             FROM pve_points_log l LEFT JOIN commander_highscore h ON h.commander_id = l.commander_id
+             WHERE l.alliance_id = $1 GROUP BY l.commander_id`, [allianceId]);
+        const members = await pool.query('SELECT commander_id, commander_name FROM alliance_members WHERE alliance_id = $1', [allianceId]);
+        const current = new Map(members.rows.map(m => [m.commander_id, m.commander_name || '']));
+        const byId = new Map();
+        for (const r of sums.rows) byId.set(r.commander_id, { commanderId: r.commander_id, name: r.name || current.get(r.commander_id) || '', points: r.points, fights: r.fights, member: current.has(r.commander_id) });
+        for (const [id, name] of current) if (!byId.has(id)) byId.set(id, { commanderId: id, name: name || '', points: 0, fights: 0, member: true });
+        const list = [...byId.values()].sort((x, y) => y.points - x.points || x.commanderId - y.commanderId);
+        list.forEach((e, i) => { e.rank = i + 1; if (!e.name) e.name = 'Gelöschter Commander'; });   // LOCALIZE
+        res.json({ success: true, allianceId, allianceName: a.rows[0].name, allianceTag: a.rows[0].tag, total: a.rows[0].pve_points || 0, members: list });
+    } catch (error) {
+        console.error('[PvE-Kampfpunkte] Liste Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Die PvE-Kampfpunkte sind gerade nicht erreichbar.' });   // LOCALIZE
+    }
+});
+
 // WICHTIG: Der Render-Server läuft in UTC, nicht in deutscher Zeit.
 // date.getHours() etc. würden also die Serverzeit zeigen (im Sommer
 // 2 Stunden, im Winter 1 Stunde hinter der deutschen Zeit). Über
@@ -8530,6 +8624,13 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // NEU 22.10.2026 (§38): Kampfpunkte (nur Mensch gegen Mensch) berechnen und den Allianz-Pools gutschreiben; Felder im Bericht setzen
     await combatPointsApply(report, now, log);
 
+    // NEU 02.12.2026 (§63): PvE-Kampfpunkte gegen Piratenposten (getrennt von den PvP-Punkten); Feld im Bericht
+    report.pvePoints = 0;
+    if (npcCtx) {
+        report.pvePoints = await pvePointsApply(attackerCommander.commanderId, destCoord, report.reportId, npcCtx.before, defenderAfterWarships, !!attackerWins,
+            !!(npcCtx.assess && npcCtx.assess.tier === 'grey'), now, log);
+    }
+
     // Bericht dauerhaft in der Datenbank speichern (eigene Zeile,
     // unabhängig von Mails/PlayFab) + Angreifer-Mail
     await saveReportToDatabase(report);
@@ -9162,6 +9263,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM commander_home WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§57)
             await client.query('DELETE FROM gift_share WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
             await client.query('DELETE FROM pirate_crate_loot WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
+            await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
             const dmRows = await client.query('DELETE FROM dm_messages WHERE sender_id = $1 OR recipient_id = $1', [commanderId]);   // NEU 07.11.2026 (§53): Privatnachrichten (gesendet und empfangen)
             summary.privateMessagesDeleted = dmRows.rowCount;
