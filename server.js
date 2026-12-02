@@ -8090,6 +8090,9 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             ownerInfo = npcCtx.ownerInfo;
             defenderCommander = npcCtx.commander;
             defenderPlanet = npcCtx.planet;
+            // NEU 02.12.2026 (T2): graue (harmlose) Posten geben nur ein Viertel der Beute
+            npcCtx.assess = npcAssessOf(npcPowerOf(attackerFleet.warships), npcPowerOf(npcCtx.before));
+            if (npcCtx.assess.tier === 'grey') npcCtx.lootFactor *= NPC_GREY_LOOT_FACTOR;
         }
     }
 
@@ -14532,6 +14535,18 @@ function npcPowerOf(ships) {
     let p = 0;
     for (let i = 0; i < 4; i++) p += (Number(ships && ships[i]) || 0) * NPC_SHIP_POWER[i];
     return p;
+}
+// NEU 02.12.2026 (T2 Gegner-Einschaetzung): Farbstufe eines Postens RELATIV zur eigenen Flotte (wie bei World of Warcraft).
+// ratio = Kampfkraft der Flotte / Kampfkraft des Postens. Grenzen VORLAEUFIG, werden mit dem Kampfsimulator an echten Verlusten kalibriert.
+// Muss mit dem Client (EnemyAssessment.cs) uebereinstimmen. Gegen echte Spieler gibt es KEINE Einschaetzung (bleibt verborgen).
+const NPC_ASSESS = [ { tier: 'grey', min: 8 }, { tier: 'green', min: 3 }, { tier: 'yellow', min: 1.8 }, { tier: 'orange', min: 1.3 }, { tier: 'red', min: 0.6 }, { tier: 'skull', min: 0 } ];
+const NPC_GREY_LOOT_FACTOR = 0.25;   // graue Posten: ein Viertel der Beute (und nie eine Kiste, siehe PIRATE_CRATE_GREY_RATIO)
+function npcAssessOf(attackerPower, npcPower) {
+    const a = Number(attackerPower) || 0, n = Number(npcPower) || 0;
+    if (n <= 0) return { tier: 'none', ratio: 0 };          // Posten ohne Schiffe: keine Einschaetzung, nichts aendert sich
+    const ratio = a / n;
+    for (const t of NPC_ASSESS) if (ratio >= t.min) return { tier: t.tier, ratio };
+    return { tier: 'skull', ratio };
 }
 function npcDangerOf(power) {
     let d = 1;
