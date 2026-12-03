@@ -7113,7 +7113,15 @@ async function serverTickHandler(req, res) {
                             await sendMail(commander, 'Forschung verworfen', `Die Forschung (Stufe ${rLevel}) wurde nicht übernommen: ${p62.text}.`, 1);   // LOCALIZE
                         } else {
                             if (p62) console.log(`[Forschung §62 Schatten] ${p62.code}: Commander ${commander.commanderId} Typ ${rType} Stufe ${rLevel} (${p62.text}) - noch uebernommen`);
-                            applyResearch(commander, rType, rLevel);
+                            // NEU 03.12.2026 (Nutzer): Forschung Stufe N braucht ein Labor Stufe N (auf irgendeinem Planeten des Spielers; der Client prueft den Startplaneten genau)
+                            const labP = await researchLabProblem(commander, rLevel);
+                            if (labP && researchLabRuleEnabled()) {
+                                console.warn(`[Forschung Labor] Commander ${commander.commanderId} Typ ${rType} Stufe ${rLevel} - verworfen (${labP})`);
+                                await sendMail(commander, 'Forschung verworfen', `Die Forschung (Stufe ${rLevel}) wurde nicht übernommen: ${labP}.`, 1);   // LOCALIZE
+                            } else {
+                                if (labP) console.log(`[Forschung Labor Schatten] Commander ${commander.commanderId} Typ ${rType} Stufe ${rLevel} (${labP}) - noch uebernommen`);
+                                applyResearch(commander, rType, rLevel);
+                            }
                         }
                     }
                     commander.activeResearch = null;
@@ -9185,6 +9193,22 @@ function research62Problem(commander, ar) {
         if ((end - start) / 1000 < min * 0.95) return { code: 'zeit', text: 'die Forschungszeit war zu kurz' };
     } else return { code: 'zeit', text: 'die Forschungszeit fehlt' };
     return null;
+}
+// NEU 03.12.2026: Labor-Regel (Forschung Stufe N braucht Labor N). Schalter RESEARCH_LAB_RULE=on verwirft, sonst nur Protokoll.
+// Quelle der Laborstufen: building_ledger (Index 6 = Labor), hoechste Stufe ueber alle Planeten des Spielers.
+function researchLabRuleEnabled() { return String(process.env.RESEARCH_LAB_RULE || 'off').toLowerCase() === 'on'; }
+async function researchLabProblem(commander, level) {
+    try {
+        const need = Math.max(1, Math.floor(Number(level) || 0));
+        const r = await pool.query('SELECT levels FROM building_ledger WHERE commander_id = $1', [Number(commander.commanderId)]);
+        if (r.rows.length === 0) return null;   // keine Beobachtung -> nichts behaupten
+        let best = 0;
+        for (const row of r.rows) {
+            const lv = typeof row.levels === 'string' ? JSON.parse(row.levels) : row.levels;
+            if (Array.isArray(lv)) best = Math.max(best, Number(lv[BUILD_GUARD.lab]) || 0);
+        }
+        return best < need ? 'kein Labor der Stufe ' + need + ' (höchstes: ' + best + ')' : null;   // LOCALIZE
+    } catch (e) { console.error('[Forschung Labor] Fehler:', e.message); return null; }
 }
 function research62Enforced(ar, now) {
     if (!RESEARCH62_ENFORCE_SINCE) return false;
