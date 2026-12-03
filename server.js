@@ -1772,6 +1772,12 @@ async function initDatabase() {
             id SERIAL PRIMARY KEY, fleet_id TEXT NOT NULL UNIQUE, commander_id INTEGER NOT NULL, origin_coord TEXT NOT NULL, dest_coord TEXT NOT NULL,
             items JSONB NOT NULL, departed_at TIMESTAMPTZ NOT NULL, arrive_at TIMESTAMPTZ NOT NULL, settled BOOLEAN NOT NULL DEFAULT false, settled_at TIMESTAMPTZ NULL);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_crate_shipments_open ON crate_shipments (commander_id) WHERE settled = false;`);
+        // NEU 03.12.2026 (§66 Reparatur-Werkstatt, K2): gefallene Kriegsschiffe, die repariert werden (eigene Schleife je Planet, der Server fuehrt die Zeit)
+        await pool.query(`CREATE TABLE IF NOT EXISTS repair_jobs (
+            id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL, ship_index INTEGER NOT NULL, count INTEGER NOT NULL,
+            report_id TEXT NOT NULL DEFAULT '', queued_at TIMESTAMPTZ NOT NULL DEFAULT now(), start_at TIMESTAMPTZ NOT NULL, ready_at TIMESTAMPTZ NOT NULL,
+            done BOOLEAN NOT NULL DEFAULT false, done_at TIMESTAMPTZ NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_repair_jobs_open ON repair_jobs (commander_id, coord) WHERE done = false;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS integrity_log (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_integrity_log_commander ON integrity_log (commander_id, id DESC);`);
@@ -6362,7 +6368,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -6972,11 +6978,24 @@ async function serverTickHandler(req, res) {
                             const updatedPlanet = built.planet;
                             updatedPlanet.lastProductionTickUtc = now.toISOString();
 
-                            await playfabServer('/Server/UpdateUserData', {
-                                PlayFabId: playFabId,
-                                Data: { [planetKey]: JSON.stringify(updatedPlanet) },
-                                Permission: 'Private'
-                            });
+                            // NEU 03.12.2026 (§66): fertige Reparatur-Auftraege dieses Planeten (erst abholen, bei Schreibfehler zuruecksetzen)
+                            let repairRows = [];
+                            try { repairRows = await repairClaimDue(commander.commanderId, coord, now); } catch (e) { repairRows = []; console.error('[Reparatur] Tick-Abholung:', e.message); }
+                            const repairPer = repairRows.length > 0 ? repairApply(updatedPlanet, repairRows) : null;
+
+                            try {
+                                await playfabServer('/Server/UpdateUserData', {
+                                    PlayFabId: playFabId,
+                                    Data: { [planetKey]: JSON.stringify(updatedPlanet) },
+                                    Permission: 'Private'
+                                });
+                            } catch (writeError) { await repairUnclaim(repairRows); throw writeError; }
+                            if (repairPer) {
+                                const nRep = repairPer.reduce((a, n) => a + n, 0);
+                                await sendMail(commander, 'Reparatur abgeschlossen', `Die Reparatur-Werkstatt auf ${coord} hat ${nRep} Kriegsschiffe fertiggestellt. Sie stehen wieder auf dem Planeten.`, 2);   // LOCALIZE
+                                changed = true;
+                                log.push(`Reparatur fertig: ${playFabId} ${coord} (${nRep} Schiffe)`);
+                            }
 
                             if (readLevels) await buildGuardRecord(commander.commanderId, coord, readLevels, updatedPlanet.buildings, now);   // NEU 02.12.2026 (§64): nur Protokoll
 
@@ -8665,8 +8684,37 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         } catch (e) { log.push(`Truemmer beim Vertreiben Fehler: ${e.message}`); }
     }
 
-    // PHASE 8: Reparatur
-    const attackerRepairBonus = REPAIR_BASE + ((attackerCommander?.reparatur || 0) * 0.01);
+    // PHASE 8: Reparatur. NEU 03.12.2026 (§66): mit REPAIR_WORKSHOP=on kommt ein Teil der Gefallenen in die Reparatur-Werkstatt (Zeitschleife), sonst Sofort-Reparatur wie bisher.
+    let workshopUsed = false;
+    if (repairWorkshopEnabled()) {
+        try {
+            const lossesOf = (before, after) => Array.from({ length: 10 }, (_, i) => Math.max(0, (Number((before || [])[i]) || 0) - (Number((after || [])[i]) || 0)));
+            const home = async c => { try { return await crateHomeFor(c); } catch (e) { return ''; } };
+            // Angreifer: Abflug-Kolonie, ohne Werft die Heimat
+            let attPlace = { coord: attackerFleet.originCoord, planet: null };
+            try {
+                const key = `planet_${String(attackerFleet.originCoord).replace(/:/g, '_')}`;
+                const pd = await playfabServer('/Server/GetUserData', { PlayFabId: attackerPlayFabId, Keys: [key] });
+                if (pd.Data && pd.Data[key]) attPlace.planet = JSON.parse(pd.Data[key].Value);
+            } catch (e) { attPlace.planet = null; }
+            if (repairYardLevel(attPlace.planet) === 0) { const h = await home(attackerCommander); if (h) attPlace = { coord: h, planet: null }; }
+            const attQ = await repairQueue(attackerCommander, attPlace, lossesOf(attackerFleet.warships, attackerAfterWarships), report.reportId, now);
+            let defQ = null;
+            if (defenderPlanet && !npcCtx && !expelMode && defenderCommander) {
+                let defPlace = { coord: destCoord, planet: defenderPlanet };
+                if (repairYardLevel(defenderPlanet) === 0) { const h = await home(defenderCommander); if (h) defPlace = { coord: h, planet: null }; }
+                defQ = await repairQueue(defenderCommander, defPlace, lossesOf(defWarships, defenderAfterWarships), report.reportId, now);
+            }
+            report.repair = { att: attQ, def: defQ };
+            workshopUsed = true;
+        } catch (e) {
+            console.error('[Reparatur-Werkstatt] Fehler, Sofort-Reparatur wie bisher:', e.message);
+            log.push(`Reparatur-Werkstatt Fehler, Rueckfall auf Sofort-Reparatur: ${e.message}`);
+            workshopUsed = false;
+            report.repair = null;
+        }
+    }
+    const attackerRepairBonus = workshopUsed ? 0 : REPAIR_BASE + ((attackerCommander?.reparatur || 0) * 0.01);
     for (let i = 0; i < 10; i++) {
         const losses = (attackerFleet.warships[i] || 0) - attackerAfterWarships[i];
         if (losses <= 0) continue;
@@ -8677,7 +8725,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             attackerParticipant.totalRepaired += repaired;
         }
     }
-    if (defenderPlanet && !npcCtx) {
+    if (defenderPlanet && !npcCtx && !workshopUsed) {
         const defRepairBonus = REPAIR_BASE + ((defenderCommander?.reparatur || 0) * 0.01);
         for (let i = 0; i < 10; i++) {
             const losses = (defWarships[i] || 0) - defenderAfterWarships[i];
@@ -9092,6 +9140,9 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
             if (isAttackerMail) body += '\nErbeutete Kisten: ' + nCrates + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
             else if (isPlanetOwner) body += '\nGeraubte Kisten: ' + nCrates;   // LOCALIZE
         }
+        { const rp = report.repair ? (isAttackerMail ? report.repair.att : (isPlanetOwner ? report.repair.def : null)) : null;   // NEU 03.12.2026 (§66)
+          if (rp && rp.total > 0) body += '\nReparatur-Werkstatt (' + rp.coord + '): ' + rp.total + ' Kriegsschiffe in Reparatur, fertig am ' + formatTimestamp(new Date(rp.readyUtc));   // LOCALIZE
+        }
         if (isPlanetOwner) { const debris = stationedRecyclingText(report); if (debris) body += '\n' + debris; }   // NEU 18.10.2026 (§33): Truemmer auf dem Planeten
         if (report.terraformAborted)     // NEU 18.10.2026 (§32)
             body += isAttackerMail
@@ -9452,6 +9503,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
+            await client.query('DELETE FROM repair_jobs WHERE commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§66)
             await client.query('DELETE FROM integrity_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
             const dmRows = await client.query('DELETE FROM dm_messages WHERE sender_id = $1 OR recipient_id = $1', [commanderId]);   // NEU 07.11.2026 (§53): Privatnachrichten (gesendet und empfangen)
@@ -12708,6 +12760,107 @@ async function shopPurchaseInventoryItem(req, res, item, quantity) {
     });
     return res.status(outcome.status).json(outcome.body);
 }
+
+// #####################################################################
+// §66  REPARATUR-WERKSTATT (NEU 03.12.2026, K2; Altan: Variante A, "Werft reicht")
+//      Ersetzt die Sofort-Reparatur (Phase 8, REPAIR_BASE 10 %) durch eine ZEITSCHLEIFE. Schalter REPAIR_WORKSHOP (Render-Variable, Standard AUS = alte Sofort-Reparatur).
+//      - Anteil der gefallenen Kriegsschiffe (je Seite, Mensch): 50 % + 1 Prozentpunkt je Stufe Feldreparatur, hoechstens 68 %. Der Rest ist endgueltig weg.
+//      - Ort: Verteidiger = Planet des Kampfes, Angreifer = Abflug-Kolonie. Dort muss eine Werft stehen; sonst die HEIMAT (Vorschlag, Altan bestaetigt "Werft reicht").
+//      - Dauer je Schiff = halbe Bauzeit (ECON_SHIP_BUILD_MINUTES / 2), Bonus Werft 3 %/Stufe + Ingenieurswesen 1 %/Stufe (zusammen hoechstens 50 %), Docks = 1 + Werftstufe/3 arbeiten parallel.
+//      - EIGENE Schleife je Planet (Auftraege nacheinander), unabhaengig von der Bauschleife der Docks (Vorrang-Frage entfaellt).
+//      - Abschluss im Server-Tick (Schiffe gehen auf den Planeten, Mail "Reparatur abgeschlossen"). Aufträge auf Planeten, die nicht mehr dem Spieler gehoeren, bleiben offen.
+//      - Gaeste (stationierte Flotten, §33) reparieren weiter sofort (stationedRepair).
+//      GET /repair/list: meine offenen Auftraege (fuer den Docks-Reiter "Reparatur-Werkstatt").
+// #####################################################################
+const REPAIR_WS = { baseShare: 0.50, perLevel: 0.01, maxShare: 0.68, timeFactor: 0.5, yardBonus: 0.03, engBonus: 0.01, maxTimeBonus: 0.5, yardIndex: 5, defaultMinutes: 360 };
+
+function repairWorkshopEnabled() { return String(process.env.REPAIR_WORKSHOP || 'off').toLowerCase() === 'on'; }
+
+// Anteil der Gefallenen, die in die Werkstatt kommen (0..1)
+function repairShare(reparaturLevel) {
+    const l = Math.max(0, Math.floor(Number(reparaturLevel) || 0));
+    return Math.min(REPAIR_WS.maxShare, REPAIR_WS.baseShare + REPAIR_WS.perLevel * l);
+}
+
+function repairYardLevel(planet) { const l = planet && Array.isArray(planet.buildings) ? Math.floor(Number(planet.buildings[REPAIR_WS.yardIndex]) || 0) : 0; return l > 0 ? l : 0; }
+function repairDocks(yardLevel) { return 1 + Math.floor(Math.max(0, yardLevel) / 3); }
+
+// Sekunden fuer 'count' Schiffe des Typs 'shipIndex' (parallele Docks, halbe Bauzeit, Boni)
+function repairSeconds(shipIndex, count, yardLevel, ingenieurLevel) {
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    if (n === 0) return 0;
+    const mins = (ECON_SHIP_BUILD_MINUTES.warship && ECON_SHIP_BUILD_MINUTES.warship[shipIndex]) || REPAIR_WS.defaultMinutes;
+    const bonus = Math.min(REPAIR_WS.maxTimeBonus, REPAIR_WS.yardBonus * Math.max(0, yardLevel) + REPAIR_WS.engBonus * Math.max(0, Math.floor(Number(ingenieurLevel) || 0)));
+    const per = mins * 60 * REPAIR_WS.timeFactor * (1 - bonus);
+    return Math.ceil(Math.ceil(n / repairDocks(yardLevel)) * per);
+}
+
+// Wie viele der Gefallenen kommen in die Werkstatt? losses = Verluste je Kriegsschiff-Typ. Zufallsrundung, damit auch kleine Mengen im Mittel stimmen (rnd 0..1).
+function repairPick(losses, share, rnd) {
+    return (losses || []).map(n => {
+        const x = Math.max(0, Math.floor(Number(n) || 0)) * share;
+        const base = Math.floor(x);
+        return base + ((rnd() < (x - base)) ? 1 : 0);
+    });
+}
+
+// Auftraege nacheinander einplanen. queueEnd = Ende der bisherigen Schleife dieses Planeten (ms, 0 = frei). Liefert [{ idx, count, startMs, readyMs }] und das neue Ende.
+function repairSchedule(picked, nowMs, queueEndMs, yardLevel, ingenieurLevel) {
+    let t = Math.max(nowMs, queueEndMs || 0);
+    const jobs = [];
+    for (let i = 0; i < picked.length; i++) {
+        const c = Math.floor(Number(picked[i]) || 0);
+        if (c <= 0) continue;
+        const sec = repairSeconds(i, c, yardLevel, ingenieurLevel);
+        jobs.push({ idx: i, count: c, startMs: t, readyMs: t + sec * 1000 });
+        t += sec * 1000;
+    }
+    return { jobs, endMs: t };
+}
+
+// Auftraege fuer EINE Seite eintragen. place = { coord, planet|null (fuer Werftstufe) }. Liefert { coord, ships[10], total, readyUtc } oder null.
+async function repairQueue(commander, place, losses, reportId, now) {
+    if (!commander || !(Number(commander.commanderId) >= 1000000)) return null;
+    const picked = repairPick(losses, repairShare(commander.reparatur), Math.random);
+    if (!picked.some(n => n > 0)) return null;
+    const yard = repairYardLevel(place.planet);
+    const q = await pool.query('SELECT MAX(ready_at) AS e FROM repair_jobs WHERE commander_id = $1 AND coord = $2 AND done = false', [commander.commanderId, place.coord]);
+    const endMs = q.rows[0] && q.rows[0].e ? new Date(q.rows[0].e).getTime() : 0;
+    const plan = repairSchedule(picked, now.getTime(), endMs, yard, commander.ingenieurwesen);
+    for (const j of plan.jobs) {
+        await pool.query('INSERT INTO repair_jobs (commander_id, coord, ship_index, count, report_id, start_at, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+            [commander.commanderId, place.coord, j.idx, j.count, String(reportId || ''), new Date(j.startMs), new Date(j.readyMs)]);
+    }
+    return { coord: place.coord, ships: picked, total: picked.reduce((a, n) => a + n, 0), readyUtc: new Date(plan.endMs).toISOString() };
+}
+
+// Fertige Auftraege eines Planeten abholen (markiert sie als erledigt und liefert sie). Wird im Tick vor dem Schreiben des Planeten aufgerufen.
+async function repairClaimDue(commanderId, coord, now) {
+    const r = await pool.query('UPDATE repair_jobs SET done = true, done_at = $3 WHERE id IN (SELECT id FROM repair_jobs WHERE commander_id = $1 AND coord = $2 AND done = false AND ready_at <= $3 ORDER BY id LIMIT 100) RETURNING id, ship_index, count',
+        [commanderId, coord, now]);
+    return r.rows;
+}
+async function repairUnclaim(rows) {
+    if (!rows || rows.length === 0) return;
+    try { await pool.query('UPDATE repair_jobs SET done = false, done_at = NULL WHERE id = ANY($1::int[])', [rows.map(r => r.id)]); }
+    catch (e) { console.error('[Reparatur] AUFTRAEGE NICHT ZURUECKGESETZT (ids ' + rows.map(r => r.id).join(',') + '):', e.message); }
+}
+// Gutschrift auf dem Planeten (mutiert planet.warships) und Mail-Text
+function repairApply(planet, rows) {
+    if (!Array.isArray(planet.warships)) planet.warships = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const per = new Array(10).fill(0);
+    for (const r of rows) { const i = Number(r.ship_index), c = Number(r.count) || 0; if (i >= 0 && i < 10 && c > 0) { planet.warships[i] = (planet.warships[i] || 0) + c; per[i] += c; } }
+    return per;
+}
+
+app.get('/repair/list', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        const r = await pool.query('SELECT coord, ship_index, count, start_at, ready_at, report_id FROM repair_jobs WHERE commander_id = $1 AND done = false ORDER BY ready_at', [who.commanderId]);
+        res.json({ success: true, enabled: repairWorkshopEnabled(), jobs: r.rows.map(x => ({ coord: x.coord, shipIndex: x.ship_index, count: x.count, startAt: new Date(x.start_at).toISOString(), readyAt: new Date(x.ready_at).toISOString(), reportId: x.report_id })) });
+    } catch (e) { console.error('[Reparatur] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
 
 // -------------------------------------------------------
 // GET /inventory - mein Inventar (nur Gegenstaende mit Anzahl > 0) + der komplette Katalog
