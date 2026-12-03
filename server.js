@@ -8485,7 +8485,12 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     let rulesInput = null;
     if (rulesMode !== 'off' && combatEngine !== 'v1' && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && Number(attackerCommander.commanderId) >= 1000000) {
         const atWar = await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
-        rulesInput = { mode: atWar ? 'raidWar' : 'raid' };
+        // NEU 03.12.2026 (K4): Angriffsart des Spielers (Flottenfeld attackMode). Vernichtung gibt es NUR im Krieg; sonst wird der Angriff ein normaler Raubzug (Mail-Hinweis im Bericht).
+        const askedAnnihilation = String(attackerFleet.attackMode || '').toLowerCase() === 'annihilation';
+        const annihilation = askedAnnihilation && atWar;
+        rulesInput = { mode: annihilation ? 'annihilation' : (atWar ? 'raidWar' : 'raid') };
+        report.attackMode = annihilation ? 'annihilation' : 'raid';
+        if (askedAnnihilation && !atWar) report.attackModeDowngraded = true;
     } else rulesMode = 'off';
     const rulesLive = rulesMode === 'on' && combatEngine === 'v2';
     let v2Result = null;
@@ -8629,7 +8634,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             try {
                 const warNow = rulesInput ? rulesInput.mode === 'raidWar' : await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
                 lootProt = lootProtectedShare(treasuryLevelOf(defenderPlanet), defenderCommander.wirtschaftslehre);
-                lootShare = lootShareFor(warNow ? 'raidWar' : 'raid', attackerCommander.militaertechnik);
+                lootShare = lootShareFor(rulesInput && rulesInput.mode === 'annihilation' ? 'annihilation' : (warNow ? 'raidWar' : 'raid'), attackerCommander.militaertechnik);
                 report.lootRules = { protectedPercent: Math.round(lootProt * 100), sharePercent: Math.round(lootShare * 100) };
             } catch (e) { lootProt = 0; lootShare = LOOT_MAX_SHARE; log.push(`Beute-Regeln Fehler, alte Regel: ${e.message}`); }
         }
@@ -9167,6 +9172,10 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         body = `Das planetare Schild hat gehalten. Wir mussten uns zurückziehen.`;
     } else {
         body = `${victory ? 'Sieg' : 'Niederlage'} bei ${report.planetCoord}.\nEigene Verluste: ${ownLosses}\nFeindliche Verluste: ${enemyLosses}`;
+        if (report.attackMode === 'annihilation') body += '\nAngriffsart: Vernichtung (der Kampf lief, bis eine Flotte zerschlagen war)';   // LOCALIZE
+        else if (report.attackModeDowngraded && isAttackerMail) body += '\nHinweis: Vernichtung ist nur im Krieg möglich - der Angriff lief als normaler Raubzug';   // LOCALIZE
+        if (report.capitulated) body += isAttackerMail ? '\nDer Verteidiger hat kapituliert.' : '\nDu hast kapituliert, um die Flotte zu retten.';   // LOCALIZE   NEU 03.12.2026 (K1)
+        else if (report.attackerRetreated && report.rulesMode) body += isAttackerMail ? '\nDie Flotte hat sich zurückgezogen, bevor der Kampf aussichtslos wurde.' : '\nDer Angreifer hat sich zurückgezogen.';   // LOCALIZE   NEU 03.12.2026 (K1)
         if (report.lootRules && isPlanetOwner && report.lootRules.protectedPercent > 0) body += '\nGeschützt durch Schatzkammer und Wirtschaftslehre: ' + report.lootRules.protectedPercent + ' % deiner Rohstoffe';   // LOCALIZE
         if (report.lootCrates && Object.keys(report.lootCrates).length > 0) {   // NEU 02.12.2026 (§65 Schritt 3)
             const nCrates = Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0);
