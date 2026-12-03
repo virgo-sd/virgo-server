@@ -13253,6 +13253,16 @@ app.get('/siege/blocked', async (req, res) => {
     catch (e) { console.error('[Belagerung] blocked:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
+// NEU 03.12.2026 (Client-Paket Kampf): welche der neuen Kampf-Schalter sind AN? Der Client zeigt Knoepfe/Reiter nur dann, wenn der Server sie freigeschaltet hat -
+// so laesst sich jeder Schalter spaeter ohne neuen Build umlegen. Nur Ja/Nein, keine Zahlen.
+app.get('/combat/features', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled() });
+    } catch (e) { console.error('[Kampf] features:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
 // -------------------------------------------------------
 // GET /inventory - mein Inventar (nur Gegenstaende mit Anzahl > 0) + der komplette Katalog
 // -------------------------------------------------------
