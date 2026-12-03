@@ -1782,6 +1782,13 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS debris_fields (
             coord TEXT PRIMARY KEY, owner_commander_id INTEGER NOT NULL DEFAULT 0, r0 BIGINT NOT NULL DEFAULT 0, r1 BIGINT NOT NULL DEFAULT 0, r2 BIGINT NOT NULL DEFAULT 0, r3 BIGINT NOT NULL DEFAULT 0,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL, owner_only_until TIMESTAMPTZ NOT NULL);`);
+        // NEU 03.12.2026 (§68 Belagerung, K5): feindliche Flotten, die einen Planeten im Krieg belagern (Mission 12). Der Server fuehrt Zeit und Flotten, nicht der Client.
+        await pool.query(`CREATE TABLE IF NOT EXISTS sieges (
+            coord TEXT PRIMARY KEY, besieged_commander_id INTEGER NOT NULL, besieged_name TEXT NOT NULL DEFAULT '', started_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL);`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS siege_fleets (
+            fleet_id TEXT PRIMARY KEY, coord TEXT NOT NULL, owner_commander_id INTEGER NOT NULL, owner_playfab_id TEXT NOT NULL, owner_name TEXT NOT NULL DEFAULT '', origin_coord TEXT NOT NULL,
+            fleet JSONB NOT NULL, arrived_at TIMESTAMPTZ NOT NULL DEFAULT now(), ready_at TIMESTAMPTZ NOT NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_siege_fleets_coord ON siege_fleets (coord);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS integrity_log (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_integrity_log_commander ON integrity_log (commander_id, id DESC);`);
@@ -6372,7 +6379,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -6722,6 +6729,7 @@ function classifyFleetMission(mission) {
     if (m === 10 || m === 'return') return 'return';
     if (m === 6 || m === 'stationing') return 'stationing';   // NEU 18.10.2026 (§33)
     if (m === 11 || m === 'salvage') return 'salvage';        // NEU 03.12.2026 (§67)
+    if (m === 12 || m === 'siege') return 'siege';            // NEU 03.12.2026 (§68)
     if (m === undefined || m === null || m === 0 || m === 1 || m === 2 || m === 4 ||
         m === 'transfer' || m === 'transport' || m === 'verladen' || m === 'colonize' || m === 'colonization')
         return 'client';
@@ -7050,6 +7058,10 @@ async function serverTickHandler(req, res) {
                             if (returnFleet) returnFleets.push(returnFleet);
                         } else if (missionKind === 'return') {
                             await processReturn(playFabId, commander, fleet, log);
+                        } else if (missionKind === 'siege') {
+                            // NEU 03.12.2026 (§68): Belagerung beginnen / beitreten
+                            const siegeHome = await processSiegeArrival(playFabId, commander, fleet, now);
+                            if (siegeHome) returnFleets.push(siegeHome);
                         } else if (missionKind === 'salvage') {
                             // NEU 03.12.2026 (§67): Wrackfeld bergen
                             const salvageHome = await processSalvageArrival(playFabId, commander, fleet, now);
@@ -7147,6 +7159,7 @@ async function serverTickHandler(req, res) {
     // NEU: Allianz-Punkte + Freundschafts-Ablauf — laufen NACH der
     // Spieler-Schleife oben, damit die Allianz-Aggregation die in DIESEM
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
+    try { await siegeSweep(log, now); } catch (e) { console.error('[Belagerung] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§68)
     try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
     await updateAllianceHighscore(log);
     await expireOldFriendships(log);
@@ -9574,6 +9587,8 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
             await client.query('DELETE FROM repair_jobs WHERE commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§66)
+            await client.query('DELETE FROM siege_fleets WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§68)
+            await client.query('DELETE FROM sieges WHERE besieged_commander_id = $1', [commanderId]);
             await client.query('UPDATE debris_fields SET owner_commander_id = 0 WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§67): Felder bleiben, der Name verschwindet
             await client.query('DELETE FROM integrity_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
@@ -13021,6 +13036,221 @@ app.get('/debris/list', async (req, res) => {
             mine: Number(x.owner_commander_id) === Number(who.commanderId) }));
         res.json({ success: true, enabled: debrisEnabled(), yield: debrisYield(0), fields: out });
     } catch (e) { console.error('[Wrackfelder] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// #####################################################################
+// §68  BELAGERUNG (NEU 03.12.2026, K5; Altan: feindliche Stationierung im Krieg, Flugnummer im Allianz-Chat, in der Galaxie sichtbar, Attacke / Bereitschaftscheck / Rueckzug)
+//      Schalter SIEGE=on (Render-Variable, Standard AUS: Mission 12 kehrt dann sofort heim).
+//      - Mission 12 (Belagerung): nur gegen einen Spielerplaneten, mit dem der Belagerer im KRIEG ist (persoenlich oder Allianz), nie gegen eigene Planeten.
+//      - Die Flotte bleibt am Planeten (Tabelle siege_fleets); weitere Flotten (auch von Verbuendeten) koennen beitreten (max. 10). Die Belagerung endet nach 72 Std., wenn kein Krieg mehr herrscht oder wenn alle Flotten abgezogen sind.
+//      - Die FLUGNUMMER (fleetId) ist der Schluessel: GET /siege/info?fleetId= zeigt, was dahinter steckt (zum Teilen im Allianz-Chat).
+//      - Knoepfe: POST /siege/attack {fleetId} (Sturmangriff; fruehestens 1 Std. nach der Ankunft; danach Rueckflug), POST /siege/check {fleetId} (Bereitschaftscheck: grobe Einschaetzung der Verteidigung),
+//        POST /siege/withdraw {fleetId} (Rueckzug).
+//      - Zivilflug des belagerten Planeten steht still: siegeBlocked(coord) (GET /siege/blocked?coord=). Die Pruefung beim Start macht der Client (T8), der Server prueft sie bei Kisten-Transporten.
+//      - Sturmangriff = ein ganz normaler Angriff (Mission 3) der Belagerungsflotte, damit Kampf, Beute, Regeln und Berichte nichts Neues brauchen.
+// #####################################################################
+const SIEGE = { maxHours: 72, minWaitMinutes: 60, maxFleets: 10, attackDelaySeconds: 5 };
+function siegeEnabled() { return String(process.env.SIEGE || 'off').toLowerCase() === 'on'; }
+
+// Grobe Einschaetzung aus dem Staerkeverhaeltnis (Angreifer zu Verteidiger) - bewusst keine Zahlen
+function siegeAssessment(ratio) {
+    if (!(ratio >= 0)) return { code: 'unknown', text: 'Keine verlässliche Einschätzung möglich.' };   // LOCALIZE
+    if (ratio >= 2.5) return { code: 'overwhelming', text: 'Die Verteidigung wird voraussichtlich kapitulieren oder schnell zusammenbrechen.' };   // LOCALIZE
+    if (ratio >= 1.3) return { code: 'superior', text: 'Wir sind der Verteidigung klar überlegen.' };   // LOCALIZE
+    if (ratio >= 0.8) return { code: 'even', text: 'Ein ausgeglichenes Kräfteverhältnis - der Ausgang ist offen.' };   // LOCALIZE
+    if (ratio >= 0.5) return { code: 'inferior', text: 'Die Verteidigung ist uns überlegen. Ein Angriff wäre riskant.' };   // LOCALIZE
+    return { code: 'hopeless', text: 'Aussichtslos - die Verteidigung ist weit stärker.' };   // LOCALIZE
+}
+
+async function siegeBlocked(coord) {
+    const r = await pool.query('SELECT 1 FROM sieges WHERE coord = $1 AND expires_at > now()', [String(coord)]);
+    return r.rows.length > 0;
+}
+
+async function processSiegeArrival(playFabId, commander, fleet, now) {
+    const back = () => buildReturnFleet(fleet, now, fleet.warships, fleet.ressources);
+    const no = async reason => { await sendMail(commander, 'Belagerung nicht möglich', `Flotte ${fleet.fleetId}: ${reason} Die Flotte kehrt nach ${fleet.originCoord} zurück.`, 1); return back(); };   // LOCALIZE
+    if (!siegeEnabled()) return await no('Belagerungen sind noch nicht freigeschaltet.');   // LOCALIZE
+    const launchProblem = fleetLaunchProblem(fleet, commander);
+    if (launchProblem) { await fleetLaunchRejected(commander, fleet, launchProblem, null); return back(); }
+    const coord = fleet.destinationCoord;
+    const reg = (await pool.query('SELECT owner_commander_id, kind, owner_name FROM planet_registry WHERE coord = $1', [coord])).rows[0];
+    if (!reg || reg.kind !== 'player') return await no('Das Ziel ist kein bewohnter Spielerplanet.');   // LOCALIZE
+    if (Number(reg.owner_commander_id) === Number(commander.commanderId)) return await no('Eigene Planeten kann man nicht belagern.');   // LOCALIZE
+    if (!(await combatWarBetween(commander.commanderId, reg.owner_commander_id))) return await no('Eine Belagerung ist nur im Krieg möglich.');   // LOCALIZE
+    const cnt = Number((await pool.query('SELECT COUNT(*)::int AS n FROM siege_fleets WHERE coord = $1', [coord])).rows[0].n);
+    if (cnt >= SIEGE.maxFleets) return await no(`Der Planet wird schon von ${SIEGE.maxFleets} Flotten belagert.`);   // LOCALIZE
+    const expires = new Date(now.getTime() + SIEGE.maxHours * 3600000), ready = new Date(now.getTime() + SIEGE.minWaitMinutes * 60000);
+    const isNew = (await pool.query('INSERT INTO sieges (coord, besieged_commander_id, besieged_name, expires_at) VALUES ($1, $2, $3, $4) ON CONFLICT (coord) DO NOTHING RETURNING coord',
+        [coord, reg.owner_commander_id, reg.owner_name || '', expires])).rows.length > 0;
+    const stored = Object.assign({}, fleet, { hasArrived: true });
+    const ins = await pool.query('INSERT INTO siege_fleets (fleet_id, coord, owner_commander_id, owner_playfab_id, owner_name, origin_coord, fleet, arrived_at, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9) ON CONFLICT (fleet_id) DO NOTHING RETURNING fleet_id',
+        [fleet.fleetId, coord, commander.commanderId, playFabId, commander.visibleName || '', fleet.originCoord, JSON.stringify(stored), now, ready]);
+    if (ins.rows.length === 0) return null;   // schon verbucht (doppelte Verarbeitung)
+    await sendMail(commander, isNew ? 'Belagerung begonnen' : 'Belagerung beigetreten',   // LOCALIZE
+        `Deine Flotte ${fleet.fleetId} ${isNew ? 'belagert' : 'hat sich der Belagerung angeschlossen:'} ${coord} (${reg.owner_name}). Flugnummer zum Teilen im Allianz-Chat: ${fleet.fleetId}. Sturmangriff möglich ab ${formatTimestamp(ready)}; die Belagerung endet spätestens ${SIEGE.maxHours} Std. nach Beginn.`, 1);
+    try {
+        await stationedMailTo(reg.owner_commander_id, 'Dein Planet wird belagert', `${commander.visibleName} belagert ${coord} mit einer Flotte (${stationedTotal(fleet)} Schiffe). Solange die Belagerung dauert, stehen die zivilen Flüge dieses Planeten still. Du kannst die Belagerer mit deiner Flotte angreifen oder abwarten.`, 1);   // LOCALIZE
+    } catch (e) { /* nur Hinweis */ }
+    return null;
+}
+
+// Flotte aus der Belagerung -> Angriff (Mission 3) bzw. Rueckflug in die Kommandodaten des Besitzers schreiben
+async function siegeReleaseFleet(row, asAttack, attackMode, now) {
+    const stored = typeof row.fleet === 'string' ? JSON.parse(row.fleet) : row.fleet;
+    const commander = await stationedLoadCommanderData(row.owner_playfab_id);
+    if (!commander) throw new Error('Kommandodaten nicht lesbar');
+    let out;
+    if (asAttack) {
+        const dist = calculateFlightTime(stored.originCoord, stored.destinationCoord, stored.engineLevel || 1, stored.fuelFactor || 1);
+        const arrive = new Date(now.getTime() + SIEGE.attackDelaySeconds * 1000);
+        out = Object.assign({}, stored, { fleetId: stored.fleetId + '-S' + (now.getTime() % 1000000), mission: 3, departureUtc: new Date(arrive.getTime() - dist * 1000).toISOString(), arrivalUtc: arrive.toISOString(),
+            hasArrived: false, isReturnFlight: false, attackMode: attackMode === 'annihilation' ? 'annihilation' : 'raid' });
+    } else {
+        out = buildReturnFleet(stored, now, stored.warships, stored.ressources);
+    }
+    if (!Array.isArray(commander.activeFleets)) commander.activeFleets = [];
+    commander.activeFleets.push(out);
+    await stationedSaveCommanderData(row.owner_playfab_id, commander);
+    return out;
+}
+
+// Tick: Belagerungen beenden (abgelaufen, Krieg vorbei, keine Flotten mehr); die Flotten fliegen heim
+async function siegeSweep(log, now) {
+    const sieges = (await pool.query('SELECT s.coord, s.besieged_commander_id, s.expires_at, (SELECT COUNT(*)::int FROM siege_fleets f WHERE f.coord = s.coord) AS n FROM sieges s ORDER BY s.started_at LIMIT 40')).rows;
+    for (const sg of sieges) {
+        let end = '';
+        if (Number(sg.n) === 0) end = 'leer';
+        else if (new Date(sg.expires_at) <= now) end = 'abgelaufen';
+        else {
+            const fl = (await pool.query('SELECT DISTINCT owner_commander_id FROM siege_fleets WHERE coord = $1', [sg.coord])).rows;
+            let anyWar = false;
+            for (const o of fl) if (await combatWarBetween(o.owner_commander_id, sg.besieged_commander_id)) { anyWar = true; break; }
+            if (!anyWar) end = 'Krieg beendet';
+        }
+        if (!end) continue;
+        const rows = (await pool.query('SELECT fleet_id, owner_commander_id, owner_playfab_id, fleet FROM siege_fleets WHERE coord = $1', [sg.coord])).rows;
+        let failed = false;
+        for (const row of rows) {
+            try {
+                await siegeReleaseFleet(row, false, '', now);
+                await pool.query('DELETE FROM siege_fleets WHERE fleet_id = $1', [row.fleet_id]);
+            } catch (e) { failed = true; console.error('[Belagerung] Flotte nicht heimgeschickt:', row.fleet_id, e.message); }
+        }
+        if (!failed) {
+            await pool.query('DELETE FROM sieges WHERE coord = $1', [sg.coord]);
+            log.push(`Belagerung beendet (${end}): ${sg.coord}`);
+            try { await stationedMailTo(sg.besieged_commander_id, 'Belagerung beendet', `Die Belagerung von ${sg.coord} ist beendet (${end}). Die zivilen Flüge laufen wieder.`, 1); } catch (e) { /* nur Hinweis */ }   // LOCALIZE
+        }
+    }
+}
+
+async function siegeCaller(req, res) {
+    const commanderId = parseInt(req.body && req.body.commanderId, 10);
+    const fleetId = String((req.body && req.body.fleetId) || '').slice(0, 80);
+    if (!commanderId || !fleetId) { res.status(400).json({ success: false, error: 'Ungültige Angaben.' }); return null; }
+    const caller = await requireCaller(req, res, { commanderId });
+    if (!caller) return null;
+    const row = (await pool.query('SELECT fleet_id, coord, owner_commander_id, owner_playfab_id, owner_name, origin_coord, fleet, ready_at FROM siege_fleets WHERE fleet_id = $1', [fleetId])).rows[0];
+    if (!row || Number(row.owner_commander_id) !== Number(commanderId)) { res.status(404).json({ success: false, error: 'Diese Flotte belagert gerade nichts.' }); return null; }   // LOCALIZE
+    return { caller, row, commanderId, fleetId };
+}
+
+app.post('/siege/attack', async (req, res) => {
+    try {
+        const c = await siegeCaller(req, res); if (!c) return;
+        const now = new Date();
+        if (!siegeEnabled()) return res.status(409).json({ success: false, error: 'Belagerungen sind noch nicht freigeschaltet.' });   // LOCALIZE
+        if (new Date(c.row.ready_at) > now) return res.status(409).json({ success: false, error: 'Der Sturmangriff ist erst ab ' + formatTimestamp(new Date(c.row.ready_at)) + ' möglich.', readyAt: new Date(c.row.ready_at).toISOString() });   // LOCALIZE
+        const sg = (await pool.query('SELECT besieged_commander_id FROM sieges WHERE coord = $1', [c.row.coord])).rows[0];
+        if (!sg || !(await combatWarBetween(c.commanderId, sg.besieged_commander_id))) return res.status(409).json({ success: false, error: 'Es herrscht kein Krieg mehr - die Belagerung wird aufgehoben.' });   // LOCALIZE
+        const mode = String((req.body && req.body.attackMode) || '').toLowerCase() === 'annihilation' ? 'annihilation' : 'raid';
+        const claimed = await claimFleetForProcessing(c.fleetId);   // Race-Guard wie beim Rueckruf
+        if (!claimed) return res.status(409).json({ success: false, error: 'Die Flotte wird gerade verarbeitet.' });   // LOCALIZE
+        const del = await pool.query('DELETE FROM siege_fleets WHERE fleet_id = $1 RETURNING fleet_id', [c.fleetId]);
+        if (del.rows.length === 0) return res.status(409).json({ success: false, error: 'Die Flotte belagert nichts mehr.' });
+        try {
+            const out = await siegeReleaseFleet(c.row, true, mode, now);
+            res.json({ success: true, fleet: out });
+        } catch (e) {
+            await pool.query('INSERT INTO siege_fleets (fleet_id, coord, owner_commander_id, owner_playfab_id, owner_name, origin_coord, fleet, arrived_at, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9) ON CONFLICT (fleet_id) DO NOTHING',
+                [c.row.fleet_id, c.row.coord, c.row.owner_commander_id, c.row.owner_playfab_id, c.row.owner_name, c.row.origin_coord, JSON.stringify(typeof c.row.fleet === 'string' ? JSON.parse(c.row.fleet) : c.row.fleet), now, c.row.ready_at]);   // zurueck in die Belagerung
+            throw e;
+        }
+    } catch (e) { console.error('[Belagerung] attack:', e.message); if (!res.headersSent) res.status(500).json({ success: false, error: 'Sturmangriff gerade nicht möglich.' }); }   // LOCALIZE
+});
+
+app.post('/siege/withdraw', async (req, res) => {
+    try {
+        const c = await siegeCaller(req, res); if (!c) return;
+        const now = new Date();
+        const claimed = await claimFleetForProcessing(c.fleetId);
+        if (!claimed) return res.status(409).json({ success: false, error: 'Die Flotte wird gerade verarbeitet.' });   // LOCALIZE
+        const del = await pool.query('DELETE FROM siege_fleets WHERE fleet_id = $1 RETURNING fleet_id', [c.fleetId]);
+        if (del.rows.length === 0) return res.status(409).json({ success: false, error: 'Die Flotte belagert nichts mehr.' });
+        try {
+            const out = await siegeReleaseFleet(c.row, false, '', now);
+            res.json({ success: true, fleet: out });
+        } catch (e) {
+            await pool.query('INSERT INTO siege_fleets (fleet_id, coord, owner_commander_id, owner_playfab_id, owner_name, origin_coord, fleet, arrived_at, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9) ON CONFLICT (fleet_id) DO NOTHING',
+                [c.row.fleet_id, c.row.coord, c.row.owner_commander_id, c.row.owner_playfab_id, c.row.owner_name, c.row.origin_coord, JSON.stringify(typeof c.row.fleet === 'string' ? JSON.parse(c.row.fleet) : c.row.fleet), now, c.row.ready_at]);
+            throw e;
+        }
+    } catch (e) { console.error('[Belagerung] withdraw:', e.message); if (!res.headersSent) res.status(500).json({ success: false, error: 'Rückzug gerade nicht möglich.' }); }   // LOCALIZE
+});
+
+// Bereitschaftscheck: grobe Einschaetzung "meine Belagerungsflotten gegen die Verteidigung des Planeten" (ohne Zahlen)
+app.post('/siege/check', async (req, res) => {
+    try {
+        const c = await siegeCaller(req, res); if (!c) return;
+        const mine = (await pool.query('SELECT fleet FROM siege_fleets WHERE coord = $1 AND owner_commander_id = $2', [c.row.coord, c.commanderId])).rows.map(r => typeof r.fleet === 'string' ? JSON.parse(r.fleet) : r.fleet);
+        const sum = (key, len) => { const t = new Array(len).fill(0); for (const f of mine) (f[key] || []).forEach((n, i) => { if (i < len) t[i] += Math.max(0, Number(n) || 0); }); return t; };
+        const sg = (await pool.query('SELECT besieged_commander_id FROM sieges WHERE coord = $1', [c.row.coord])).rows[0];
+        const info = sg ? await stationedLookupCommander(sg.besieged_commander_id) : null;
+        if (!info) return res.json({ success: true, code: 'unknown', text: siegeAssessment(NaN).text });
+        const planetKey = `planet_${String(c.row.coord).replace(/:/g, '_')}`;
+        const data = await playfabServer('/Server/GetUserData', { PlayFabId: info.playFabId, Keys: ['commander_data', planetKey] });
+        if (!data.Data || !data.Data[planetKey] || !data.Data['commander_data']) return res.json({ success: true, code: 'unknown', text: siegeAssessment(NaN).text });
+        const planet = JSON.parse(data.Data[planetKey].Value), defC = JSON.parse(data.Data['commander_data'].Value);
+        const attW = sum('warships', 10), attS = sum('ships', 6);
+        const myC = await stationedLoadCommanderData(c.row.owner_playfab_id);
+        const att = v2BuildSide({ warships: attW, ships: attS, research: v2ResearchOf(myC || {}) }, true, v2MixBonus(attW));
+        const def = v2BuildSide({ warships: planet.warships || [], ships: planet.ships || [], research: v2ResearchOf(defC) }, false, v2MixBonus(planet.warships || []));
+        const a = siegeAssessment(v2Ratio(att, def));
+        res.json({ success: true, code: a.code, text: a.text });
+    } catch (e) { console.error('[Belagerung] check:', e.message); if (!res.headersSent) res.status(500).json({ success: false, error: 'Bereitschaftscheck gerade nicht möglich.' }); }   // LOCALIZE
+});
+
+// Belagerungen: meine (als Belagerer oder Belagerter) oder, mit ?sector=N, alle in einem Sektor (fuer die Galaxie-Ansicht)
+app.get('/siege/list', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        const sector = /^\d+$/.test(String(req.query.sector || '')) ? Number(req.query.sector) : null;
+        const r = await pool.query('SELECT s.coord, s.besieged_commander_id, s.besieged_name, s.started_at, s.expires_at, (SELECT COUNT(*)::int FROM siege_fleets f WHERE f.coord = s.coord) AS fleets, (SELECT ARRAY_AGG(f.fleet_id) FROM siege_fleets f WHERE f.coord = s.coord AND f.owner_commander_id = $1) AS my_fleets FROM sieges s WHERE s.expires_at > now() ORDER BY s.started_at LIMIT 400', [who.commanderId]);
+        const out = r.rows.filter(x => sector !== null ? Number(String(x.coord).split(':')[1]) === sector : (Number(x.besieged_commander_id) === Number(who.commanderId) || (x.my_fleets && x.my_fleets.length > 0)))
+            .map(x => ({ coord: x.coord, besiegedName: x.besieged_name, startedAt: new Date(x.started_at).toISOString(), expiresAt: new Date(x.expires_at).toISOString(), fleets: x.fleets, myFleets: x.my_fleets || [], iAmBesieged: Number(x.besieged_commander_id) === Number(who.commanderId) }));
+        res.json({ success: true, enabled: siegeEnabled(), sieges: out });
+    } catch (e) { console.error('[Belagerung] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// Flugnummer nachschlagen (Allianz-Chat): was ist das fuer eine Belagerung?
+app.get('/siege/info', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        const fleetId = String(req.query.fleetId || '').slice(0, 80);
+        const r = (await pool.query('SELECT f.coord, f.owner_name, f.arrived_at, f.ready_at, s.besieged_name, s.expires_at, (SELECT COUNT(*)::int FROM siege_fleets x WHERE x.coord = f.coord) AS fleets FROM siege_fleets f JOIN sieges s ON s.coord = f.coord WHERE f.fleet_id = $1', [fleetId])).rows[0];
+        if (!r) return res.status(404).json({ success: false, error: 'Zu dieser Flugnummer gibt es keine Belagerung.' });   // LOCALIZE
+        res.json({ success: true, coord: r.coord, leader: r.owner_name, besiegedName: r.besieged_name, fleets: r.fleets, startedAt: new Date(r.arrived_at).toISOString(), expiresAt: new Date(r.expires_at).toISOString(), canJoin: new Date(r.expires_at) > new Date() });
+    } catch (e) { console.error('[Belagerung] info:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+app.get('/siege/blocked', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try { res.json({ success: true, blocked: await siegeBlocked(String(req.query.coord || '')) }); }
+    catch (e) { console.error('[Belagerung] blocked:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
 // -------------------------------------------------------
