@@ -7774,6 +7774,26 @@ const IRON_RESERVE_PER_LEVEL  = 1000;
 // erbeutet werden (gilt fuer Spieler UND Piraten). Zusaetzlich zur Reserve oben (IRON_RESERVE) und zur
 // Tragkapazitaet. Grundwert — spaeter durch Forschung/Lagergebaeude veraenderbar.
 const LOOT_MAX_SHARE          = 0.33;
+// NEU 03.12.2026 (K0, Altan: Wirtschaftslehre schuetzt, Militaertechnik beutet mehr; die Schatzkammer schuetzt auch auf Kolonien). Schalter LOOT_RULES=on (Render-Variable, Standard AUS = alte Regel).
+//   Geschuetzter Anteil der Rohstoffe eines Planeten = 4 % je Schatzkammer-Stufe dieses Planeten + 0,5 % je Stufe Wirtschaftslehre des Besitzers, hoechstens 80 %. Gilt nicht zusaetzlich zur Eisenreserve der Kommandozentrale,
+//   sondern ersetzt sie, wenn sie groesser ist (der groessere Schutz gilt).
+//   Beuteanteil je Angriff = Grundanteil x (1 + 1 % je Stufe Militaertechnik des Angreifers): Raub 33 %, Raub im Krieg 40 %, Vernichtung/Belagerung 50 % (die beiden letzten kommen mit K4/K5).
+const LOOT_RULES = { baseShare: 0.33, warShare: 0.40, annihilationShare: 0.50, militaryPerLevel: 0.01, protPerTreasuryLevel: 0.04, protPerEconomics: 0.005, protMax: 0.80 };
+function lootRulesEnabled() { return String(process.env.LOOT_RULES || 'off').toLowerCase() === 'on'; }
+function lootProtectedShare(treasuryLevel, wirtschaftslehre) {
+    const t = Math.max(0, Math.floor(Number(treasuryLevel) || 0)), w = Math.max(0, Math.floor(Number(wirtschaftslehre) || 0));
+    return Math.min(LOOT_RULES.protMax, LOOT_RULES.protPerTreasuryLevel * t + LOOT_RULES.protPerEconomics * w);
+}
+function lootShareFor(mode, militaertechnik) {
+    const base = mode === 'annihilation' ? LOOT_RULES.annihilationShare : (mode === 'raidWar' ? LOOT_RULES.warShare : LOOT_RULES.baseShare);
+    return base * (1 + LOOT_RULES.militaryPerLevel * Math.max(0, Math.floor(Number(militaertechnik) || 0)));
+}
+// Wie viel eines Rohstoff-Bestands kann ein Angriff hoechstens nehmen? (ohne Laderaum) -> { available, shareCap }
+function lootAllowance(stock, ironReserve, protectedShare, share, lootFactor) {
+    const st = Math.max(0, Number(stock) || 0);
+    const shield = Math.max(Math.max(0, Number(ironReserve) || 0), Math.floor(st * protectedShare));
+    return { available: Math.max(0, st - shield), shareCap: Math.floor(st * share * (lootFactor === undefined ? 1 : lootFactor)) };
+}
 const RECYCLING_BASE          = 0.10;
 const REPAIR_BASE             = 0.10;
 const LOSER_LOSS_MIN          = 0.45;
@@ -8603,13 +8623,25 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             for (const n of attackerFleet.warships) totalCargo += (n || 0) * 100;
         }
 
+        // NEU 03.12.2026 (K0): Beute-Regeln (Schatzkammer + Wirtschaftslehre schuetzen, Militaertechnik beutet mehr, Krieg mehr) - nur gegen echte Spieler und mit LOOT_RULES=on
+        let lootProt = 0, lootShare = LOOT_MAX_SHARE;
+        if (lootRulesEnabled() && !npcCtx && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000) {
+            try {
+                const warNow = rulesInput ? rulesInput.mode === 'raidWar' : await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
+                lootProt = lootProtectedShare(treasuryLevelOf(defenderPlanet), defenderCommander.wirtschaftslehre);
+                lootShare = lootShareFor(warNow ? 'raidWar' : 'raid', attackerCommander.militaertechnik);
+                report.lootRules = { protectedPercent: Math.round(lootProt * 100), sharePercent: Math.round(lootShare * 100) };
+            } catch (e) { lootProt = 0; lootShare = LOOT_MAX_SHARE; log.push(`Beute-Regeln Fehler, alte Regel: ${e.message}`); }
+        }
+
         const lootOrder = [2, 1, 3];
         let remaining = totalCargo;
         for (const idx of lootOrder) {
             if (remaining <= 0) break;
             const stock = defenderPlanet.ressources[idx] || 0;
-            const available = Math.max(0, stock - ironReserve);
-            const shareCap = Math.floor(stock * LOOT_MAX_SHARE * (npcCtx ? npcCtx.lootFactor : 1)); // max. 33 % des Bestands je Angriff (Piraten: weniger bei Wiederholung, §36)
+            const allow = lootAllowance(stock, ironReserve, lootProt, lootShare, npcCtx ? npcCtx.lootFactor : 1);   // sonst wie bisher: max. 33 % des Bestands je Angriff (Piraten: weniger bei Wiederholung, §36)
+            const available = allow.available;
+            const shareCap = allow.shareCap;
             const taken = Math.min(available, shareCap, remaining);
             if (taken > 0) {
                 defenderPlanet.ressources[idx] -= taken;
@@ -9135,6 +9167,7 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         body = `Das planetare Schild hat gehalten. Wir mussten uns zurückziehen.`;
     } else {
         body = `${victory ? 'Sieg' : 'Niederlage'} bei ${report.planetCoord}.\nEigene Verluste: ${ownLosses}\nFeindliche Verluste: ${enemyLosses}`;
+        if (report.lootRules && isPlanetOwner && report.lootRules.protectedPercent > 0) body += '\nGeschützt durch Schatzkammer und Wirtschaftslehre: ' + report.lootRules.protectedPercent + ' % deiner Rohstoffe';   // LOCALIZE
         if (report.lootCrates && Object.keys(report.lootCrates).length > 0) {   // NEU 02.12.2026 (§65 Schritt 3)
             const nCrates = Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0);
             if (isAttackerMail) body += '\nErbeutete Kisten: ' + nCrates + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
