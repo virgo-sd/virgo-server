@@ -449,7 +449,7 @@ async function authCheckClaims(req, playFabId, group) {
 
     if (group === 'admin') {
         if (actual === undefined) actual = await authCommanderIdFor(playFabId);
-        if (actual === null || !ADMIN_COMMANDER_IDS.includes(Number(actual)))
+        if (actual === null || !isAdminPlayFabId(playFabId) || !ADMIN_COMMANDER_IDS.includes(Number(actual)))
             return { reason: 'ADMIN-NICHT-BEWIESEN' };
     }
     return null;
@@ -657,7 +657,7 @@ app.use(async (req, res, next) => {   // (a) E-Mail-Sperre
     try {
         const caller = await marketIdentity(req);   // Identitaet nur aus dem geprueften Ticket
         if (!caller) return next();                 // fehlendes Ticket meldet die Route selbst (401)
-        if (ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) return next();
+        if (isAdminCaller(caller)) return next();
         if (await emailVerifiedFor(caller.playFabId)) return next();
         return res.status(403).json({ success: false, code: 'EMAIL_UNVERIFIED',
             error: `Für ${rule[2]} musst du zuerst deine E-Mail-Adresse bestätigen (Optionen, E-Mail bestätigen).` });
@@ -828,7 +828,7 @@ async function requireAdminCaller(req, res, claimedId) {
     const noClaim = claimedId === undefined || claimedId === null || claimedId === '';
     const caller = await requireCaller(req, res, noClaim ? {} : { commanderId: claimedId });
     if (!caller) return null;
-    if (!ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) {
+    if (!isAdminCaller(caller)) {
         res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
         return null;
     }
@@ -2135,7 +2135,7 @@ app.get('/attackTrace/:fleetId', async (req, res) => {
     // NEU 07.10.2026: nur Angreifer, Verteidiger oder Admin duerfen die Akte sehen (verraet sonst fremde Angriffe)
     const traceCaller = await requireCaller(req, res);
     if (!traceCaller) return;
-    if (!ADMIN_COMMANDER_IDS.includes(traceCaller.commanderId) &&
+    if (!isAdminCaller(traceCaller) &&
         Number(trace.attacker_commander_id) !== traceCaller.commanderId && Number(trace.defender_commander_id) !== traceCaller.commanderId)
         return res.status(403).json({ success: false, error: 'Keine Berechtigung.' });
     res.json({ success: true, trace });
@@ -3047,7 +3047,7 @@ app.put('/alliances/:id/edit', async (req, res) => {
         }
         if (logoId !== undefined) {
             // Gleiche Regel wie bei der Gründung: Logo 0 bleibt Admin-Accounts vorbehalten.
-            if (logoId === 0 && !ADMIN_COMMANDER_IDS.includes(commanderId))
+            if (logoId === 0 && !isAdminReq(req, commanderId))
                 return res.status(403).json({ success: false, error: 'Dieses Logo ist Admin-Accounts vorbehalten.' });
             updates.push(`logo_id = $${idx++}`); values.push(logoId);
         }
@@ -3560,7 +3560,7 @@ app.post('/alliances/charter', async (req, res) => {
     if ((description || '').length > ALLIANCE_DESCRIPTION_MAX) return res.status(400).json({ success: false, error: `Beschreibung zu lang (max. ${ALLIANCE_DESCRIPTION_MAX} Zeichen)` });
     for (const line of [placeholder01, placeholder02, placeholder03])
         if ((line || '').length > ALLIANCE_INTERNAL_LINE_MAX) return res.status(400).json({ success: false, error: `Interner Text zu lang (max. ${ALLIANCE_INTERNAL_LINE_MAX} Zeichen)` });
-    if ((logoId || 0) === 0 && !ADMIN_COMMANDER_IDS.includes(founderCommanderId))
+    if ((logoId || 0) === 0 && !isAdminCaller(charterCaller))
         return res.status(403).json({ success: false, error: 'Dieses Logo ist Admin-Accounts vorbehalten.' });
 
     try {
@@ -4292,6 +4292,11 @@ const ADMIN_COMMANDER_IDS = [1000000]; // TheVirgoDominion — weitere Admin-Acc
 // geprueften Anmelde-Ticket). Die Commander-ID steht in Daten, die ein Spieler teilweise selbst schreiben kann; die PlayFab-ID nicht. Neue Admins: hier UND oben eintragen.
 const ADMIN_PLAYFAB_IDS = [ADMIN_PLAYFAB_ID];
 function isAdminPlayFabId(playFabId) { return !!playFabId && ADMIN_PLAYFAB_IDS.includes(String(playFabId)); }
+// NEU 03.12.2026 (Admin-Absicherung Stufe 3): DIE eine Admin-Pruefung. caller kommt aus requireCaller/marketIdentity, also aus dem vom Server geprueften Ticket:
+// PlayFab-ID UND bewiesene Commander-ID muessen beide zur festen Admin-Liste passen (doppelt gesichert). Nie eine Nummer aus dem Body hineinreichen!
+function isAdminCaller(caller) { return !!caller && isAdminPlayFabId(caller.playFabId) && ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId)); }
+// Fuer Routen ohne requireCaller, bei denen die zentrale Wache (req.auth, Ticket) die Identitaet schon bewiesen hat: Admin nur, wenn auch die behauptete Nummer passt.
+function isAdminReq(req, commanderId) { return !!(req && req.auth && isAdminPlayFabId(req.auth.playFabId)) && ADMIN_COMMANDER_IDS.includes(Number(commanderId)); }
 
 app.post('/reportBug', async (req, res) => {
     const { reporterName, reporterCommanderId, reportText } = req.body;
@@ -4736,7 +4741,7 @@ const LIVE_SUPPORT_MAX_TEXT      = 300;
 const liveSupportPresence = new Map();             // adminCommanderId -> letzter Heartbeat (ms)
 let liveSupportLastCleanup = 0;
 
-function liveSupportIsAdmin(caller) { return !!caller && ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId)); }
+function liveSupportIsAdmin(caller) { return isAdminCaller(caller); }
 function liveSupportOnline() {
     const now = Date.now();
     for (const [id, t] of liveSupportPresence) { if (now - t > LIVE_SUPPORT_PRESENCE_MS) liveSupportPresence.delete(id); }
@@ -5025,10 +5030,10 @@ app.post('/alliances/:id/chat', async (req, res) => {
     if (text.length > ALLIANCE_CHAT_MAX_TEXT) return res.status(400).json({ success: false, error: 'Ungültige Nachricht (zu lang).' });
     try {
         if (!(await allianceChatIsMember(caller.commanderId, id))) return res.status(403).json({ success: false, error: 'Nur Mitglieder dieser Allianz.' });
-        const gate = await allianceChatGate(id, caller.commanderId);   // NEU 07.11.2026 (§52): stumm / Chat aus
+        const gate = await allianceChatGate(id, caller.commanderId, caller);   // NEU 07.11.2026 (§52): stumm / Chat aus
         if (gate) return res.status(gate.code).json({ success: false, error: gate.error });
         let unverified = false;
-        if (EMAIL_GATE_ON && !ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) {
+        if (EMAIL_GATE_ON && !isAdminCaller(caller)) {
             try { unverified = !(await emailVerifiedFor(caller.playFabId)); } catch (e) { unverified = false; }   // Pruefung nicht moeglich: nicht bestrafen
         }
         if (unverified && text.length > ALLIANCE_CHAT_UNVERIFIED_MAX)
@@ -5060,7 +5065,7 @@ app.post('/alliances/:id/chat', async (req, res) => {
 // MELDEN50-START
 const BLOCK_MAX = 200, INBOX_LIMIT = 50, INBOX_REPLY_MAX = 1500;
 
-function inboxIsAdmin(caller) { return !!caller && ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId)); }
+function inboxIsAdmin(caller) { return isAdminCaller(caller); }
 async function inboxName(commanderId) {
     try {
         const r = await pool.query('SELECT commander_name FROM commander_highscore WHERE commander_id = $1', [commanderId]);
@@ -5267,7 +5272,7 @@ app.post('/alliances/:id/chat/:msgId/delete', async (req, res) => {
             await allianceChatTrim(id);
             return res.json({ success: true, own: true });
         }
-        if (!(await allianceCanModerate(caller.commanderId, id))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });   // §52: Admin oder Gründer dieser Allianz
+        if (!(await allianceCanModerate(caller.commanderId, id, caller))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });   // §52: Admin oder Gründer dieser Allianz
         const d = await pool.query("DELETE FROM alliance_chat WHERE id = $1 AND alliance_id = $2 AND kind NOT IN ('delete', 'deleted')", [msgId, id]);
         if (!d.rowCount) return res.status(404).json({ success: false, error: 'Zeile nicht gefunden.' });
         await pool.query("INSERT INTO alliance_chat (alliance_id, sender_commander_id, sender_name, text, kind) VALUES ($1, NULL, '', $2, 'delete')", [id, String(msgId)]);
@@ -5326,8 +5331,8 @@ async function allianceFounderOf(allianceId) {
     return r.rows.length ? Number(r.rows[0].founder_commander_id) : 0;
 }
 // darf dieser Spieler im Allianzchat moderieren? (Admin immer; sonst nur der Gruender dieser Allianz)
-async function allianceCanModerate(commanderId, allianceId) {
-    if (ADMIN_COMMANDER_IDS.includes(Number(commanderId))) return true;
+async function allianceCanModerate(commanderId, allianceId, caller) {
+    if (isAdminCaller(caller)) return true;   // Stufe 3: Admin nur ueber das geprueftes Aufrufer-Objekt, nie ueber eine nackte Nummer
     const founder = await allianceFounderOf(allianceId);
     return founder > 0 && founder === Number(commanderId);
 }
@@ -5341,8 +5346,8 @@ async function allianceChatState(allianceId, commanderId) {
         youMutedUntil: m.rows.length ? new Date(m.rows[0].until).toISOString() : '' };
 }
 // Darf dieser Spieler jetzt im Allianzchat schreiben? null = ja, sonst { code, error }
-async function allianceChatGate(allianceId, commanderId) {
-    if (ADMIN_COMMANDER_IDS.includes(Number(commanderId))) return null;
+async function allianceChatGate(allianceId, commanderId, caller) {
+    if (isAdminCaller(caller)) return null;   // Stufe 3: Admin nur ueber das geprueftes Aufrufer-Objekt
     const g = await pool.query('SELECT until FROM chat_mutes WHERE commander_id = $1 AND until > now()', [commanderId]);
     if (g.rows.length) return { code: 403, error: 'Du wurdest vom Support stummgeschaltet.' + muteUntilText(g.rows[0].until) };   // LOCALIZE
     const st = await allianceChatState(allianceId, commanderId);
@@ -5356,7 +5361,7 @@ async function allianceChatGate(allianceId, commanderId) {
 // ---- Admin: Spieler stumm schalten ----
 app.post('/chat-admin/mute', async (req, res) => {
     const caller = await requireCaller(req, res); if (!caller) return;
-    if (!ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) return res.status(403).json({ success: false, error: 'Nur für Administratoren.' });
+    if (!isAdminCaller(caller)) return res.status(403).json({ success: false, error: 'Nur für Administratoren.' });
     const target = parseInt(req.body && req.body.targetCommanderId, 10), hours = muteHours(req.body && req.body.hours);
     if (!target || target < 1000000 || hours < 0) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
     if (ADMIN_COMMANDER_IDS.includes(target)) return res.status(400).json({ success: false, error: 'Administratoren kann man nicht stummschalten.' });
@@ -5384,7 +5389,7 @@ app.get('/alliances/:id/chat-admin', async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!id) return res.status(400).json({ success: false, error: 'Ungültige Allianz.' });
     try {
-        if (!(await allianceCanModerate(caller.commanderId, id))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });
+        if (!(await allianceCanModerate(caller.commanderId, id, caller))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });
         const st = await allianceChatState(id, 0);
         const members = await pool.query('SELECT am.commander_id, am.commander_name, mu.until FROM alliance_members am LEFT JOIN alliance_chat_mutes mu ON mu.alliance_id = am.alliance_id AND mu.commander_id = am.commander_id AND mu.until > now() WHERE am.alliance_id = $1 ORDER BY am.commander_name', [id]);
         const founder = await allianceFounderOf(id);
@@ -5398,7 +5403,7 @@ app.post('/alliances/:id/chat-admin/mute', async (req, res) => {
     const id = parseInt(req.params.id, 10), target = parseInt(req.body && req.body.commanderId, 10), hours = muteHours(req.body && req.body.hours);
     if (!id || !target || hours < 0) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
     try {
-        if (!(await allianceCanModerate(caller.commanderId, id))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });
+        if (!(await allianceCanModerate(caller.commanderId, id, caller))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });
         if (target === (await allianceFounderOf(id)) || ADMIN_COMMANDER_IDS.includes(target)) return res.status(400).json({ success: false, error: 'Diesen Spieler kann man nicht stummschalten.' });
         if (!(await allianceChatIsMember(target, id))) return res.status(404).json({ success: false, error: 'Der Spieler ist kein Mitglied.' });
         if (hours > 0) await pool.query('INSERT INTO alliance_chat_mutes (alliance_id, commander_id, until, by_commander_id) VALUES ($1, $2, $3, $4) ON CONFLICT (alliance_id, commander_id) DO UPDATE SET until = EXCLUDED.until, by_commander_id = EXCLUDED.by_commander_id',
@@ -5415,7 +5420,7 @@ app.post('/alliances/:id/chat-admin/settings', async (req, res) => {
     const hours = hasMute ? muteHours(b.allMutedHours) : 0;
     if (!id || (!hasEnabled && !hasMute) || hours < 0) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
     try {
-        if (!(await allianceCanModerate(caller.commanderId, id))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });
+        if (!(await allianceCanModerate(caller.commanderId, id, caller))) return res.status(403).json({ success: false, error: 'Nur der Allianzgründer.' });
         const cur = (await pool.query('SELECT chat_enabled, muted_until FROM alliance_chat_settings WHERE alliance_id = $1', [id])).rows[0];
         const enabled = hasEnabled ? b.chatEnabled : (cur ? cur.chat_enabled !== false : true);
         const mutedUntil = hasMute ? (hours > 0 ? new Date(Date.now() + hours * 3600000) : null) : (cur ? cur.muted_until : null);
@@ -5428,7 +5433,7 @@ app.post('/alliances/:id/chat-admin/settings', async (req, res) => {
 // ---- Kontext ansehen (Admin, nur offene Meldung aus dem Allianzchat, hoechstens 30 Zeilen, protokolliert) ----
 app.post('/support/inbox/report/:id/context', async (req, res) => {
     const caller = await requireCaller(req, res); if (!caller) return;
-    if (!ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
+    if (!isAdminCaller(caller)) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
     const id = parseInt(req.params.id, 10);
     if (!id) return res.status(400).json({ success: false, error: 'Ungültige Meldung.' });
     try {
@@ -5449,7 +5454,7 @@ app.post('/support/inbox/report/:id/context', async (req, res) => {
 // ---- Erledigtes sofort loeschen (Support-Eingang); Fristen: siehe retentionMaintain (§51) ----
 app.post('/support/inbox/purge-done', async (req, res) => {
     const caller = await requireCaller(req, res); if (!caller) return;
-    if (!ADMIN_COMMANDER_IDS.includes(Number(caller.commanderId))) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
+    if (!isAdminCaller(caller)) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
     try {
         const a = await pool.query("DELETE FROM support_messages WHERE status <> 'new'");
         const b = await pool.query("DELETE FROM player_reports WHERE status <> 'new'");
@@ -5571,7 +5576,7 @@ app.post('/dm/send', async (req, res) => {
     if (!text) return dmFail(res, 400, 'Nachricht fehlt.');
     if (text.length > DM_MAX_TEXT) return dmFail(res, 400, 'Nachricht zu lang (höchstens ' + DM_MAX_TEXT + ' Zeichen).');
     try {
-        const isAdmin = ADMIN_COMMANDER_IDS.includes(me);
+        const isAdmin = isAdminCaller(caller);
         const nm = (await pool.query('SELECT commander_name FROM commander_highscore WHERE commander_id = $1', [other])).rows[0];
         if (!nm) return dmFail(res, 404, 'Diesen Spieler gibt es nicht.');
         if (!isAdmin) {
@@ -5876,7 +5881,7 @@ app.get('/chat/:channel', async (req, res) => {
 app.post('/chat/:channel', async (req, res) => {
     const caller = await requireCaller(req, res); if (!caller) return;
     const ch = pubChannel(req); if (ch < 0) return pubFail(res, 400, 'Ungültiger Kanal.');
-    const me = Number(caller.commanderId), isAdmin = ADMIN_COMMANDER_IDS.includes(me);
+    const me = Number(caller.commanderId), isAdmin = isAdminCaller(caller);
     let text = String((req.body && req.body.text) || '').replace(/[<>\u0000-\u001F\u007F​-‏‪-‮⁦-⁩]/g, '').replace(/\s+/g, ' ').trim();
     if (!text) return pubFail(res, 400, 'Nachricht fehlt.');
     if (text.length > PUB_MAX_TEXT) return pubFail(res, 400, 'Ungültige Nachricht (zu lang).');
@@ -5914,7 +5919,7 @@ app.post('/chat/:channel/delete', async (req, res) => {
         const row = (await pool.query('SELECT id, sender_commander_id, kind FROM public_chat WHERE id = $1 AND channel = $2', [id, ch])).rows[0];
         if (!row || (row.kind !== 'msg' && row.kind !== 'agi')) return pubFail(res, 404, 'Zeile nicht gefunden.');
         const own = row.kind === 'msg' && Number(row.sender_commander_id) === me;
-        if (!own && !ADMIN_COMMANDER_IDS.includes(me)) return pubFail(res, 403, 'Du kannst nur deine eigenen Nachrichten löschen.');
+        if (!own && !isAdminCaller(caller)) return pubFail(res, 403, 'Du kannst nur deine eigenen Nachrichten löschen.');
         const c = pubCache.get(ch);
         if (own) {
             await pool.query("UPDATE public_chat SET kind = 'deleted', text = '', text_en = '' WHERE id = $1", [id]);
@@ -6937,6 +6942,24 @@ async function buildBuildGuardAdminReport(raw) {
     }).join('\n');
 }
 
+// NEU 03.12.2026 (Admin-Absicherung Stufe 2, Vault "Admin-Rechte absichern"): Der Tick liest commander_data - die schreibt der Client selbst. Die Commander-ID darin
+// darf deshalb NIE als Identitaet gelten (Highscore, Post, Allianzen, Loeschung). Massgeblich ist die ID, die PlayFab (InternalData, nur der Server schreibt sie) zum Konto
+// kennt. Schalter TICK_IDENTITY: off = keine Pruefung | shadow (Standard) = nur Log "[Identitaet Schatten]" | on = Spieler mit abweichender ID wird in diesem Tick uebersprungen.
+function tickIdentityMode() {
+    const m = String(process.env.TICK_IDENTITY || 'shadow').toLowerCase();
+    return m === 'off' || m === 'on' ? m : 'shadow';
+}
+// null = in Ordnung (oder nicht pruefbar), sonst Beschreibung der Abweichung
+async function tickIdentityProblem(playFabId, commander) {
+    if (!commander) return null;
+    let proven = null;
+    try { proven = await authCommanderIdFor(playFabId); } catch (e) { return null; }
+    if (proven === null || proven === undefined) return null;   // nicht pruefbar: nie aussperren
+    const claimed = Number(commander.commanderId);
+    if (claimed === Number(proven)) return null;
+    return `Spielstand nennt Commander ${isNaN(claimed) ? '?' : claimed}, bewiesen ist ${proven}`;
+}
+
 async function serverTickHandler(req, res) {
     if (!serverTickAuthorized(req))
         return res.status(401).json({ success: false, error: 'Nicht autorisiert.' });
@@ -6966,6 +6989,14 @@ async function serverTickHandler(req, res) {
                 if (!userData.Data?.['commander_data']) continue;
 
                 const commander = JSON.parse(userData.Data['commander_data'].Value);
+                // NEU 03.12.2026 (Admin-Absicherung Stufe 2): Identitaet des Spielstands gegen PlayFab pruefen (siehe tickIdentityMode)
+                if (tickIdentityMode() !== 'off') {
+                    const idProblem = await tickIdentityProblem(playFabId, commander);
+                    if (idProblem) {
+                        if (tickIdentityMode() === 'on') { console.warn(`[Identitaet] Konto ${playFabId}: ${idProblem} - Spieler in diesem Tick uebersprungen`); log.push(`Identitaet abweichend: ${playFabId}`); continue; }
+                        console.warn(`[Identitaet Schatten] Konto ${playFabId}: ${idProblem} - noch verarbeitet`);
+                    }
+                }
                 let changed = false;
                 const commanderPlanetsForHighscore = []; // NEU: für die Punkte-Berechnung unten gesammelt
 
@@ -10213,7 +10244,7 @@ app.post('/admin/inspectPlayer', async (req, res) => {
 
     try {
         const requesterCommanderId = await authCommanderIdFor(playFabId);
-        if (requesterCommanderId === null || !ADMIN_COMMANDER_IDS.includes(Number(requesterCommanderId)))
+        if (requesterCommanderId === null || !isAdminCaller({ playFabId, commanderId: requesterCommanderId }))
             return res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
 
         const report = await buildPlayerInspectionReport(req.body && req.body.query);
@@ -14236,7 +14267,7 @@ async function galaxyAdminOnly(req, res) {
     }
     if (!playFabId) { res.status(401).json({ success: false, error: 'Nicht angemeldet.' }); return null; }
     const commanderId = await authCommanderIdFor(playFabId);
-    if (commanderId === null || !ADMIN_COMMANDER_IDS.includes(Number(commanderId))) {
+    if (commanderId === null || !isAdminCaller({ playFabId, commanderId })) {
         res.status(403).json({ success: false, error: 'Nur Admin-Accounts dürfen das.' });
         return null;
     }
