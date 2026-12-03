@@ -1782,6 +1782,19 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS debris_fields (
             coord TEXT PRIMARY KEY, owner_commander_id INTEGER NOT NULL DEFAULT 0, r0 BIGINT NOT NULL DEFAULT 0, r1 BIGINT NOT NULL DEFAULT 0, r2 BIGINT NOT NULL DEFAULT 0, r3 BIGINT NOT NULL DEFAULT 0,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL, owner_only_until TIMESTAMPTZ NOT NULL);`);
+        // NEU 03.12.2026 (§69 Wrackteile): Wrackfelder mit Teilen je Typ (p0-p3 = Warship01-04, p4 = Unbekannt), Lager je Kolonie, Sendungen mit der Rueckflug-Flotte, laufende Bergungen (sichtbar am Feld)
+        await pool.query(`CREATE TABLE IF NOT EXISTS wreck_fields (
+            coord TEXT PRIMARY KEY, p0 BIGINT NOT NULL DEFAULT 0, p1 BIGINT NOT NULL DEFAULT 0, p2 BIGINT NOT NULL DEFAULT 0, p3 BIGINT NOT NULL DEFAULT 0, p4 BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL);`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS wreck_stock (
+            commander_id INTEGER NOT NULL, coord TEXT NOT NULL, part_index INTEGER NOT NULL, count BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (commander_id, coord, part_index));`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS wreck_shipments (
+            id SERIAL PRIMARY KEY, fleet_id TEXT NOT NULL UNIQUE, commander_id INTEGER NOT NULL, dest_coord TEXT NOT NULL, parts JSONB NOT NULL,
+            arrive_at TIMESTAMPTZ NOT NULL, settled BOOLEAN NOT NULL DEFAULT false, settled_at TIMESTAMPTZ NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_wreck_shipments_open ON wreck_shipments (commander_id) WHERE settled = false;`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS wreck_ops (
+            fleet_id TEXT PRIMARY KEY, coord TEXT NOT NULL, commander_id INTEGER NOT NULL, commander_name TEXT NOT NULL DEFAULT '', ships INTEGER NOT NULL, started_at TIMESTAMPTZ NOT NULL, ends_at TIMESTAMPTZ NOT NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_wreck_ops_coord ON wreck_ops (coord);`);
         // NEU 03.12.2026 (§68 Belagerung, K5): feindliche Flotten, die einen Planeten im Krieg belagern (Mission 12). Der Server fuehrt Zeit und Flotten, nicht der Client.
         await pool.query(`CREATE TABLE IF NOT EXISTS sieges (
             coord TEXT PRIMARY KEY, besieged_commander_id INTEGER NOT NULL, besieged_name TEXT NOT NULL DEFAULT '', started_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL);`);
@@ -6379,7 +6392,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -7169,6 +7182,7 @@ async function serverTickHandler(req, res) {
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
     try { await siegeSweep(log, now); } catch (e) { console.error('[Belagerung] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§68)
     try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
+    try { await pool.query('DELETE FROM wreck_fields WHERE expires_at < now()'); await pool.query("DELETE FROM wreck_ops WHERE ends_at < now() - interval '1 hour'"); } catch (e) { console.error('[Wrackteile] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§69)
     await updateAllianceHighscore(log);
     await expireOldFriendships(log);
     await expireOldApplications(log);
@@ -8709,8 +8723,31 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
 
     // PHASE 7: Recycling (geht an den Verteidiger-Planeten, nur wenn bekannt; Piraten bekommen keine Truemmer)
     // NEU 03.12.2026 (§67): mit DEBRIS_FIELDS=on entsteht stattdessen ein WRACKFELD am Planeten (bergbar durch jeden, Vorrecht des Besitzers ein paar Stunden)
+    // NEU 03.12.2026 (§69): mit WRECKPARTS=on entstehen Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) statt Truemmer-Rohstoffen und Reparatur
+    let wreckMode = false;
+    if (wreckEnabled()) {
+        wreckMode = true;   // auch bei einem Fehler unten: dann keine Auto-Reparatur und keine Truemmer-Rohstoffe (lieber einmal Wrackteile verlieren als doppelt gutschreiben)
+        try {
+            const lossOf = (before, after) => Array.from({ length: 10 }, (_, i) => Math.max(0, (Number((before || [])[i]) || 0) - (Number((after || [])[i]) || 0)));
+            const attLoss = lossOf(attackerFleet.warships, attackerAfterWarships);
+            const defLoss = expelMode ? new Array(10).fill(0) : lossOf(defWarships, defenderAfterWarships);
+            if (useV2 && stationed) for (let i = 0; i < 10; i++) defLoss[i] += stationedLostWarships(stationed, i) || 0;
+            const civilCap = (attackerAfterShips || []).reduce((a, n, i) => a + (Math.max(0, Number(n) || 0) * (V2_CARGO_SHIP[i] || 0)), 0);
+            const usedCap = (lootedRessources || []).reduce((a, n) => a + (Number(n) || 0), 0)
+                + (report.lootCrates ? Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0) * TREASURY_CRATE_CARGO : 0);
+            const flightSecW = calculateFlightTime(destCoord, attackerFleet.originCoord, attackerFleet.engineLevel || 1, attackerFleet.fuelFactor || 1);
+            const wr = await wreckHandleBattle({
+                destCoord, attackerCommanderId: attackerCommander.commanderId, attackerFleet,
+                planetOwnerId: ownerInfo ? ownerInfo.ownerCommanderId : (defenderCommander ? defenderCommander.commanderId : 0),
+                attLoss, defLoss, npc: !!npcCtx, expel: !!expelMode, attackerWins: !!attackerWins,
+                towCapacity: Math.max(0, civilCap - usedCap), returnArriveAt: new Date(now.getTime() + flightSecW * 1000)
+            }, now);
+            report.wreck = wr;
+            log.push('Wrackteile: Kolonie ' + wreckSum(wr.colony) + ', abgeschleppt ' + wreckSum(wr.tow) + ', Feld ' + wreckSum(wr.field) + ', Beute ' + wr.drop);
+        } catch (e) { console.error('[Wrackteile] Fehler im Kampf:', e.message); log.push('Wrackteile Fehler: ' + e.message); }
+    }
     let debrisDone = false;
-    if (defenderPlanet && !npcCtx && !expelMode && debrisEnabled()) {
+    if (defenderPlanet && !npcCtx && !expelMode && !wreckMode && debrisEnabled()) {
         try {
             let lostValue = 0;
             for (let i = 0; i < 10; i++) {
@@ -8725,7 +8762,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             debrisDone = true;
         } catch (e) { console.error('[Wrackfeld] Fehler, Direktgutschrift wie bisher:', e.message); log.push(`Wrackfeld Fehler, Rueckfall: ${e.message}`); debrisDone = false; }
     }
-    if (defenderPlanet && !npcCtx && !debrisDone) {
+    if (defenderPlanet && !npcCtx && !debrisDone && !wreckMode) {
         const recyclingBonus = RECYCLING_BASE + ((defenderCommander?.recycling || 0) * 0.01);
         let totalRecycled = 0;
         for (let i = 0; i < 10; i++) {
@@ -8747,7 +8784,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
 
     // NEU 22.10.2026 (Nutzer): Vertreiben - Truemmer entstehen NUR durch zerstoerte Schiffe (eigene Verluste + vernichtete Gaeste, vor Reparatur)
     // und landen auf dem eigenen Planeten. Es wird nur das Rohstoff-Feld des Planeten angefasst.
-    if (expelMode) {
+    if (expelMode && !wreckMode) {
         try {
             const expelBonus = RECYCLING_BASE + ((attackerCommander.recycling || 0) * 0.01);
             let expelRecycled = 0;
@@ -8771,7 +8808,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
 
     // PHASE 8: Reparatur. NEU 03.12.2026 (§66): mit REPAIR_WORKSHOP=on kommt ein Teil der Gefallenen in die Reparatur-Werkstatt (Zeitschleife), sonst Sofort-Reparatur wie bisher.
     let workshopUsed = false;
-    if (repairWorkshopEnabled()) {
+    if (!wreckMode && repairWorkshopEnabled()) {
         try {
             const lossesOf = (before, after) => Array.from({ length: 10 }, (_, i) => Math.max(0, (Number((before || [])[i]) || 0) - (Number((after || [])[i]) || 0)));
             const home = async c => { try { return await crateHomeFor(c); } catch (e) { return ''; } };
@@ -8799,7 +8836,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             report.repair = null;
         }
     }
-    const attackerRepairBonus = workshopUsed ? 0 : REPAIR_BASE + ((attackerCommander?.reparatur || 0) * 0.01);
+    const attackerRepairBonus = (workshopUsed || wreckMode) ? 0 : REPAIR_BASE + ((attackerCommander?.reparatur || 0) * 0.01);
     for (let i = 0; i < 10; i++) {
         const losses = (attackerFleet.warships[i] || 0) - attackerAfterWarships[i];
         if (losses <= 0) continue;
@@ -8810,7 +8847,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             attackerParticipant.totalRepaired += repaired;
         }
     }
-    if (defenderPlanet && !npcCtx && !workshopUsed) {
+    if (defenderPlanet && !npcCtx && !workshopUsed && !wreckMode) {
         const defRepairBonus = REPAIR_BASE + ((defenderCommander?.reparatur || 0) * 0.01);
         for (let i = 0; i < 10; i++) {
             const losses = (defWarships[i] || 0) - defenderAfterWarships[i];
@@ -8824,7 +8861,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         }
     }
 
-    if (useV2 && stationed) stationedRepair(stationed);      // NEU 18.10.2026 (§33): Reparatur je Gast mit seiner Forschung
+    if (useV2 && stationed && !wreckMode) stationedRepair(stationed);      // NEU 18.10.2026 (§33): Reparatur je Gast mit seiner Forschung
 
     // Verluste nach Reparatur neu berechnen (für korrekte Anzeige im Bericht)
     recalcParticipantLosses(attackerParticipant, attackerFleet.warships, attackerShipsBefore, attackerAfterWarships, attackerAfterShips);
@@ -9249,7 +9286,14 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         { const rp = report.repair ? (isAttackerMail ? report.repair.att : (isPlanetOwner ? report.repair.def : null)) : null;   // NEU 03.12.2026 (§66)
           if (rp && rp.total > 0) body += '\nReparatur-Werkstatt (' + rp.coord + '): ' + rp.total + ' Kriegsschiffe in Reparatur, fertig am ' + formatTimestamp(new Date(rp.readyUtc));   // LOCALIZE
         }
-        if (report.debris && report.debris[0] > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': je ' + report.debris[0] + ' Metall, Energie, Wasserstoff und Werkzeug zu bergen (Containerschiffe, Mission Bergen; der Planetenbesitzer hat ' + DEBRIS.ownerOnlyHours + ' Std. Vorrecht, nach ' + DEBRIS.expiryHours + ' Std. verschwindet das Feld)';   // LOCALIZE   NEU 03.12.2026 (§67)
+        if (report.wreck) {   // NEU 03.12.2026 (§69)
+            const w = report.wreck;
+            if (isAttackerMail && wreckSum(w.tow) > 0) body += '\nAbgeschleppte Wrackteile: ' + wreckText(w.tow) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            if (isAttackerMail && w.drop > 0) body += '\nBeute: ' + w.drop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            if (isPlanetOwner && wreckSum(w.colony) > 0) body += '\nDeiner Kolonie gutgeschrieben: ' + wreckText(w.colony);   // LOCALIZE
+            if (wreckSum(w.field) > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': ' + wreckText(w.field) + ' (Containerschiffe bergen sie; wer zuerst kommt, nimmt zuerst)';   // LOCALIZE
+        }
+        if (report.debris && report.debris[0] > 0) body +='\nWrackfeld bei ' + report.planetCoord + ': je ' + report.debris[0] + ' Metall, Energie, Wasserstoff und Werkzeug zu bergen (Containerschiffe, Mission Bergen; der Planetenbesitzer hat ' + DEBRIS.ownerOnlyHours + ' Std. Vorrecht, nach ' + DEBRIS.expiryHours + ' Std. verschwindet das Feld)';   // LOCALIZE   NEU 03.12.2026 (§67)
         if (isPlanetOwner) { const debris = stationedRecyclingText(report); if (debris) body += '\n' + debris; }   // NEU 18.10.2026 (§33): Truemmer auf dem Planeten
         if (report.terraformAborted)     // NEU 18.10.2026 (§32)
             body += isAttackerMail
@@ -9611,6 +9655,9 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
             await client.query('DELETE FROM repair_jobs WHERE commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§66)
+            await client.query('DELETE FROM wreck_stock WHERE commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§69)
+            await client.query('DELETE FROM wreck_shipments WHERE commander_id = $1', [commanderId]);
+            await client.query('DELETE FROM wreck_ops WHERE commander_id = $1', [commanderId]);
             await client.query('DELETE FROM siege_fleets WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§68)
             await client.query('DELETE FROM sieges WHERE besieged_commander_id = $1', [commanderId]);
             await client.query('UPDATE debris_fields SET owner_commander_id = 0 WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§67): Felder bleiben, der Name verschwindet
@@ -13014,6 +13061,7 @@ async function debrisAdd(coord, ownerCommanderId, perRess, now) {
 
 // Ankunft der Bergungsflotte. Rueckgabe: Rueckflug-Flotte (mit der Fracht) - die Flotte kehrt immer heim.
 async function processSalvageArrival(playFabId, commander, fleet, now) {
+    if (wreckEnabled()) return await wreckSalvageArrival(playFabId, commander, fleet, now);   // NEU 03.12.2026 (§69): Wrackteile statt Rohstoff-Truemmer
     const launchProblem = fleetLaunchProblem(fleet, commander);
     if (launchProblem) { await fleetLaunchRejected(commander, fleet, launchProblem, null); return buildReturnFleet(fleet, now, fleet.warships, fleet.ressources); }
     const coord = fleet.destinationCoord;
@@ -13062,6 +13110,287 @@ app.get('/debris/list', async (req, res) => {
         res.json({ success: true, enabled: debrisEnabled(), yield: debrisYield(0), fields: out });
     } catch (e) { console.error('[Wrackfelder] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
+
+// #####################################################################
+// §69  WRACKTEILE (NEU 03.12.2026; Altan: "Reparaturen starten NICHT automatisch", Wrackteile statt Sofort-/Auto-Reparatur)
+//      Schalter WRECKPARTS=on (Render-Variable, Standard AUS = alles wie bisher: Wrackfeld mit Rohstoffen §67 bzw. Auto-Reparatur §66).
+//      - Aus JEDEM gefallenen Kriegsschiff-Paar (Mensch und Piraten) entsteht 1 Wrackteil des Schiffstyps (Warship01-04; hoehere Indizes = "Unbekannt").
+//      - Verteilung nach einem Kampf: 25 % je Seite gehen DIREKT als Wrackteile an die Kolonie (Besitzer des Planeten, Lager = Planet); der Angreifer schleppt bis zu 40 % seiner
+//        EIGENEN Wrackteile mit der Rueckflug-Flotte ab (nur soweit Laderaum frei ist, Ankunft = Ankunft der Rueckflug-Flotte); der Rest liegt als WRACKFELD am Kampfort (7 Tage).
+//      - Piraten/NPC: Wer sie schlaegt, bekommt zusaetzlich "Wrackteile: Unbekannt" (je 3 Gefallene eins, max. 20), soweit Laderaum frei ist.
+//      - Laderaum je Wrackteil: Warship01 2.500 / 02 9.000 / 03 30.000 / 04 100.000; Unbekannt 4.000. Wrackteile sind NICHT transportierbar (kein Transport, kein Handel) - nur Bergen.
+//      - Bergen (Mission 11): nur Containerschiffe (Ship01/02) zaehlen, ein Wrackteil passt nur, wenn der Gesamt-Laderaum reicht; 5 Min. je EINGESETZTEM Containerschiff,
+//        waehrend dieser Zeit steht die Bergungsflotte sichtbar am Feld (wreck_ops). Kein Vorrecht: wer zuerst kommt, nimmt zuerst. Teile liegen nach dem Rueckflug auf der Abflug-Kolonie.
+//      - Reparatur: POST /repair/start { coord, shipIndex, count } - kostet je Schiff 10 Wrackteile des Typs (Feldreparatur -2 % je Stufe, mindestens 6) oder 25 "Unbekannt" (gemischt moeglich),
+//        Werft am Ort mit der Stufe des Schiffs (Warship01 3 / 02 5 / 03 9 / 04 7), Zeitschleife wie §66 (repair_jobs). Erst nach dem Klick beginnt eine Reparatur.
+//      GET /wreck/list: mein Bestand je Kolonie, offene Wrackfelder mit laufenden Bergungen, Konstanten fuer die Anzeige.
+// #####################################################################
+const WRECK = {
+    weights: [2500, 9000, 30000, 100000], unknownWeight: 4000,
+    partsPerLoss: 0.5, colonyShare: 0.25, towShare: 0.40, expiryHours: 168,
+    minutesPerShip: 5, salvageShips: [1, 2],
+    repairCost: 10, repairUnknownUnits: 4, repairKnownUnits: 10, repairCutPerLevel: 0.02, repairMinCost: 6, yardReq: [3, 5, 9, 7],
+    npcDropLossesPerPart: 3, npcDropMax: 20, maxList: 200, maxRepairCount: 1000
+};
+function wreckEnabled() { return String(process.env.WRECKPARTS || 'off').toLowerCase() === 'on'; }
+const wreckZero = () => [0, 0, 0, 0, 0];
+const wreckSum = a => (a || []).reduce((x, y) => x + (Number(y) || 0), 0);
+const wreckAddArr = (a, b) => a.map((n, i) => (Number(n) || 0) + (Number((b || [])[i]) || 0));
+const wreckSubArr = (a, b) => a.map((n, i) => Math.max(0, (Number(n) || 0) - (Number((b || [])[i]) || 0)));
+function wreckUnit(i) { return i === 4 ? WRECK.unknownWeight : WRECK.weights[i]; }
+function wreckName(i) { return i === 4 ? 'Wrackteile: Unbekannt' : 'Wrackteile: ' + marketItemName('warship', i); }   // LOCALIZE
+function wreckWeight(parts) { return (parts || []).reduce((a, n, i) => a + (Math.max(0, Math.floor(Number(n) || 0)) * wreckUnit(i)), 0); }
+function wreckText(parts) { const t = []; (parts || []).forEach((n, i) => { if (n > 0) t.push(n + ' x ' + wreckName(i)); }); return t.join(', '); }
+// Zufallsrundung, damit auch kleine Mengen im Mittel stimmen (rnd 0..1)
+function wreckRound(x, rnd) { const b = Math.floor(x); return b + ((rnd() < x - b) ? 1 : 0); }
+// Verluste je Kriegsschiff-Typ (10 Werte) -> Wrackteile [W01, W02, W03, W04, Unbekannt]
+function wreckPartsFromLosses(lost, rnd) {
+    const out = wreckZero();
+    for (let i = 0; i < 10; i++) {
+        const n = Math.max(0, Math.floor(Number((lost || [])[i]) || 0));
+        if (n > 0) out[i < 4 ? i : 4] += wreckRound(n * WRECK.partsPerLoss, rnd);
+    }
+    return out;
+}
+// Anteil "share" (0..1) je Sorte abtrennen: { part, rest }
+function wreckSplit(parts, share, rnd) {
+    const part = wreckZero();
+    for (let i = 0; i < 5; i++) { const n = Math.max(0, Math.floor(Number((parts || [])[i]) || 0)); part[i] = Math.min(n, wreckRound(n * share, rnd)); }
+    return { part, rest: wreckSubArr(parts, part) };
+}
+// Was passt in den Laderaum? Schwerste Teile zuerst (die wertvollsten), nur ganze Teile. want = gewuenschte Menge je Sorte.
+function wreckFit(want, capacity) {
+    const take = wreckZero(); let left = Math.max(0, Math.floor(Number(capacity) || 0));
+    const order = [0, 1, 2, 3, 4].sort((a, b) => wreckUnit(b) - wreckUnit(a));
+    for (const i of order) {
+        const have = Math.max(0, Math.floor(Number((want || [])[i]) || 0)); if (have <= 0) continue;
+        const n = Math.min(have, Math.floor(left / wreckUnit(i)));
+        if (n > 0) { take[i] = n; left -= n * wreckUnit(i); }
+    }
+    return { take, left };
+}
+// Laderaum der Bergungsflotte: nur Containerschiffe (Ship01/02), abzueglich dessen, was die Flotte schon traegt
+function wreckSalvageCapacity(ships, ressources) {
+    let cap = 0; WRECK.salvageShips.forEach(i => { cap += Math.max(0, Math.floor(Number((ships || [])[i]) || 0)) * (V2_CARGO_SHIP[i] || 0); });
+    const carried = (ressources || []).reduce((a, n) => a + Math.max(0, Number(n) || 0), 0);
+    return Math.max(0, cap - carried);
+}
+// Wie viele Containerschiffe braucht man, um 'weight' zu tragen? (groesste zuerst) - so viele arbeiten je 5 Minuten
+function wreckShipsNeeded(ships, weight) {
+    if (!(weight > 0)) return 0;
+    let need = weight, n = 0;
+    for (const i of WRECK.salvageShips.slice().sort((a, b) => (V2_CARGO_SHIP[b] || 0) - (V2_CARGO_SHIP[a] || 0))) {
+        const have = Math.max(0, Math.floor(Number((ships || [])[i]) || 0)), cap = V2_CARGO_SHIP[i] || 0;
+        if (cap <= 0) continue;
+        const use = Math.min(have, Math.ceil(need / cap)); n += use; need -= use * cap;
+        if (need <= 0) break;
+    }
+    return Math.max(1, n);
+}
+// Reparaturkosten je Schiff (in Wrackteilen des Typs), gesenkt durch Feldreparatur
+function wreckRepairCost(reparaturLevel) {
+    const l = Math.max(0, Math.floor(Number(reparaturLevel) || 0));
+    return Math.max(WRECK.repairMinCost, Math.ceil(WRECK.repairCost * (1 - WRECK.repairCutPerLevel * l) - 1e-9));
+}
+// Abbuchungsplan fuer 'count' Schiffe des Typs idx: erst Teile des Typs, den Rest mit Unbekannt (10 Einheiten = 1 bekanntes, 4 = 1 unbekanntes). null = nicht genug.
+function wreckRepairPlan(stockParts, idx, count, reparaturLevel) {
+    if (!(idx >= 0 && idx < 4) || !(count >= 1)) return null;
+    const needUnits = count * wreckRepairCost(reparaturLevel) * WRECK.repairKnownUnits;
+    const known = Math.max(0, Math.floor(Number((stockParts || [])[idx]) || 0)), unk = Math.max(0, Math.floor(Number((stockParts || [])[4]) || 0));
+    const useKnown = Math.min(known, Math.floor(needUnits / WRECK.repairKnownUnits));
+    const restUnits = needUnits - useKnown * WRECK.repairKnownUnits;
+    const useUnk = Math.ceil(restUnits / WRECK.repairUnknownUnits);
+    if (useUnk > unk) return null;
+    return { useKnown, useUnknown: useUnk };
+}
+// Hoechste Anzahl Schiffe, die der Bestand hergibt (fuer die Anzeige)
+function wreckRepairMax(stockParts, idx, reparaturLevel) {
+    const per = wreckRepairCost(reparaturLevel) * WRECK.repairKnownUnits;
+    const units = (Math.max(0, Number((stockParts || [])[idx]) || 0)) * WRECK.repairKnownUnits + (Math.max(0, Number((stockParts || [])[4]) || 0)) * WRECK.repairUnknownUnits;
+    return Math.floor(units / per);
+}
+// §69-REINE-RECHNUNG-ENDE
+
+async function wreckStockAdd(q, commanderId, coord, parts) {
+    for (let i = 0; i < 5; i++) {
+        const n = Math.max(0, Math.floor(Number((parts || [])[i]) || 0)); if (n <= 0) continue;
+        await q.query('INSERT INTO wreck_stock (commander_id, coord, part_index, count) VALUES ($1, $2, $3, $4) ON CONFLICT (commander_id, coord, part_index) DO UPDATE SET count = wreck_stock.count + EXCLUDED.count',
+            [Number(commanderId), String(coord), i, n]);
+    }
+}
+async function wreckFieldAdd(coord, parts, now) {
+    const exp = new Date(now.getTime() + WRECK.expiryHours * 3600000);
+    await pool.query(
+        `INSERT INTO wreck_fields (coord, p0, p1, p2, p3, p4, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (coord) DO UPDATE SET p0 = wreck_fields.p0 + EXCLUDED.p0, p1 = wreck_fields.p1 + EXCLUDED.p1, p2 = wreck_fields.p2 + EXCLUDED.p2, p3 = wreck_fields.p3 + EXCLUDED.p3, p4 = wreck_fields.p4 + EXCLUDED.p4,
+           updated_at = now(), expires_at = EXCLUDED.expires_at`,
+        [String(coord), parts[0], parts[1], parts[2], parts[3], parts[4], exp]);
+}
+// Teile, die mit einer Flotte unterwegs sind (Rueckflug): kommen mit der Ankunft ins Lager der Ziel-Kolonie
+async function wreckShipmentAdd(fleetId, commanderId, destCoord, parts, arriveAt) {
+    if (wreckSum(parts) <= 0) return false;
+    const r = await pool.query('INSERT INTO wreck_shipments (fleet_id, commander_id, dest_coord, parts, arrive_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (fleet_id) DO NOTHING RETURNING id',
+        [String(fleetId), Number(commanderId), String(destCoord), JSON.stringify(parts), arriveAt]);
+    return r.rows.length > 0;
+}
+// Angekommene Sendungen ins Lager legen (alles in einer Transaktion). Gibt die Zahl der Sendungen zurueck.
+async function wreckShipmentsSettle(commanderId, now) {
+    const due = await pool.query('SELECT 1 FROM wreck_shipments WHERE commander_id = $1 AND settled = false AND arrive_at <= $2 LIMIT 1', [Number(commanderId), now]);
+    if (due.rows.length === 0) return 0;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const r = await client.query(
+            `UPDATE wreck_shipments SET settled = true, settled_at = $2 WHERE id IN
+               (SELECT id FROM wreck_shipments WHERE commander_id = $1 AND settled = false AND arrive_at <= $2 ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED)
+             RETURNING dest_coord, parts`, [Number(commanderId), now]);
+        for (const row of r.rows) await wreckStockAdd(client, commanderId, row.dest_coord, Array.isArray(row.parts) ? row.parts : JSON.parse(row.parts));
+        await client.query('COMMIT');
+        return r.rows.length;
+    } catch (e) { try { await client.query('ROLLBACK'); } catch (e2) { /* Verbindung weg */ } throw e; }
+    finally { client.release(); }
+}
+async function wreckShipmentsSettleSafe(commanderId) {
+    try { return await wreckShipmentsSettle(commanderId, new Date()); } catch (e) { console.error('[Wrackteile] Zustellung nicht moeglich:', e.message); return 0; }
+}
+
+// Nach einem Kampf (aus dem Kampfablauf): verteilt die Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) und schreibt sie.
+// c = { destCoord, attackerCommanderId, attackerFleet, planetOwnerId, attLoss[10], defLoss[10] (inkl. stationierter Gaeste), npc, expel, attackerWins, towCapacity, returnArriveAt }
+async function wreckHandleBattle(c, now, rnd) {
+    rnd = rnd || Math.random;
+    const out = { colony: wreckZero(), tow: wreckZero(), field: wreckZero(), drop: 0 };
+    const attParts = wreckPartsFromLosses(c.attLoss, rnd), defParts = wreckPartsFromLosses(c.defLoss, rnd);
+    let attRest = attParts, defRest = defParts;
+    if (c.expel) { out.colony = wreckAddArr(attParts, defParts); attRest = wreckZero(); defRest = wreckZero(); }   // Vertreiben: alles auf den eigenen Planeten
+    else if (c.npc) { defRest = wreckZero(); }                                                                      // Piraten haben kein Lager (sie geben "Unbekannt" ab, s. u.)
+    else if (Number(c.planetOwnerId) >= 1000000) {
+        const a = wreckSplit(attRest, WRECK.colonyShare, rnd), d = wreckSplit(defRest, WRECK.colonyShare, rnd);
+        out.colony = wreckAddArr(a.part, d.part); attRest = a.rest; defRest = d.rest;
+    }
+    if (!c.expel && wreckSum(attRest) > 0 && c.towCapacity > 0) {
+        const want = wreckSplit(attRest, WRECK.towShare, rnd).part;
+        const fit = wreckFit(want, c.towCapacity);
+        out.tow = fit.take; attRest = wreckSubArr(attRest, fit.take);
+    }
+    let drop = wreckZero();
+    if (c.npc && c.attackerWins && !c.expel) {
+        let n = Math.min(WRECK.npcDropMax, Math.ceil(wreckSum(c.defLoss) / WRECK.npcDropLossesPerPart));
+        const free = Math.max(0, (Number(c.towCapacity) || 0) - wreckWeight(out.tow));
+        n = Math.max(0, Math.min(n, Math.floor(free / WRECK.unknownWeight)));
+        if (n > 0) { drop[4] = n; out.drop = n; }
+    }
+    out.field = c.expel ? wreckZero() : wreckAddArr(attRest, defRest);
+    if (wreckSum(out.colony) > 0) await wreckStockAdd(pool, c.expel ? c.attackerCommanderId : c.planetOwnerId, c.destCoord, out.colony);
+    const carry = wreckAddArr(out.tow, drop);
+    if (wreckSum(carry) > 0) await wreckShipmentAdd(c.attackerFleet.fleetId + '-R', c.attackerCommanderId, c.attackerFleet.originCoord, carry, c.returnArriveAt);
+    if (wreckSum(out.field) > 0) await wreckFieldAdd(c.destCoord, out.field, now);
+    return out;
+}
+
+// Ankunft der Bergungsflotte (Mission 11) mit WRECKPARTS=on. Rueckgabe: Rueckflug-Flotte (mit verlaengerter Zeit fuer die Arbeit).
+async function wreckSalvageArrival(playFabId, commander, fleet, now) {
+    const launchProblem = fleetLaunchProblem(fleet, commander);
+    if (launchProblem) { await fleetLaunchRejected(commander, fleet, launchProblem, null); return buildReturnFleet(fleet, now, fleet.warships, fleet.ressources); }
+    const coord = fleet.destinationCoord;
+    const back = () => buildReturnFleet(fleet, now, fleet.warships, fleet.ressources);
+    const home = reason => sendMail(commander, 'Bergung nicht möglich', `Flotte ${fleet.fleetId}: ${reason} Die Flotte kehrt nach ${fleet.originCoord} zurück.`, 1);   // LOCALIZE
+    const r = await pool.query('SELECT p0, p1, p2, p3, p4, expires_at FROM wreck_fields WHERE coord = $1', [coord]);
+    const fld = r.rows[0];
+    const have = fld ? [fld.p0, fld.p1, fld.p2, fld.p3, fld.p4].map(n => Math.max(0, Number(n) || 0)) : wreckZero();
+    if (!fld || new Date(fld.expires_at) <= now || wreckSum(have) <= 0) { await home('Hier liegen keine Wrackteile mehr.'); return back(); }   // LOCALIZE
+    const cap = wreckSalvageCapacity(fleet.ships, fleet.ressources);
+    const fit = wreckFit(have, cap);
+    if (wreckSum(fit.take) <= 0) {
+        await home(cap <= 0 ? 'Die Flotte hat keinen freien Laderaum (nur Containerschiffe bergen Wrackteile).' : 'Die Wrackteile sind zu groß für den freien Laderaum der Flotte (ein Wrackteil braucht bis zu ' + marketNum(WRECK.weights[3]) + ' Laderaum).');   // LOCALIZE
+        return back();
+    }
+    const up = await pool.query('UPDATE wreck_fields SET p0 = p0 - $2, p1 = p1 - $3, p2 = p2 - $4, p3 = p3 - $5, p4 = p4 - $6, updated_at = now() WHERE coord = $1 AND p0 >= $2 AND p1 >= $3 AND p2 >= $4 AND p3 >= $5 AND p4 >= $6 RETURNING coord',
+        [coord, fit.take[0], fit.take[1], fit.take[2], fit.take[3], fit.take[4]]);
+    if (up.rows.length === 0) throw new Error('Wrackfeld hat sich geaendert, naechster Versuch');   // Flotte bleibt liegen, der Tick versucht es erneut
+    const workShips = wreckShipsNeeded(fleet.ships, wreckWeight(fit.take));
+    const workMs = workShips * WRECK.minutesPerShip * 60000;
+    const rf = back();
+    rf.arrivalUtc = new Date(Date.parse(rf.arrivalUtc) + workMs).toISOString();   // die Arbeit am Feld verlaengert die Reise (siehe wreck_ops fuer die Anzeige am Feld)
+    try {
+        await pool.query('INSERT INTO wreck_ops (fleet_id, coord, commander_id, commander_name, ships, started_at, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fleet_id) DO NOTHING',
+            [fleet.fleetId, coord, Number(commander.commanderId), String(commander.visibleName || commander.commanderName || ''), workShips, now, new Date(now.getTime() + workMs)]);
+    } catch (e) { console.error('[Wrackteile] Bergungs-Anzeige nicht gespeichert:', e.message); }
+    await wreckShipmentAdd(rf.fleetId, commander.commanderId, fleet.originCoord, fit.take, new Date(rf.arrivalUtc));
+    await sendMail(commander, 'Wrackteile geborgen', `Flotte ${fleet.fleetId} birgt bei ${coord} mit ${workShips} Containerschiff(en) in ${workShips * WRECK.minutesPerShip} Minuten: ${wreckText(fit.take)}. Die Teile kommen mit der Rückflug-Flotte nach ${fleet.originCoord}.`, 1);   // LOCALIZE
+    return rf;
+}
+
+app.get('/wreck/list', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        await wreckShipmentsSettleSafe(who.commanderId);
+        const sector = /^\d+$/.test(String(req.query.sector || '')) ? Number(req.query.sector) : null;
+        const inSector = c => sector === null || Number(String(c).split(':')[1]) === sector;
+        const st = await pool.query('SELECT coord, part_index, count FROM wreck_stock WHERE commander_id = $1 AND count > 0', [who.commanderId]);
+        const stock = {};
+        for (const x of st.rows) { if (!stock[x.coord]) stock[x.coord] = wreckZero(); const i = Number(x.part_index); if (i >= 0 && i < 5) stock[x.coord][i] = Number(x.count); }
+        const f = await pool.query('SELECT coord, p0, p1, p2, p3, p4, expires_at FROM wreck_fields WHERE expires_at > now() AND (p0 + p1 + p2 + p3 + p4) > 0 ORDER BY expires_at LIMIT $1', [WRECK.maxList * 4]);
+        const o = await pool.query('SELECT coord, commander_id, commander_name, ships, ends_at FROM wreck_ops WHERE ends_at > now() ORDER BY ends_at LIMIT 500');
+        const ops = o.rows.filter(x => inSector(x.coord)).map(x => ({ coord: x.coord, name: x.commander_name, ships: Number(x.ships), endsAt: new Date(x.ends_at).toISOString(), mine: Number(x.commander_id) === who.commanderId }));
+        const sh = await pool.query('SELECT dest_coord, parts, arrive_at FROM wreck_shipments WHERE commander_id = $1 AND settled = false ORDER BY arrive_at', [who.commanderId]);
+        res.json({
+            success: true, enabled: wreckEnabled(),
+            config: { weights: WRECK.weights, unknownWeight: WRECK.unknownWeight, repairCost: WRECK.repairCost, repairUnknownCost: Math.ceil(WRECK.repairCost * WRECK.repairKnownUnits / WRECK.repairUnknownUnits), yardReq: WRECK.yardReq, minutesPerShip: WRECK.minutesPerShip, expiryHours: WRECK.expiryHours },
+            stock: Object.keys(stock).map(c => ({ coord: c, parts: stock[c] })),
+            fields: f.rows.filter(x => inSector(x.coord)).slice(0, WRECK.maxList).map(x => ({ coord: x.coord, parts: [x.p0, x.p1, x.p2, x.p3, x.p4].map(Number), expiresAt: new Date(x.expires_at).toISOString() })),
+            ops,
+            incoming: sh.rows.map(x => ({ coord: x.dest_coord, parts: Array.isArray(x.parts) ? x.parts : JSON.parse(x.parts), arriveAt: new Date(x.arrive_at).toISOString() }))
+        });
+    } catch (e) { console.error('[Wrackteile] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// Reparatur starten (kostet Wrackteile, braucht die Werft am Ort). Erst jetzt beginnt eine Reparatur - nichts geschieht automatisch.
+app.post('/repair/start', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    if (!wreckEnabled()) return res.status(400).json({ success: false, error: 'Die Reparatur mit Wrackteilen ist noch nicht freigeschaltet.' });   // LOCALIZE
+    const coord = normalizeRegistryCoord(req.body && req.body.coord);
+    const idx = marketStrictInt(req.body && req.body.shipIndex), count = marketStrictInt(req.body && req.body.count);
+    if (!coord || !Number.isInteger(idx) || idx < 0 || idx > 3 || !Number.isInteger(count) || count < 1 || count > WRECK.maxRepairCount) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });   // LOCALIZE
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            await wreckShipmentsSettleSafe(who.commanderId);
+            const player = await marketLoadPlayer(who.playFabId, [coord]);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            const commander = player.commander;
+            if (!commander.colonies.includes(coord) || !player.planets[coord]) return { status: 400, body: { success: false, error: 'Das ist nicht deine Kolonie.' } };   // LOCALIZE
+            const yard = repairYardLevel(player.planets[coord]), req0 = WRECK.yardReq[idx];
+            if (yard < req0) return { status: 400, body: { success: false, code: 'yard', error: 'Dafür braucht die Werft Stufe ' + req0 + ' (hier: ' + yard + ').' } };   // LOCALIZE
+            const st = await pool.query('SELECT part_index, count FROM wreck_stock WHERE commander_id = $1 AND coord = $2', [who.commanderId, coord]);
+            const parts = wreckZero(); for (const x of st.rows) { const i = Number(x.part_index); if (i >= 0 && i < 5) parts[i] = Number(x.count); }
+            const plan = wreckRepairPlan(parts, idx, count, commander.reparatur);
+            if (!plan) return { status: 400, body: { success: false, code: 'parts', error: 'Nicht genug Wrackteile auf dieser Kolonie.' } };   // LOCALIZE
+            const client = await pool.connect();
+            try {
+                await client.query('BEGIN');
+                const pay = async (i, n) => {
+                    if (n <= 0) return true;
+                    const u = await client.query('UPDATE wreck_stock SET count = count - $4 WHERE commander_id = $1 AND coord = $2 AND part_index = $3 AND count >= $4 RETURNING count', [who.commanderId, coord, i, n]);
+                    return u.rows.length > 0;
+                };
+                if (!(await pay(idx, plan.useKnown)) || !(await pay(4, plan.useUnknown))) { await client.query('ROLLBACK'); return { status: 409, body: { success: false, code: 'parts', error: 'Nicht genug Wrackteile auf dieser Kolonie.' } }; }   // LOCALIZE
+                const q = await client.query('SELECT MAX(ready_at) AS e FROM repair_jobs WHERE commander_id = $1 AND coord = $2 AND done = false', [who.commanderId, coord]);
+                const endMs = q.rows[0] && q.rows[0].e ? new Date(q.rows[0].e).getTime() : 0;
+                const picked = new Array(10).fill(0); picked[idx] = count;
+                const sched = repairSchedule(picked, Date.now(), endMs, yard, commander.ingenieurwesen);
+                for (const j of sched.jobs)
+                    await client.query('INSERT INTO repair_jobs (commander_id, coord, ship_index, count, report_id, start_at, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+                        [who.commanderId, coord, j.idx, j.count, 'wreck', new Date(j.startMs), new Date(j.readyMs)]);
+                await client.query('COMMIT');
+                return { status: 200, body: { success: true, coord, shipIndex: idx, count, usedKnown: plan.useKnown, usedUnknown: plan.useUnknown, readyAt: new Date(sched.endMs).toISOString() } };
+            } catch (e) { try { await client.query('ROLLBACK'); } catch (e2) { /* weg */ } throw e; }
+            finally { client.release(); }
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (e) { console.error('[Wrackteile] repair/start:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+// §69-ENDE
 
 // #####################################################################
 // §68  BELAGERUNG (NEU 03.12.2026, K5; Altan: feindliche Stationierung im Krieg, Flugnummer im Allianz-Chat, in der Galaxie sichtbar, Attacke / Bereitschaftscheck / Rueckzug)
