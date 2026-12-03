@@ -1778,6 +1778,10 @@ async function initDatabase() {
             report_id TEXT NOT NULL DEFAULT '', queued_at TIMESTAMPTZ NOT NULL DEFAULT now(), start_at TIMESTAMPTZ NOT NULL, ready_at TIMESTAMPTZ NOT NULL,
             done BOOLEAN NOT NULL DEFAULT false, done_at TIMESTAMPTZ NULL);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_repair_jobs_open ON repair_jobs (commander_id, coord) WHERE done = false;`);
+        // NEU 03.12.2026 (§67 Wrackfelder, K6): Truemmer nach einem Kampf liegen als Feld am Planeten, jeder kann sie mit Containerschiffen bergen (Mission Bergen = 11)
+        await pool.query(`CREATE TABLE IF NOT EXISTS debris_fields (
+            coord TEXT PRIMARY KEY, owner_commander_id INTEGER NOT NULL DEFAULT 0, r0 BIGINT NOT NULL DEFAULT 0, r1 BIGINT NOT NULL DEFAULT 0, r2 BIGINT NOT NULL DEFAULT 0, r3 BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL, owner_only_until TIMESTAMPTZ NOT NULL);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS integrity_log (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_integrity_log_commander ON integrity_log (commander_id, id DESC);`);
@@ -6368,7 +6372,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -6717,6 +6721,7 @@ function classifyFleetMission(mission) {
     if (m === 3 || m === 'attack') return 'combat';
     if (m === 10 || m === 'return') return 'return';
     if (m === 6 || m === 'stationing') return 'stationing';   // NEU 18.10.2026 (§33)
+    if (m === 11 || m === 'salvage') return 'salvage';        // NEU 03.12.2026 (§67)
     if (m === undefined || m === null || m === 0 || m === 1 || m === 2 || m === 4 ||
         m === 'transfer' || m === 'transport' || m === 'verladen' || m === 'colonize' || m === 'colonization')
         return 'client';
@@ -7045,6 +7050,10 @@ async function serverTickHandler(req, res) {
                             if (returnFleet) returnFleets.push(returnFleet);
                         } else if (missionKind === 'return') {
                             await processReturn(playFabId, commander, fleet, log);
+                        } else if (missionKind === 'salvage') {
+                            // NEU 03.12.2026 (§67): Wrackfeld bergen
+                            const salvageHome = await processSalvageArrival(playFabId, commander, fleet, now);
+                            if (salvageHome) returnFleets.push(salvageHome);
                         } else if (missionKind === 'stationing') {
                             // NEU 18.10.2026 (§33): Flotte wird beim Gastgeber stationiert (oder kehrt heim, wenn das nicht geht)
                             const homeFleet = await processStationingArrival(playFabId, commander, fleet, now);
@@ -7138,6 +7147,7 @@ async function serverTickHandler(req, res) {
     // NEU: Allianz-Punkte + Freundschafts-Ablauf — laufen NACH der
     // Spieler-Schleife oben, damit die Allianz-Aggregation die in DIESEM
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
+    try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
     await updateAllianceHighscore(log);
     await expireOldFriendships(log);
     await expireOldApplications(log);
@@ -8677,7 +8687,24 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     }
 
     // PHASE 7: Recycling (geht an den Verteidiger-Planeten, nur wenn bekannt; Piraten bekommen keine Truemmer)
-    if (defenderPlanet && !npcCtx) {
+    // NEU 03.12.2026 (§67): mit DEBRIS_FIELDS=on entsteht stattdessen ein WRACKFELD am Planeten (bergbar durch jeden, Vorrecht des Besitzers ein paar Stunden)
+    let debrisDone = false;
+    if (defenderPlanet && !npcCtx && !expelMode && debrisEnabled()) {
+        try {
+            let lostValue = 0;
+            for (let i = 0; i < 10; i++) {
+                const lost = Math.max(0, (attackerFleet.warships[i] || 0) - attackerAfterWarships[i]) + Math.max(0, (defWarships[i] || 0) - defenderAfterWarships[i]) + (useV2 && stationed ? stationedLostWarships(stationed, i) : 0);
+                lostValue += lost * (SHIP_BUILD_COST[i] || 1000);
+            }
+            const perRessD = debrisPerResource(lostValue);
+            if (perRessD > 0) {
+                await debrisAdd(destCoord, ownerInfo ? ownerInfo.ownerCommanderId : (defenderCommander ? defenderCommander.commanderId : 0), perRessD, now);
+                report.debris = [perRessD, perRessD, perRessD, perRessD];
+            }
+            debrisDone = true;
+        } catch (e) { console.error('[Wrackfeld] Fehler, Direktgutschrift wie bisher:', e.message); log.push(`Wrackfeld Fehler, Rueckfall: ${e.message}`); debrisDone = false; }
+    }
+    if (defenderPlanet && !npcCtx && !debrisDone) {
         const recyclingBonus = RECYCLING_BASE + ((defenderCommander?.recycling || 0) * 0.01);
         let totalRecycled = 0;
         for (let i = 0; i < 10; i++) {
@@ -9185,6 +9212,7 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         { const rp = report.repair ? (isAttackerMail ? report.repair.att : (isPlanetOwner ? report.repair.def : null)) : null;   // NEU 03.12.2026 (§66)
           if (rp && rp.total > 0) body += '\nReparatur-Werkstatt (' + rp.coord + '): ' + rp.total + ' Kriegsschiffe in Reparatur, fertig am ' + formatTimestamp(new Date(rp.readyUtc));   // LOCALIZE
         }
+        if (report.debris && report.debris[0] > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': je ' + report.debris[0] + ' Metall, Energie, Wasserstoff und Werkzeug zu bergen (Containerschiffe, Mission Bergen; der Planetenbesitzer hat ' + DEBRIS.ownerOnlyHours + ' Std. Vorrecht, nach ' + DEBRIS.expiryHours + ' Std. verschwindet das Feld)';   // LOCALIZE   NEU 03.12.2026 (§67)
         if (isPlanetOwner) { const debris = stationedRecyclingText(report); if (debris) body += '\n' + debris; }   // NEU 18.10.2026 (§33): Truemmer auf dem Planeten
         if (report.terraformAborted)     // NEU 18.10.2026 (§32)
             body += isAttackerMail
@@ -9546,6 +9574,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
             await client.query('DELETE FROM repair_jobs WHERE commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§66)
+            await client.query('UPDATE debris_fields SET owner_commander_id = 0 WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§67): Felder bleiben, der Name verschwindet
             await client.query('DELETE FROM integrity_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
             const dmRows = await client.query('DELETE FROM dm_messages WHERE sender_id = $1 OR recipient_id = $1', [commanderId]);   // NEU 07.11.2026 (§53): Privatnachrichten (gesendet und empfangen)
@@ -12902,6 +12931,96 @@ app.get('/repair/list', async (req, res) => {
         const r = await pool.query('SELECT coord, ship_index, count, start_at, ready_at, report_id FROM repair_jobs WHERE commander_id = $1 AND done = false ORDER BY ready_at', [who.commanderId]);
         res.json({ success: true, enabled: repairWorkshopEnabled(), jobs: r.rows.map(x => ({ coord: x.coord, shipIndex: x.ship_index, count: x.count, startAt: new Date(x.start_at).toISOString(), readyAt: new Date(x.ready_at).toISOString(), reportId: x.report_id })) });
     } catch (e) { console.error('[Reparatur] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// #####################################################################
+// §67  WRACKFELDER (NEU 03.12.2026, K6; Altan: "Wrackfelder entstehen nach dem Kampf, nachdem alles zuende gerechnet wurde")
+//      Schalter DEBRIS_FIELDS=on (Render-Variable, Standard AUS = Truemmer gehen wie bisher direkt auf den Verteidiger-Planeten).
+//      - Nach einem Kampf (Raub, Vernichtung; spaeter Belagerung) entsteht ein Feld am Planeten: 30 % des Bauwerts ALLER gefallenen Kriegsschiffe (beide Seiten) in vier Rohstoffen zu gleichen Teilen.
+//      - Mehrere Kaempfe am selben Planeten fuellen dasselbe Feld auf, jeder Kampf verlaengert die Lebensdauer auf 48 Std.
+//      - Bergen: Mission 11 (Bergen) mit Zivilschiffen; nur deren Laderaum zaehlt. Der Besitzer hat 6 Std. Vorrecht, danach darf jeder (Geier-Spiel).
+//      - Ausbeute = 60 % + 3 Prozentpunkte je Stufe Truemmerbergung (recycling) des BERGENDEN, hoechstens 100 %; was die Ausbeute kostet, verschwindet aus dem Feld.
+//      GET /debris/list[?sector=N]: offene Felder (max. 200).
+// #####################################################################
+const DEBRIS = { share: 0.30, expiryHours: 48, ownerOnlyHours: 6, yieldBase: 0.60, yieldPerLevel: 0.03, maxList: 200 };
+function debrisEnabled() { return String(process.env.DEBRIS_FIELDS || 'off').toLowerCase() === 'on'; }
+// Je Rohstoff (vier gleiche Teile) aus dem Bauwert der Gefallenen
+function debrisPerResource(lostValue) { return Math.max(0, Math.floor(Math.max(0, Number(lostValue) || 0) * DEBRIS.share / 4)); }
+function debrisYield(recyclingLevel) { return Math.min(1, DEBRIS.yieldBase + DEBRIS.yieldPerLevel * Math.max(0, Math.floor(Number(recyclingLevel) || 0))); }
+// Laderaum fuer Truemmer: NUR Zivilschiffe (Asset-Werte V2_CARGO_SHIP), abzueglich dessen, was die Flotte schon traegt
+function debrisCapacity(ships, ressources) {
+    let cap = 0; (ships || []).forEach((n, i) => { cap += Math.max(0, Math.floor(Number(n) || 0)) * (V2_CARGO_SHIP[i] || 0); });
+    const carried = (ressources || []).reduce((a, n) => a + Math.max(0, Number(n) || 0), 0);
+    return Math.max(0, cap - carried);
+}
+// Was nimmt eine Flotte mit? field = {r0..r3}; liefert { take[4] (aus dem Feld), got[4] (nach Ausbeute) }. Verteilt den Laderaum anteilig auf die vier Rohstoffe.
+function debrisPlanTake(field, capacity, yieldShare) {
+    const have = [field.r0, field.r1, field.r2, field.r3].map(n => Math.max(0, Math.floor(Number(n) || 0)));
+    const total = have.reduce((a, n) => a + n, 0);
+    if (total <= 0 || capacity <= 0) return { take: [0, 0, 0, 0], got: [0, 0, 0, 0] };
+    // Der Laderaum fuellt die BERGUNG (vor der Ausbeute): wer mehr als den Laderaum entnimmt, hat nichts davon
+    const f = Math.min(1, capacity / total);
+    const take = have.map(n => Math.floor(n * f));
+    return { take, got: take.map(n => Math.floor(n * yieldShare)) };
+}
+async function debrisAdd(coord, ownerCommanderId, perRess, now) {
+    const exp = new Date(now.getTime() + DEBRIS.expiryHours * 3600000), own = new Date(now.getTime() + DEBRIS.ownerOnlyHours * 3600000);
+    await pool.query(
+        `INSERT INTO debris_fields (coord, owner_commander_id, r0, r1, r2, r3, expires_at, owner_only_until) VALUES ($1, $2, $3, $3, $3, $3, $4, $5)
+         ON CONFLICT (coord) DO UPDATE SET r0 = debris_fields.r0 + EXCLUDED.r0, r1 = debris_fields.r1 + EXCLUDED.r1, r2 = debris_fields.r2 + EXCLUDED.r2, r3 = debris_fields.r3 + EXCLUDED.r3,
+           owner_commander_id = EXCLUDED.owner_commander_id, updated_at = now(), expires_at = EXCLUDED.expires_at, owner_only_until = EXCLUDED.owner_only_until`,
+        [String(coord), Number(ownerCommanderId) || 0, perRess, exp, own]);
+}
+
+// Ankunft der Bergungsflotte. Rueckgabe: Rueckflug-Flotte (mit der Fracht) - die Flotte kehrt immer heim.
+async function processSalvageArrival(playFabId, commander, fleet, now) {
+    const launchProblem = fleetLaunchProblem(fleet, commander);
+    if (launchProblem) { await fleetLaunchRejected(commander, fleet, launchProblem, null); return buildReturnFleet(fleet, now, fleet.warships, fleet.ressources); }
+    const coord = fleet.destinationCoord;
+    const home = reason => sendMail(commander, 'Bergung nicht möglich', `Flotte ${fleet.fleetId}: ${reason} Die Flotte kehrt nach ${fleet.originCoord} zurück.`, 1);   // LOCALIZE
+    const r = await pool.query('SELECT coord, owner_commander_id, r0, r1, r2, r3, expires_at, owner_only_until FROM debris_fields WHERE coord = $1', [coord]);
+    const fld = r.rows[0];
+    if (!fld || new Date(fld.expires_at) <= now || (Number(fld.r0) + Number(fld.r1) + Number(fld.r2) + Number(fld.r3)) <= 0) {
+        await home('Hier liegt kein Wrackfeld mehr.');
+        return buildReturnFleet(fleet, now, fleet.warships, fleet.ressources);
+    }
+    const mine = Number(fld.owner_commander_id) === Number(commander.commanderId);
+    if (!mine && new Date(fld.owner_only_until) > now) {
+        await home('Der Planetenbesitzer hat noch bis ' + formatTimestamp(new Date(fld.owner_only_until)) + ' das Vorrecht auf dieses Wrackfeld.');
+        return buildReturnFleet(fleet, now, fleet.warships, fleet.ressources);
+    }
+    const cap = debrisCapacity(fleet.ships, fleet.ressources);
+    const plan = debrisPlanTake(fld, cap, debrisYield(commander.recycling));
+    const took = plan.take.reduce((a, n) => a + n, 0);
+    if (took <= 0) {
+        await home(cap <= 0 ? 'Die Flotte hat keinen freien Laderaum (nur Zivilschiffe laden Trümmer).' : 'Das Wrackfeld ist leer.');
+        return buildReturnFleet(fleet, now, fleet.warships, fleet.ressources);
+    }
+    // Atomar entnehmen (sonst hat ein anderer Berger schon zugegriffen)
+    const up = await pool.query('UPDATE debris_fields SET r0 = r0 - $2, r1 = r1 - $3, r2 = r2 - $4, r3 = r3 - $5, updated_at = now() WHERE coord = $1 AND r0 >= $2 AND r1 >= $3 AND r2 >= $4 AND r3 >= $5 RETURNING coord',
+        [coord, plan.take[0], plan.take[1], plan.take[2], plan.take[3]]);
+    if (up.rows.length === 0) throw new Error('Wrackfeld hat sich geaendert, naechster Versuch');   // Flotte bleibt liegen, der Tick versucht es erneut (wie bei Rueckflug-Fehlern)
+    const res = (Array.isArray(fleet.ressources) ? fleet.ressources.slice(0, 5) : [0, 0, 0, 0, 0]); while (res.length < 5) res.push(0);
+    for (let i = 0; i < 4; i++) res[i] = (res[i] || 0) + plan.got[i];
+    const got = plan.got.reduce((a, n) => a + n, 0);
+    await sendMail(commander, 'Wrackfeld geborgen', `Flotte ${fleet.fleetId} hat bei ${coord} ${got} Einheiten Trümmer geborgen (Ausbeute ${Math.round(debrisYield(commander.recycling) * 100)} %) und kehrt nach ${fleet.originCoord} zurück.`, 1);   // LOCALIZE
+    if (!mine && Number(fld.owner_commander_id) >= 1000000) {
+        try { await stationedMailTo(fld.owner_commander_id, 'Wrackfeld geplündert', `${commander.visibleName} hat bei ${coord} Trümmer geborgen (${got} Einheiten).`, 1); } catch (e) { /* nur Hinweis */ }   // LOCALIZE
+    }
+    return buildReturnFleet(fleet, now, fleet.warships, res);
+}
+
+app.get('/debris/list', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        const sector = /^\d+$/.test(String(req.query.sector || '')) ? Number(req.query.sector) : null;
+        const r = await pool.query('SELECT coord, owner_commander_id, r0, r1, r2, r3, expires_at, owner_only_until FROM debris_fields WHERE expires_at > now() AND (r0 + r1 + r2 + r3) > 0 ORDER BY expires_at LIMIT $1', [DEBRIS.maxList * 4]);
+        const out = r.rows.filter(x => sector === null || Number(String(x.coord).split(':')[1]) === sector).slice(0, DEBRIS.maxList).map(x => ({
+            coord: x.coord, res: [Number(x.r0), Number(x.r1), Number(x.r2), Number(x.r3)], expiresAt: new Date(x.expires_at).toISOString(), ownerOnlyUntil: new Date(x.owner_only_until).toISOString(),
+            mine: Number(x.owner_commander_id) === Number(who.commanderId) }));
+        res.json({ success: true, enabled: debrisEnabled(), yield: debrisYield(0), fields: out });
+    } catch (e) { console.error('[Wrackfelder] list:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
 // -------------------------------------------------------
