@@ -13613,7 +13613,7 @@ app.get('/combat/features', async (req, res) => {
     const who = await marketIdentity(req);
     if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
     try {
-        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled() });
+        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled(), wreck: wreckEnabled() });
     } catch (e) { console.error('[Kampf] features:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
