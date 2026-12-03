@@ -4284,6 +4284,10 @@ app.post('/alliance-relationships/respond', async (req, res) => {
 // -------------------------------------------------------
 const ADMIN_PLAYFAB_ID = '1405316AFCC3DEDE'; // TheVirgoDominion
 const ADMIN_COMMANDER_IDS = [1000000]; // TheVirgoDominion — weitere Admin-Accounts hier einfach mit Komma ergänzen, z.B. [1000000, 1000007]
+// NEU 03.12.2026 (Nutzer: "Admin-Status darf nicht erschleichbar sein"): Admin-Konten zusaetzlich ueber die PlayFab-ID (unveraenderlich, kommt NUR aus dem vom Server
+// geprueften Anmelde-Ticket). Die Commander-ID steht in Daten, die ein Spieler teilweise selbst schreiben kann; die PlayFab-ID nicht. Neue Admins: hier UND oben eintragen.
+const ADMIN_PLAYFAB_IDS = [ADMIN_PLAYFAB_ID];
+function isAdminPlayFabId(playFabId) { return !!playFabId && ADMIN_PLAYFAB_IDS.includes(String(playFabId)); }
 
 app.post('/reportBug', async (req, res) => {
     const { reporterName, reporterCommanderId, reportText } = req.body;
@@ -17296,6 +17300,10 @@ app.get('/account/email-status', async (req, res) => {
     if (rateLimited('emailstatus|' + caller.playFabId, 60, 600000)) return res.status(429).json({ success: false, error: 'Zu viele Abfragen. Bitte warte einen Moment.' });
     try {
         const s = await emailStateOf(caller.playFabId);
+        // NEU 03.12.2026: Admin-Konten sind von der E-Mail-Sperre ausgenommen (Server, §46). Damit die ANZEIGE im Spiel dazu passt, melden wir sie hier als bestaetigt.
+        // Nur anhand der PlayFab-ID aus dem geprueften Ticket (nicht aus dem Body, nicht aus der Commander-ID); ein Client kann das nicht vortaeuschen.
+        // Rein anzeigend: die verbindlichen Sperren (EMAIL_GATED) bleiben unveraendert am Server.
+        if (s.state !== 'verified' && isAdminPlayFabId(caller.playFabId)) return res.json({ success: true, state: 'verified', email: s.email, adminExempt: true });
         res.json({ success: true, state: s.state, email: s.email });
     } catch (error) {
         console.error('[EmailStatus] Fehler:', error.message);
