@@ -404,6 +404,10 @@ async function authCommanderIdFor(playFabId) {
                 'SELECT commander_id FROM commander_highscore WHERE playfab_id = $1', [playFabId]);
             if (result.rows.length > 0) commanderId = result.rows[0].commander_id;
         } catch (error) { /* bleibt null */ }
+        // NEU 03.12.2026 (Admin-Schutz): Der Rueckfall liest eine Tabelle, die aus Spielerdaten gefuettert wird. Eine Admin-Nummer wird NIE aus diesem Rueckfall
+        // anerkannt - Admin-Rechte kommen nur aus PlayFabs Server-Daten (InternalData) und, wo moeglich, aus der PlayFab-ID (ADMIN_PLAYFAB_IDS).
+        // (ADMIN_COMMANDER_IDS steht weiter unten; die Funktion laeuft erst nach dem Start, die Konstante ist dann gesetzt.)
+        if (commanderId !== null && ADMIN_COMMANDER_IDS.includes(Number(commanderId)) && !isAdminPlayFabId(playFabId)) commanderId = null;
     }
     if (commanderId !== null) {
         if (authCommanderCache.size > AUTH_CACHE_MAX) authCommanderCache.clear();
@@ -7350,7 +7354,8 @@ async function updateCommanderHighscore(commander, planets, playFabId) {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
              ON CONFLICT (commander_id) DO UPDATE SET
                 commander_name = $2, avatar_index = $3, playfab_id = $4, total_points = $5, fleet_points = $6,
-                infrastructure_points = $7, research_points = $8, updated_at = now()`,
+                infrastructure_points = $7, research_points = $8, updated_at = now()
+             WHERE commander_highscore.playfab_id IS NULL OR commander_highscore.playfab_id = $4`,   // NEU 03.12.2026: eine bestehende Zeile gehoert ihrem PlayFab-Konto - ein Spieler mit gefaelschter Commander-ID in seinen Daten darf sie nicht uebernehmen
             [commander.commanderId, commander.visibleName || 'Unbekannt', commander.avatarIndex || 0, playFabId || null,
              totalPoints, fleetPoints, infraPoints, researchPoints]
         );
