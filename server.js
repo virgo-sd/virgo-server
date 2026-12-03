@@ -2342,6 +2342,22 @@ async function getAllianceIdForCommander(commanderId) {
     return result.rows.length > 0 ? result.rows[0].alliance_id : null;
 }
 
+// NEU 03.12.2026 (K1): herrscht Krieg zwischen beiden Spielern (persoenlich oder ihre Allianzen)? Steht ausserhalb des Kampfblocks, Fehler = false (Frieden).
+async function combatWarBetween(attackerId, ownerId) {
+    try {
+        const a = Number(attackerId), b = Number(ownerId);
+        if (!(a >= 1000000) || !(b >= 1000000) || a === b) return false;
+        const [x, y] = orderIds(a, b);
+        const pr = await pool.query("SELECT 1 FROM player_relationships WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'war'", [x, y]);
+        if (pr.rows.length > 0) return true;
+        const ma = await getAllianceIdForCommander(a), mb = await getAllianceIdForCommander(b);
+        if (!ma || !mb || Number(ma) === Number(mb)) return false;
+        const [p, q] = orderIds(Number(ma), Number(mb));
+        const ar = await pool.query("SELECT 1 FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND status = 'war'", [p, q]);
+        return ar.rows.length > 0;
+    } catch (e) { return false; }
+}
+
 // NEU 13.11.2026: Mitglieder DERSELBEN Allianz greifen einander nicht an (true = kein Kampf). Steht bewusst ausserhalb des Kampfblocks (resolveCombat faengt Fehler ab).
 async function combatBlockedByAlliance(attackerId, ownerId) {
     if (!(Number(attackerId) >= 1000000) || !(Number(ownerId) >= 1000000) || Number(attackerId) === Number(ownerId)) return false;
@@ -8425,6 +8441,14 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // Fehler in v2 fuehren NIE zum Abbruch, sondern zurueck zur alten Formel.
     // ---------------------------------------------------------------
     const combatEngine = getCombatEngineMode();
+    // K1: Regelmodus nur Mensch gegen Mensch, im Krieg strenger (raidWar)
+    let rulesMode = getCombatRulesMode();
+    let rulesInput = null;
+    if (rulesMode !== 'off' && combatEngine !== 'v1' && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && Number(attackerCommander.commanderId) >= 1000000) {
+        const atWar = await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
+        rulesInput = { mode: atWar ? 'raidWar' : 'raid' };
+    } else rulesMode = 'off';
+    const rulesLive = rulesMode === 'on' && combatEngine === 'v2';
     let v2Result = null;
     let useV2 = false;
     let stationed = null;          // NEU 18.10.2026 (§33): stationierte Flotten auf diesem Planeten
@@ -8441,7 +8465,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             }
             let attSpec = { warships: attackerFleet.warships, ships: attackerShipsBefore, research: v2ResearchOf(attackerCommander), retreatLossPercent: attackerFleet.retreatLossPercent };
             if (stationed && stationed.foreign.length > 0) {
-                phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed });
+                phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed, rules: rulesLive ? rulesInput : undefined });
                 attSpec = Object.assign({}, attSpec, { warships: phaseA.attacker.warships, ships: phaseA.attacker.ships, hpCarry: phaseA.attackerHp });   // NEU 21.10.2026: Schaden aus Phase 1 bleibt
                 skipPhaseB = expelMode || phaseA.outcome !== 'win';     // Vertreiben: nie gegen den eigenen Planeten
             }
@@ -8450,8 +8474,19 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                 v2Result = runCombatV2({
                     attacker: attSpec,
                     defender: stationed && stationed.allied.length > 0 ? { parts: [hostSpec].concat(stationed.allied.map(stationedPartSpec)) } : hostSpec,
-                    seed: phaseA ? v2Seed + 1 : v2Seed
+                    seed: phaseA ? v2Seed + 1 : v2Seed,
+                    rules: rulesLive ? rulesInput : undefined
                 });
+                // Schattenmodus der Regeln: zweite Rechnung mit denselben Daten, nur Log (Ergebnis bleibt unberuehrt)
+                if (rulesMode === 'shadow' && rulesInput) {
+                    try {
+                        const sh = runCombatV2({ attacker: attSpec, defender: stationed && stationed.allied.length > 0 ? { parts: [hostSpec].concat(stationed.allied.map(stationedPartSpec)) } : hostSpec, seed: phaseA ? v2Seed + 1 : v2Seed, rules: rulesInput });
+                        const cnt = a => (a || []).slice(0, 4).reduce((x, y) => x + (Number(y) || 0), 0);
+                        const shLine = `[Kampfregeln shadow ${rulesInput.mode}] ${attackerFleet.fleetId} | ${sh.outcome}${sh.endedBy ? ' (' + sh.endedBy + ')' : ''} | Runden ${sh.rounds} | Angreifer ${cnt(attSpec.warships)}->${cnt(sh.attacker.warships)} | Verteidiger ${cnt(defWarships)}->${cnt(sh.defender.warships)} | zivil verloren ${sh.civilLost.att}/${sh.civilLost.def}`;
+                        log.push(shLine);
+                        console.log(shLine);
+                    } catch (e) { log.push(`[Kampfregeln shadow] Fehler: ${e.message}`); }
+                }
             } else {
                 // Der Planet wurde nicht erreicht: Ergebnis = Ausgang von Phase A, der Planetenbesitzer bleibt unberuehrt
                 v2Result = { outcome: expelMode ? phaseA.outcome : (phaseA.outcome === 'win' ? 'lose' : phaseA.outcome), rounds: phaseA.rounds, roundLog: [], startState: phaseA.startState,
@@ -8485,7 +8520,12 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         report.engineVersion     = 2;
         report.outcomeKind       = v2Result.outcome;      // win | lose | both | draw | retreat
         report.attackerRetreated = v2Result.retreated;
-        report.combatSeed        = v2Result.seed;
+        if (rulesLive && v2Result.rulesMode) {   // K1: Regelkampf - Bericht kennt Kapitulation, Ende-Grund und zivile Verluste
+            report.rulesMode   = v2Result.rulesMode;
+            report.capitulated = !!v2Result.capitulated;
+            report.endedBy     = v2Result.endedBy || '';
+            report.civilLost   = v2Result.civilLost || { att: 0, def: 0 };
+        }        report.combatSeed        = v2Result.seed;
         report.rounds            = v2Result.roundLog;
         report.roundsStart       = { round: 0, att: v2Result.startState.att, def: v2Result.startState.def, events: [] };
 
@@ -10004,6 +10044,13 @@ const V2_IDEAL_RATIO = [6, 3, 2, 1];                          // Warship01 : 02 
 const V2_CARGO_WARSHIP = [1000, 1700, 2800, 4600, 77, 129, 215, 359, 599, 999];
 const V2_CARGO_SHIP    = [50, 50000, 100000, 10000, 10000, 10000];
 
+// NEU 03.12.2026 (K1): Kampfregeln (Rueckzug/Kapitulation/Verlustdeckel, §25). COMBAT_RULES = off (Standard) | shadow (rechnet mit, nur Log) | on (gilt).
+// Gilt nur fuer Kaempfe Mensch gegen Mensch mit COMBAT_ENGINE=v2 (shadow: auch bei COMBAT_ENGINE=shadow). NPC/Piraten bleiben unberuehrt.
+function getCombatRulesMode() {
+    const m = String(process.env.COMBAT_RULES || 'off').toLowerCase();
+    return (m === 'on' || m === 'shadow') ? m : 'off';
+}
+
 function getCombatEngineMode() {
     const m = String(process.env.COMBAT_ENGINE || 'v1').toLowerCase();
     return (m === 'v2' || m === 'shadow') ? m : 'v1';
@@ -10065,7 +10112,7 @@ function v2BuildSide(spec, isAttacker, mix, tag) {
             g.w[k] = st.w[k] * (1 + 0.01 * v2Num(rw[k], 1000)) * (isAttacker ? 1 + mix : 1);
             g.s[k] = st.s[k] * (1 + 0.01 * v2Num(rs[k], 1000));
         }
-        g.hp0 = COMBAT_V2.hpFactor * (g.s[0] + g.s[1] + g.s[2]) * (isAttacker ? 1 : 1 + mix);
+        g.hp0 = (spec.hpFactor > 0 ? spec.hpFactor : COMBAT_V2.hpFactor) * (g.s[0] + g.s[1] + g.s[2]) * (isAttacker ? 1 : 1 + mix);   // spec.hpFactor: Kampfregeln (K1, 03.12.2026) strecken lange Schlachten
         warHp0 += n * g.hp0;
         groups.push(g);
     }
@@ -10127,6 +10174,98 @@ function v2DestroyedShare(side) {
 function v2ActivateCivil(side) {
     side.civilActive = true;
     for (const g of side.groups) if (g.kind === 'civil') g.active = true;
+}
+
+// ---------------------------------------------------------------------
+// KAMPFREGELN K1 (NEU 03.12.2026, Altans Kampf-Feintuning; Vault: "Kampf-Feintuning 03.12.2026 ... (Konzept)")
+//   Optionales input.rules in runCombatV2. OHNE rules rechnet alles wie bisher (Schalter COMBAT_RULES, Standard aus).
+//   mode 'raid' (Raubzug), 'raidWar' (Raub im Krieg: strenger), 'annihilation' (Vernichtung, nur Krieg).
+//   - Staerkeverhaeltnis V = Wurzel( (HP x wirksamer Schaden) des Angreifers / (HP x wirksamer Schaden) des Verteidigers ), V = 1 gleich stark, V = 10 zehnfache Flotte.
+//   - Angreifer zieht sich eher zurueck, wenn V klein ist; Verteidiger kapituliert eher, wenn 1/V klein ist ("eher" = Wahrscheinlichkeit steigt von 0 an der Schwelle auf 1 bei
+//     halber Schwelle, je Runde gewuerfelt mit dem Seed des Berichts).
+//   - Verlustdeckel (Raub): endet, sobald eine Seite diesen Anteil ihrer Kriegsschiff-HP verloren hat; Vernichtung endet bei endShare.
+//   - Zivile Schiffe kaempfen nicht mit (nur wenn die Seite gar keine Kriegsschiffe hat); der Verlierer verliert nachtraeglich civilLossFactor x seinen Kriegsschiff-Verlustanteil.
+//   - hpFactor / hpFactorBig strecken den Kampf (mehr HP = mehr Runden); maxRounds hebt die Obergrenze fuer Grossschlachten an.
+// ---------------------------------------------------------------------
+const COMBAT_RULES = {
+    raid:         { retreatBelow: 0.6, capitulateBelow: 0.5, lossCap: 0.45, endShare: 0,    civilLossFactor: 0.25 },
+    raidWar:      { retreatBelow: 0.5, capitulateBelow: 0.4, lossCap: 0.60, endShare: 0,    civilLossFactor: 0.25 },
+    annihilation: { retreatBelow: 0,   capitulateBelow: 0,   lossCap: 0,    endShare: 0.85, civilLossFactor: 0.25 },
+    hpFactor:     80,      // HP-Faktor im Regelkampf (heute 5): mehr Runden, die Wiedergabe dauert ca. 2 s je Runde
+    hpGrow:       2,       // je Zehnerpotenz Kriegsschiffe ueber 100 waechst der HP-Faktor um diesen Anteil des Grundwerts (Grossschlachten laufen mehrere Minuten)
+    maxRounds:    150
+};
+
+function v2RulesOf(rules) {
+    if (!rules) return null;
+    const base = COMBAT_RULES[rules.mode] || COMBAT_RULES.raid;
+    return Object.assign({}, base, rules.override || {}, { mode: COMBAT_RULES[rules.mode] ? rules.mode : 'raid' });
+}
+
+// Verlustanteil einer Seite fuer die Kampfregeln (0..1): das Groessere aus dem Anteil gefallener Kriegsschiffe (Stueckzahl) und dem HP-Anteil.
+// Ein Schwarm aus vielen kleinen Schiffen faellt damit nicht still und leise ganz weg, bevor der Deckel greift.
+function v2LossShare(side) {
+    let n0 = 0, left = 0;
+    for (const g of side.groups) if (g.kind === 'war') { n0 += g.n0; left += g.list.length; }
+    const count = n0 > 0 ? 1 - left / n0 : 1;
+    return Math.max(count, v2DestroyedShare(side));
+}
+
+// Kampfwert einer Seite gegen die andere: HP x wirksamer Schaden pro Runde (Schutz des Gegners eingerechnet)
+function v2Power(side, other) {
+    let hp = 0;
+    for (const g of side.groups) if (g.active) for (const s of g.list) hp += s.hp;
+    const d = v2FirePower(side);
+    let eff = 0;
+    for (let k = 0; k < 3; k++) {
+        if (d[k] <= 0) continue;
+        let n = 0, f = 0;
+        for (const g of other.groups) {
+            if (!g.active || g.list.length === 0) continue;
+            n += g.list.length;
+            f += g.list.length / (1 + g.s[k] / COMBAT_V2.hardness);
+        }
+        eff += d[k] * (n > 0 ? f / n : 1);
+    }
+    return hp * eff;
+}
+
+// Staerkeverhaeltnis V (Angreifer gegen Verteidiger); Infinity, wenn der Verteidiger nichts mehr entgegensetzt, 0, wenn der Angreifer nichts kann
+function v2Ratio(att, def) {
+    const pa = v2Power(att, def), pd = v2Power(def, att);
+    if (pa <= 0 && pd <= 0) return 1;
+    if (pd <= 0) return Infinity;
+    if (pa <= 0) return 0;
+    return Math.sqrt(pa / pd);
+}
+
+// Wahrscheinlichkeit aufzugeben: 0 ab der Schwelle, 1 bei halber Schwelle, dazwischen linear
+function v2GiveUpChance(ratio, threshold) {
+    if (!(threshold > 0) || ratio >= threshold) return 0;
+    return Math.max(0, Math.min(1, (threshold - ratio) / (threshold * 0.5)));
+}
+
+// Zivile Schiffe der Verliererseite nachtraeglich dezimieren (share 0..1); gibt die Zahl der Verluste zurueck
+function v2CivilAttrition(side, share, rng) {
+    let lost = 0;
+    if (!(share > 0)) return 0;
+    for (const g of side.groups) {
+        if (g.kind !== 'civil' || g.list.length === 0) continue;
+        const exact = g.list.length * share;
+        let n = Math.floor(exact);
+        if (rng() < exact - n) n++;
+        n = Math.min(n, g.list.length);
+        g.list.splice(g.list.length - n, n);
+        lost += n;
+    }
+    return lost;
+}
+
+// HP-Faktor im Regelkampf: Grundwert, bei vielen Kriegsschiffen (beide Seiten zusammen) groesser -> mehr Runden
+function v2RulesHpFactor(specs) {
+    let ships = 0;
+    for (const p of specs) for (let i = 0; i < 4; i++) ships += Math.max(0, Math.floor(Number((p.warships || [])[i]) || 0));
+    return COMBAT_RULES.hpFactor * (1 + COMBAT_RULES.hpGrow * Math.max(0, Math.log10(Math.max(1, ships) / 100)));
 }
 
 function v2HitShip(g, ship, raw, wi) {
@@ -10296,9 +10435,16 @@ function v2SideState(side, log) {
 // ---------------------------------------------------------------------
 function runCombatV2(input) {
     const rng = v2Rng(input.seed);
-    const attSpec = input.attacker || {};
-    const defSpec = input.defender || {};
-    const defParts = Array.isArray(defSpec.parts) && defSpec.parts.length > 0 ? defSpec.parts : null;
+    const rules = v2RulesOf(input.rules);   // null = bisheriges Verhalten
+    let attSpec = input.attacker || {};
+    let defSpec = input.defender || {};
+    let defParts = Array.isArray(defSpec.parts) && defSpec.parts.length > 0 ? defSpec.parts : null;
+    if (rules) {
+        const hpf = v2RulesHpFactor((defParts || [defSpec]).concat([attSpec]));
+        attSpec = Object.assign({}, attSpec, { hpFactor: hpf });
+        defSpec = Object.assign({}, defSpec, { hpFactor: hpf });
+        if (defParts) defParts = defParts.map(p => Object.assign({}, p, { hpFactor: hpf }));
+    }
     const attMix = v2MixBonus(attSpec.warships);
     const defMix = v2MixBonus(defParts ? defParts[0].warships : defSpec.warships);   // Bonus der Anzeige: der erste Teilnehmer (Planetenbesitzer)
     const att = v2BuildSide(attSpec, true, attMix);
@@ -10311,10 +10457,25 @@ function runCombatV2(input) {
 
     const startState = { att: v2SideState(att, {}), def: v2SideState(def, {}) }; // Aufstellung vor Runde 1 (fuer den Bericht)
     const roundLog = [];
-    let retreated = false;
+    let retreated = false, capitulated = false, endedBy = '';
+    const maxRounds = rules ? COMBAT_RULES.maxRounds : COMBAT_V2.maxRounds;
 
-    if (v2Alive(att) > 0 && v2Alive(def) > 0) {
-        for (let r = 1; r <= COMBAT_V2.maxRounds; r++) {
+    // Regelkampf, Entscheidung VOR dem ersten Schuss: aussichtslose Angriffe/Verteidigungen werden gar nicht erst ausgekaempft
+    const rulesDecide = () => {
+        if (!rules) return '';
+        const v = v2Ratio(att, def);
+        if (v2GiveUpChance(v, rules.retreatBelow) > rng()) return 'att:retreat';
+        if (v2GiveUpChance(v === Infinity ? 0 : (v === 0 ? Infinity : 1 / v), rules.capitulateBelow) > rng()) return 'def:capitulate';
+        return '';
+    };
+    if (rules && v2Alive(att) > 0 && v2Alive(def) > 0) {
+        const first = rulesDecide();
+        if (first === 'att:retreat') { retreated = true; endedBy = first; }
+        else if (first === 'def:capitulate') { capitulated = true; endedBy = first; }
+    }
+
+    if (!retreated && !capitulated && v2Alive(att) > 0 && v2Alive(def) > 0) {
+        for (let r = 1; r <= maxRounds; r++) {
             const logA = {}, logD = {};
             const dAtt = v2FirePower(att);
             const dDef = v2FirePower(def);
@@ -10326,31 +10487,55 @@ function runCombatV2(input) {
             if (aAlive > 0 && dAlive > 0) {
                 // Zivile treten in den Kampf ein, wenn der Grossteil der Kriegsschiffe verloren ist.
                 // Mit Rueckzugs-Taktik (retreatPct > 0) treten die Zivilen des Angreifers NIE ein.
-                if (!att.civilActive && retreatPct === 0 && v2DestroyedShare(att) >= COMBAT_V2.civilJoinLossShare) {
+                if (!rules && !att.civilActive && retreatPct === 0 && v2DestroyedShare(att) >= COMBAT_V2.civilJoinLossShare) {
                     v2ActivateCivil(att);
                     events.push('att:civilJoin');
                 }
-                if (!def.civilActive && v2DestroyedShare(def) >= COMBAT_V2.civilJoinLossShare) {
+                if (!rules && !def.civilActive && v2DestroyedShare(def) >= COMBAT_V2.civilJoinLossShare) {
                     v2ActivateCivil(def);
                     events.push('def:civilJoin');
                 }
-                if (retreatPct > 0 && v2DestroyedShare(att) * 100 >= retreatPct) {
+                if (!rules && retreatPct > 0 && v2DestroyedShare(att) * 100 >= retreatPct) {
                     retreated = true;
                     events.push('att:retreat');
                 }
+                if (rules) {
+                    const sa = v2LossShare(att), sd = v2LossShare(def);
+                    if (rules.endShare > 0 && (sa >= rules.endShare || sd >= rules.endShare)) { endedBy = 'end:annihilated'; events.push(endedBy); }
+                    else if (rules.lossCap > 0 && (sa >= rules.lossCap || sd >= rules.lossCap)) { endedBy = 'end:lossCap'; events.push(endedBy); }
+                    else {
+                        const d = rulesDecide();
+                        if (d === 'att:retreat') { retreated = true; endedBy = d; events.push(d); }
+                        else if (d === 'def:capitulate') { capitulated = true; endedBy = d; events.push(d); }
+                    }
+                }
             }
             roundLog.push({ round: r, att: v2SideState(att, logA), def: v2SideState(def, logD), events });
-            if (aAlive === 0 || dAlive === 0 || retreated) break;
+            if (aAlive === 0 || dAlive === 0 || retreated || capitulated || endedBy) break;
         }
     }
 
-    const aAlive = v2Alive(att), dAlive = v2Alive(def);
+    let aAlive = v2Alive(att), dAlive = v2Alive(def);
     let outcome;
     if (aAlive === 0 && dAlive === 0) outcome = (roundLog.length === 0 ? 'draw' : 'both');
     else if (dAlive === 0) outcome = 'win';
     else if (aAlive === 0) outcome = 'lose';
     else if (retreated) outcome = 'retreat';
+    else if (capitulated) outcome = 'win';
+    else if (rules && (endedBy === 'end:lossCap' || endedBy === 'end:annihilated')) {
+        // wer mehr Kriegsschiff-HP verloren hat, unterliegt; gleich = Patt
+        const sa = v2LossShare(att), sd = v2LossShare(def);
+        outcome = sd > sa + 1e-9 ? 'win' : (sa > sd + 1e-9 ? 'lose' : 'draw');
+    }
     else outcome = 'draw';
+    // Regelkampf: zivile Schiffe des Verlierers werden nachtraeglich dezimiert (sie kaempfen nicht mit)
+    const civilLost = { att: 0, def: 0 };
+    if (rules && (outcome === 'win' || outcome === 'lose')) {
+        const loser = outcome === 'win' ? def : att;
+        const n = v2CivilAttrition(loser, rules.civilLossFactor * v2LossShare(loser), rng);
+        if (outcome === 'win') civilLost.def = n; else civilLost.att = n;
+        aAlive = v2Alive(att); dAlive = v2Alive(def);
+    }
 
     const survivors = (spec, side) => {
         const war = Array.from({ length: 10 }, (_, i) => Math.max(0, Math.floor(Number((spec.warships || [])[i]) || 0)));
@@ -10392,6 +10577,10 @@ function runCombatV2(input) {
         attackerBonusPercent: v2Round1(attMix * 100),
         defenderBonusPercent: v2Round1(defMix * 100),
         retreated,
+        capitulated,
+        endedBy,
+        civilLost,
+        rulesMode: rules ? rules.mode : '',
         seed: input.seed
     };
 }
