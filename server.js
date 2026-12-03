@@ -9483,6 +9483,13 @@ async function processFleetArrival(playFabId, commander, fleet, now) {
     }
     if (mission === 6 || mission === 'Stationing')       // NEU 18.10.2026 (§33)
         return await processStationingArrival(playFabId, commander, fleet, now);
+    // FIX 04.12.2026: Bergung (§67/§69) und Belagerung (§68) fehlten hier. Der Client meldet
+    // angekommene Flotten ueber /processFleet; diese Missionen liefen ins "return null", die Flotte
+    // wurde ohne Bericht aus der Liste geloescht (Schiffe weg, Wrackteile nicht geborgen). Der Tick
+    // (/serverTick) kannte beide schon - gleiche Zuordnung wie dort (classifyFleetMission).
+    const kind = classifyFleetMission(mission);
+    if (kind === 'salvage') return await processSalvageArrival(playFabId, commander, fleet, now);
+    if (kind === 'siege') return await processSiegeArrival(playFabId, commander, fleet, now);
     return null;
 }
 // #####################################################################
