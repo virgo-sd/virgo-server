@@ -12364,10 +12364,11 @@ function shopResourceIccPrice(resourceIndex, amount) {
     return Math.max(1, Math.ceil(amount * (MARKET_VALUE_WEIGHT[resourceIndex] || 0) / SHOP_ICC_VALUE_POINTS - 1e-9));
 }
 
-function inventoryItemLabel(itemId) {
+// 03.12.2026 (Altan): "[handelbar]" steht nicht mehr in Spieler-Texten (Beute, Mails) - nur die Admin-Listen zeigen es noch (withTradeTag = true).
+function inventoryItemLabel(itemId, withTradeTag) {
     const def = INVENTORY_ITEMS[itemId];
     if (!def) return itemId;
-    const tail = def.tradable ? ' [handelbar]' : '';
+    const tail = (withTradeTag && def.tradable) ? ' [handelbar]' : '';
     if (def.kind === 'resource') return `${def.index <= 4 ? 'Kleine Kiste' : 'Rohstoffkiste'}: ${INVENTORY_RESOURCE_NAMES[def.index]} (${marketNum(def.amount)})${tail}`;
     return `Schiffskiste ${marketItemName(def.kind, def.index)}${tail}`;
 }
@@ -13422,7 +13423,7 @@ app.post('/admin/inventory/grant', async (req, res) => {
 
 async function buildInventoryAdminReport(rawQuery) {
     const tokens = String(rawQuery || '').trim().split(/\s+/).slice(1); // ohne "#inv"
-    const itemList = () => Object.keys(INVENTORY_ITEMS).map(id => `  ${id}  [${inventoryCrateCode(id)}]  =  ${inventoryItemLabel(id)}${INVENTORY_ADMIN_ONLY_ITEMS.has(id) ? '  [nur Admin]' : ''}`).join('\n');
+    const itemList = () => Object.keys(INVENTORY_ITEMS).map(id => `  ${id}  [${inventoryCrateCode(id)}]  =  ${inventoryItemLabel(id, true)}${INVENTORY_ADMIN_ONLY_ITEMS.has(id) ? '  [nur Admin]' : ''}`).join('\n');
     const help =
         'INVENTAR-Admin:\n' +
         '  #inv <Commander-ID>                          Inventar anzeigen\n' +
@@ -13452,7 +13453,7 @@ async function buildInventoryAdminReport(rawQuery) {
         const inv = await inventoryLoad(target.playFabId);
         const ids = Object.keys(inv.items).filter(id => Number(inv.items[id]) > 0);
         return `Inventar von ${target.name || target.playFabId}${target.commanderId ? ' (' + target.commanderId + ')' : ''}:\n` +
-            (ids.length === 0 ? '  (leer)' : ids.map(id => `  ${inv.items[id]}x ${inventoryItemLabel(id)}  [${id}]`).join('\n'));
+            (ids.length === 0 ? '  (leer)' : ids.map(id => `  ${inv.items[id]}x ${inventoryItemLabel(id, true)}  [${id}]`).join('\n'));
     } catch (error) {
         return 'Fehler: ' + error.message;
     }
