@@ -9490,6 +9490,17 @@ async function processFleetArrival(playFabId, commander, fleet, now) {
     const kind = classifyFleetMission(mission);
     if (kind === 'salvage') return await processSalvageArrival(playFabId, commander, fleet, now);
     if (kind === 'siege') return await processSiegeArrival(playFabId, commander, fleet, now);
+    // FIX 04.12.2026 (gleiche Ursache wie oben): Missionen, die der Server noch nicht kennt (Invasion 8, Spionage 7, Sprengung 9 ...),
+    // wurden hier stillschweigend verworfen - der Tick schickt sie mit Fracht heim und schreibt eine Mail (Zeilen ~7125). Jetzt gleich.
+    if (kind === 'unsupported') {
+        console.warn(`[processFleet] Mission ${mission} noch nicht verfuegbar: Flotte ${fleet.fleetId} kehrt zurueck`);
+        try {
+            await sendMail(commander, 'Mission nicht verfügbar', // LOCALIZE
+                `Flotte ${fleet.fleetId} hat ${fleet.destinationCoord} erreicht, aber diese Mission ist noch nicht verfügbar. Die Flotte kehrt nach ${fleet.originCoord} zurück.`, 1); // LOCALIZE
+        } catch (e) { console.error('[processFleet] Mail fehlgeschlagen:', e.message); }
+        return buildReturnFleet(fleet, now, fleet.warships || [0,0,0,0,0,0,0,0,0,0], fleet.ressources);
+    }
+    if (kind === 'client') console.warn(`[processFleet] Mission ${mission} gehoert dem Client, Flotte ${fleet.fleetId} wird trotzdem aus der Liste genommen`);
     return null;
 }
 // #####################################################################
