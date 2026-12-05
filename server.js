@@ -11506,12 +11506,24 @@ const MARKET_KINDS = {
     // NEU 08.11.2026: handelbare KISTEN (liegen im Inventar, nicht auf dem Planeten). crate_res: Kleine Kiste Ress01-05 (Index 0-4);
     // crate_ship: Schiffskiste, Index 0-3 = Warship01-04, 11 = Container (Ship01), 13 = Kolonisationsschiff (Ship03). Gehandelt wird nur die handelbare Variante (_t).
     crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true },
-    crate_ship: { indices: [0, 1, 2, 3, 11, 13],   minAmount: 1, maxAmount: 1000000, inventory: true }
+    crate_ship: { indices: [0, 1, 2, 3, 11, 13],   minAmount: 1, maxAmount: 1000000, inventory: true },
+    // NEU 06.12.2026 (§71): PLUNDER aus dem Inventar (ortlos). Index 0-4 = allgemeine Sorten, 10-17 = Clan-Sorten (Waffenkiste/Siegel je Sektor 1-4), siehe PLUNDER_ITEMS[].market.
+    // Preisband 100-400 % des Haendlerpreises (PLUNDER.band), nur bei eingeschaltetem Schalter PLUNDER.
+    plunder:    { indices: [0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17], minAmount: 1, maxAmount: 1000000, inventory: true, plunder: true }
 };
 
 function marketIsCrate(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].inventory); }
+// Plunder: Markt-Index -> Inventar-Kennung (z. B. 0 -> plunder_c1, 12 -> plunder_s2_w)
+function marketPlunderItemId(index) {
+    for (const id of Object.keys(PLUNDER_ITEMS)) if (PLUNDER_ITEMS[id].market === index) return id;
+    return null;
+}
+// Preisband je Art: Plunder 100-400 %, alles andere 100-200 %
+function marketBandMin(kind) { return kind === 'plunder' ? PLUNDER.band.minPercent : MARKET_BAND_MIN_PERCENT; }
+function marketBandMax(kind) { return kind === 'plunder' ? PLUNDER.band.maxPercent : MARKET_BAND_MAX_PERCENT; }
 // Inventar-Schluessel der handelbaren Kiste zu einem Marktartikel
 function marketCrateItemId(kind, index) {
+    if (kind === 'plunder') return marketPlunderItemId(index);
     if (kind === 'crate_res') return 'crate_res_' + index + '_t';
     return index < 10 ? 'crate_warship_' + index + '_t' : 'crate_ship_' + (index - 10) + '_t';
 }
@@ -11526,6 +11538,7 @@ function marketValuePerUnit(kind, index) {
     if (kind === 'resource') return MARKET_VALUE_WEIGHT[index] || 0;
     if (kind === 'crate_res') return (INVENTORY_CRATE_AMOUNTS[index] || 0) * (MARKET_VALUE_WEIGHT[index] || 0);   // Inhalt der Kiste x Wertgewicht
     if (kind === 'crate_ship') return marketValuePerUnit(index < 10 ? 'warship' : 'ship', index < 10 ? index : index - 10);
+    if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].value * MARKET_VALUE_WEIGHT[4] : 0; }   // Haendlerpreis in ICC x ICC-Gewicht: 100 % = der Haendlerpreis in ICC
     const costs = MARKET_SHIP_COSTS[kind] && MARKET_SHIP_COSTS[kind][index];
     if (!costs) return 0;
     let total = 0;
@@ -11537,6 +11550,7 @@ function marketItemName(kind, index) {
     if (kind === 'resource') return MARKET_RESOURCE_NAMES[index] || ('Ress' + (index + 1));
     if (kind === 'crate_res') return 'Kleine Kiste: ' + (MARKET_RESOURCE_NAMES[index] || ('Ress' + (index + 1)));
     if (kind === 'crate_ship') return 'Schiffskiste: ' + marketItemName(index < 10 ? 'warship' : 'ship', index < 10 ? index : index - 10);
+    if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].name : ('Plunder ' + index); }
     return (MARKET_SHIP_NAMES[kind] && MARKET_SHIP_NAMES[kind][index]) || (kind + index);
 }
 
@@ -11547,8 +11561,8 @@ function marketPriceBounds(kind, index, amount, priceResource) {
     if (!(weight > 0)) return { fair: 0, min: 0, max: 0 };
     const value = marketValuePerUnit(kind, index) * amount;
     const fair = Math.max(1, Math.ceil(value / weight));
-    const min = Math.max(1, Math.ceil(value * MARKET_BAND_MIN_PERCENT / 100 / weight));
-    const max = Math.max(min, Math.floor(value * MARKET_BAND_MAX_PERCENT / 100 / weight));
+    const min = Math.max(1, Math.ceil(value * marketBandMin(kind) / 100 / weight));
+    const max = Math.max(min, Math.floor(value * marketBandMax(kind) / 100 / weight));
     return { fair, min, max };
 }
 
@@ -11559,7 +11573,7 @@ function marketPriceBounds(kind, index, amount, priceResource) {
 const MARKET_DELIVERY_BASE_HOURS       = 3;
 const MARKET_DELIVERY_PER_SECTOR_HOURS = 2;
 const MARKET_DELIVERY_GALAXY_SECTORS   = 5;
-const MARKET_DELIVERY_KINDS            = ['resource', 'warship', 'ship', 'crate_res', 'crate_ship'];
+const MARKET_DELIVERY_KINDS            = ['resource', 'warship', 'ship', 'crate_res', 'crate_ship', 'plunder'];
 
 function marketCoordParts(coord) {
     const m = /^(\d+):(\d+):(\d+):(\d+)$/.exec(String(coord || ''));
@@ -11799,12 +11813,14 @@ app.get('/market/offers', async (req, res) => {
             if (Number.isInteger(index) && index >= 0) { params.push(index); where += ` AND resource_index = $${params.length}`; }
         } else if (kindParam === 'ship') {
             where += ` AND item_kind IN ('warship', 'ship')`;
-        } else if (kindParam === 'crate_res' || kindParam === 'crate_ship') {   // NEU 08.11.2026: Kisten-Gruppen im Reiter Kaufen
+        } else if (kindParam === 'crate_res' || kindParam === 'crate_ship' || kindParam === 'plunder') {   // NEU 08.11.2026: Kisten-Gruppen im Reiter Kaufen; 06.12.2026: Plunder
             where += ` AND item_kind = '${kindParam}'`;
             if (Number.isInteger(index) && index >= 0) { params.push(index); where += ` AND resource_index = $${params.length}`; }
         }
         // Kisten sehen nur Clients, die sie kaufen koennen (neuer Build meldet aware=1); aeltere wuerden sie falsch anzeigen
         if (!(String(req.query.aware || '') === '1')) where += ` AND item_kind NOT IN ('crate_res', 'crate_ship')`;
+        // NEU 06.12.2026 (§71): Plunder nur bei eingeschaltetem Schalter UND nur fuer Clients, die ihn kennen (plunderAware=1)
+        if (!plunderEnabled() || String(req.query.plunderAware || '') !== '1') where += ` AND item_kind <> 'plunder'`;
         if (Number.isInteger(exclude) && exclude > 0) {
             params.push(exclude);
             where += ` AND seller_commander_id <> $${params.length}`;
@@ -11870,10 +11886,15 @@ app.get('/market/mine', async (req, res) => {
              ORDER BY deliver_at ASC LIMIT 50`, [who.commanderId]);
 
         const items = [];
+        const plunderVisible = plunderEnabled() && String(req.query.plunderAware || '') === '1';   // NEU 06.12.2026 (§71)
         for (const kind of Object.keys(MARKET_KINDS)) {
             const def = MARKET_KINDS[kind];
-            for (const idx of def.indices)
-                items.push({ kind, index: idx, valuePerUnit: marketValuePerUnit(kind, idx), minAmount: def.minAmount, maxAmount: def.maxAmount });
+            if (def.plunder && !plunderVisible) continue;
+            for (const idx of def.indices) {
+                const row = { kind, index: idx, valuePerUnit: marketValuePerUnit(kind, idx), minAmount: def.minAmount, maxAmount: def.maxAmount };
+                if (def.plunder) { row.bandMinPercent = marketBandMin(kind); row.bandMaxPercent = marketBandMax(kind); }
+                items.push(row);
+            }
         }
 
         res.json({
@@ -11922,6 +11943,7 @@ app.post('/market/create', async (req, res) => {
 
     if (!coord) return marketFail(res, 400, 'Ungültige Kolonie.');
     if (!marketItemValid(kind, index)) return marketFail(res, 400, 'Diese Ware kann nicht gehandelt werden.');
+    if (kind === 'plunder' && !plunderEnabled()) return marketFail(res, 400, 'Plunder kann gerade nicht gehandelt werden.');   // LOCALIZE (§71)
     if (!(priceResource >= 0 && priceResource <= 4)) return marketFail(res, 400, 'Als Gegenleistung sind nur Energie, H2, Metalle, Werkzeuge und ICC erlaubt.');
     if (kind === 'resource' && priceResource === index)
         return marketFail(res, 400, `${marketItemName('resource', index)} kann nicht gegen ${marketItemName('resource', index)} getauscht werden.`);
@@ -11953,7 +11975,7 @@ app.post('/market/create', async (req, res) => {
             if (isCrate) {
                 // Kisten kommen aus dem Inventar - NUR handelbare (_t); Geschenk-Kisten (ohne _t) sind nie im Handel
                 if (!(await marketInventoryRemove(who.playFabId, kind, index, amount, crateEnforce() ? coord : '', await crateHomeFor(commander))))
-                    return { status: 400, body: { success: false, error: 'Nicht genug handelbare Kisten auf dieser Kolonie.' } };   // LOCALIZE
+                    return { status: 400, body: { success: false, error: kind === 'plunder' ? 'Nicht genug von diesem Plunder im Inventar.' : 'Nicht genug handelbare Kisten auf dieser Kolonie.' } };   // LOCALIZE
             } else {
             if (marketHave(planet, kind, index) < amount)
                 return { status: 400, body: { success: false, error: 'Nicht genug Vorrat auf diesem Planeten.' } };
