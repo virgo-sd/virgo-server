@@ -570,6 +570,7 @@ const RATE_RULES = [
     ['POST', /^\/market\/(create|buy|cancel)$/,        'market',   60,    60000],
     ['POST', /^\/text\/check$/,                        'textcheck',60,   600000],
     ['POST', /^\/inventory\/use$/,                     'inv',      60,    60000],
+    ['POST', /^\/plunder\/(sell|buyback)$/,            'plunder',  60,    60000],   // NEU 05.12.2026 (§71)
     ['*',    /^\/(devtodos|admin\/reports|admin\/db-export|admin\/db-import)/, 'adminkey', 300, 3600000]
 ];
 app.use((req, res, next) => {
@@ -621,7 +622,8 @@ const EMAIL_GATED = [   // [Methode, Pfad, Bezeichnung fuer die Meldung]
     ['POST', /^\/alliances\/charter\/[0-9]+\/sign$/,   'das Gründen einer Allianz'],
     ['POST', /^\/alliances\/[0-9]+\/broadcast-mail$/,  'Rundmails'],
     ['POST', /^\/alliance-treasury\/deposit$/,         'Einzahlungen in die Allianzkasse'],   // 01.11.2026 (Nutzer-Entscheidung)
-    ['POST', /^\/inventory\/use$/,                     'das Öffnen von Kisten']               // 01.11.2026 (Nutzer-Entscheidung); Inventar ansehen bleibt frei
+    ['POST', /^\/inventory\/use$/,                     'das Öffnen von Kisten'],              // 01.11.2026 (Nutzer-Entscheidung); Inventar ansehen bleibt frei
+    ['POST', /^\/plunder\/(sell|buyback)$/,            'den Verkauf von Plunder']             // NEU 05.12.2026 (§71): bringt ICC, wie das Öffnen einer ICC-Kiste
 ];
 const emailGateCache = new Map(); // playFabId -> { verified, expires }
 const EMAIL_GATE_OK_MS = 10 * 60 * 1000, EMAIL_GATE_NO_MS = 30 * 1000;
@@ -1294,6 +1296,12 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS pirate_crate_loot (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, fleet_id TEXT NOT NULL, coord TEXT NOT NULL, item_id TEXT NOT NULL, granted BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_pirate_crate_fleet ON pirate_crate_loot (fleet_id);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_pirate_crate_commander ON pirate_crate_loot (commander_id, created_at DESC);`);
+        // NEU 05.12.2026 (§71): Piraten-Plunder (reist mit der Rueckflug-Flotte, eigene Tabelle damit die Kisten-Tagesgrenze getrennt bleibt) + Rueckkauf-Liste des Schrotthaendlers
+        await pool.query(`CREATE TABLE IF NOT EXISTS plunder_loot (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, fleet_id TEXT NOT NULL, coord TEXT NOT NULL, item_id TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 1, granted BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_loot_fleet ON plunder_loot (fleet_id);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_loot_commander ON plunder_loot (commander_id, created_at DESC);`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS plunder_buyback (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, item_id TEXT NOT NULL, qty INTEGER NOT NULL, price BIGINT NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now(), taken BOOLEAN NOT NULL DEFAULT false);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_buyback_commander ON plunder_buyback (commander_id, sold_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS account_language (commander_id INTEGER PRIMARY KEY, lang TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         // NEU 07.11.2026 (§53/§54): Privatnachrichten, Lesemarken, AGI-Aitan-Nachrichten
         await pool.query(`CREATE TABLE IF NOT EXISTS dm_messages (id BIGSERIAL PRIMARY KEY, sender_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'msg', unverified BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
@@ -8964,6 +8972,18 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                 log.push(`Piraten-Kiste ${crateItem} fuer ${attackerCommander.commanderId} (Rueckflug ${attackerFleet.fleetId}-R)`);
             }
         } catch (e) { console.error('[Piraten-Kiste] Entscheidung fehlgeschlagen:', e.message); }
+        // NEU 05.12.2026 (§71): Piraten-Plunder (Schalter PLUNDER) - gleiche Bedingungen wie die Kiste, eigene Wuerfe und Tagesgrenze
+        try {
+            let kills = 0;
+            for (let i = 0; i < 10; i++) kills += Math.max(0, (npcCtx.before[i] || 0) - (defenderAfterWarships[i] || 0));
+            const plunder = await plunderDecide(attackerCommander.commanderId, npcCtx, kills, undefined,
+                { attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });
+            if (plunder.length > 0) {
+                await plunderRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, plunder);
+                report.lootPlunder = plunder.map(p => ({ id: p.id, qty: p.qty }));
+                log.push(`Plunder ${plunder.map(p => p.qty + 'x ' + p.id).join(', ')} fuer ${attackerCommander.commanderId} (Rueckflug ${attackerFleet.fleetId}-R)`);
+            }
+        } catch (e) { console.error('[Plunder] Entscheidung fehlgeschlagen:', e.message); }
     }
 
     // Verteidiger-Planet + Commander speichern (falls bekannt)
@@ -9421,6 +9441,11 @@ async function processReturn(playFabId, commander, fleet, log) {
         const crate = await pirateCrateClaim(playFabId, fleet.fleetId, fleet.destinationCoord);
         if (crate) crateLine = ` Beute: 1x ${inventoryItemLabel(crate)} liegt auf ${fleet.destinationCoord}.`;   // LOCALIZE
     } catch (e) { console.error('[Piraten-Kiste] Rueckflug:', e.message); }
+    // NEU 05.12.2026 (§71): Plunder kommt mit der Flotte an (ortlos im Inventar)
+    try {
+        const got = await plunderClaim(playFabId, fleet.fleetId);
+        if (got.length > 0) crateLine += ' Plunder: ' + got.map(g => g.qty + 'x ' + PLUNDER_ITEMS[g.id].name).join(', ') + '.';   // LOCALIZE
+    } catch (e) { console.error('[Plunder] Rueckflug:', e.message); }
 
     await sendMail(commander, 'Flotte zurückgekehrt',
         `Flotte ${fleet.fleetId} ist auf ${fleet.destinationCoord} gelandet.${crateLine}`, 1);
@@ -9721,6 +9746,8 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM commander_home WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§57)
             await client.query('DELETE FROM gift_share WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
             await client.query('DELETE FROM pirate_crate_loot WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
+            await client.query('DELETE FROM plunder_loot WHERE commander_id = $1', [commanderId]);      // NEU 05.12.2026 (§71)
+            await client.query('DELETE FROM plunder_buyback WHERE commander_id = $1', [commanderId]);   // NEU 05.12.2026 (§71)
             await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
@@ -12508,6 +12535,50 @@ const INVENTORY_CRATE_AMOUNTS    = [2500, 3750, 5000, 3750, 1250, 10000, 10000, 
 const INVENTORY_RESOURCE_NAMES = ['Energie', 'H2', 'Metalle', 'Werkzeuge', 'ICC', 'Antimaterie', 'Kristalle', 'Chips', 'Daten', 'VC'];   // 22.10.2026: Index 4 = ICC (Handelswaehrung), Index 9 = VC (Premium)
 const INVENTORY_ADMIN_ONLY_ITEMS = new Set(['crate_res_9']); // ICC-Kiste: Premium-Waehrung, nie per "all"/Shop/Quest
 
+// #####################################################################
+// §71  PIRATEN-PLUNDER + SCHROTTHAENDLER (NEU 05.12.2026, Altan: "unbedingt umsetzen", Feintuning spaeter)
+//      Schalter PLUNDER (Render-Variable, Standard AUS). Plan: Vault "03 Features & Systeme/Kampf/Piraten-Plunder und Haendler (Plan 04.12.2026).md".
+//      Zahlen-Quelle: Tools/Plunder/plunder_katalog.js (ein Test vergleicht beide Seiten). Plunder faellt NUR bei gewonnenen Raubzuegen gegen Piratenposten (nie Spieler),
+//      reist mit der Rueckflug-Flotte (Tabelle plunder_loot), liegt ortlos im Inventar, wird beim "Schrotthaendler" zum Festpreis gegen ICC (Ress05, auf einen eigenen
+//      Planeten) verkauft oder im Spielerhandel angeboten (spaeter, Markt-Art plunder). Plunder wird nie geraubt (Altan 05.12.: F44 NEIN).
+// #####################################################################
+// PLUNDER-KATALOG-START
+const PLUNDER = {
+    band: { minPercent: 100, maxPercent: 400 },
+    common: [
+        { id: 'plunder_c1', name: 'Kiste mit rostigen Piratenwaffen',  value: 100, rarity: 'grau', weight: 30 },
+        { id: 'plunder_c2', name: 'Sack unbekannter Wrackteile',       value: 110, rarity: 'grau', weight: 25 },
+        { id: 'plunder_c3', name: 'Verbeulter Bordcomputer',           value: 120, rarity: 'grau', weight: 20 },
+        { id: 'plunder_c4', name: 'Versiegelter Schmuggelcontainer',   value: 135, rarity: 'grau', weight: 15 },
+        { id: 'plunder_c5', name: 'Zerfetzte Kapitänsflagge',         value: 150, rarity: 'grau', weight: 10 }
+    ],
+    clans: [
+        { sector: 1, clan: 'Rostklauen',  weapon: 'Waffenkiste der Rostklauen',  emblem: 'Klauensiegel der Rostklauen' },
+        { sector: 2, clan: 'Funkenjäger', weapon: 'Waffenkiste der Funkenjäger', emblem: 'Funkenabzeichen der Funkenjäger' },
+        { sector: 3, clan: 'Nebelwölfe',  weapon: 'Waffenkiste der Nebelwölfe',  emblem: 'Siegel der Nebelwölfe' },
+        { sector: 4, clan: 'Eisenbrut',   weapon: 'Waffenkiste der Eisenbrut',   emblem: 'Eisenorden der Eisenbrut' }
+    ],
+    clanWeapon: { value: 175, rarity: 'gruen', chance: 0.25 },
+    clanEmblem: { value: 200, rarity: 'blau',  chance: 0.10 },
+    rollsByStage: [1, 1, 1, 2, 2, 2, 3, 3],
+    commonChancePerRoll: 0.60,
+    dailyMaxPieces: 30,
+    buybackMinutes: 30
+};
+// PLUNDER-KATALOG-ENDE
+function plunderEnabled() { return String(process.env.PLUNDER || 'off').toLowerCase() === 'on'; }
+// Alle Sorten: id -> { id, name, value, rarity, market, kind: 'common' | 'clan', sector?, weight?, chance? }. market = Markt-Index (0-4 allgemein, 10 + (Sektor-1)*2 (+1 Siegel) je Clan)
+const PLUNDER_ITEMS = (() => {
+    const out = {};
+    PLUNDER.common.forEach((c, i) => { out[c.id] = Object.assign({ market: i, kind: 'common' }, c); });
+    PLUNDER.clans.forEach(cl => {
+        const base = 10 + (cl.sector - 1) * 2;
+        out['plunder_s' + cl.sector + '_w'] = { id: 'plunder_s' + cl.sector + '_w', name: cl.weapon, value: PLUNDER.clanWeapon.value, rarity: PLUNDER.clanWeapon.rarity, chance: PLUNDER.clanWeapon.chance, market: base,     kind: 'clan', sector: cl.sector, clan: cl.clan };
+        out['plunder_s' + cl.sector + '_e'] = { id: 'plunder_s' + cl.sector + '_e', name: cl.emblem, value: PLUNDER.clanEmblem.value, rarity: PLUNDER.clanEmblem.rarity, chance: PLUNDER.clanEmblem.chance, market: base + 1, kind: 'clan', sector: cl.sector, clan: cl.clan };
+    });
+    return out;
+})();
+
 const INVENTORY_ITEMS = (() => {
     const items = {};
     for (let i = 0; i < 10; i++)
@@ -12521,6 +12592,8 @@ const INVENTORY_ITEMS = (() => {
     for (const id of Object.keys(items)) items[id].tradable = false;
     const tradableBases = [0, 1, 2, 3, 4].map(i => 'crate_res_' + i).concat([0, 1, 2, 3].map(i => 'crate_warship_' + i), ['crate_ship_1', 'crate_ship_3']);
     for (const id of tradableBases) items[id + '_t'] = Object.assign({}, items[id], { tradable: true, base: id });
+    // NEU 05.12.2026 (§71): Plunder liegt ortlos im Inventar und ist immer handelbar (entsteht nur durch eigene Leistung, nie als Geschenk)
+    for (const id of Object.keys(PLUNDER_ITEMS)) items[id] = { group: 'plunder', kind: 'plunder', index: PLUNDER_ITEMS[id].market, amount: 0, tradable: true, plunder: true };
     return items;
 })();
 
@@ -12529,6 +12602,7 @@ const INVENTORY_ITEMS = (() => {
 function inventoryCrateCode(itemId) {
     const def = INVENTORY_ITEMS[itemId];
     if (!def) return String(itemId);
+    if (def.plunder) return 'PLUNDER-' + String(itemId).replace(/^plunder_/, '').toUpperCase();   // §71
     const p2 = n => String(n).padStart(2, '0');
     const base = def.kind === 'resource' ? 'C4RESS' + p2(def.index + 1) : def.kind === 'warship' ? 'C4WS' + p2(def.index + 1) : 'C4S' + p2(def.index);
     return base + (def.tradable ? 'T' : 'NT');
@@ -12570,12 +12644,14 @@ function inventoryItemLabel(itemId, withTradeTag) {
     const def = INVENTORY_ITEMS[itemId];
     if (!def) return itemId;
     const tail = (withTradeTag && def.tradable) ? ' [handelbar]' : '';
+    if (def.plunder) return PLUNDER_ITEMS[itemId].name + tail;   // §71
     if (def.kind === 'resource') return `${def.index <= 4 ? 'Kleine Kiste' : 'Rohstoffkiste'}: ${INVENTORY_RESOURCE_NAMES[def.index]} (${marketNum(def.amount)})${tail}`;
     return `Schiffskiste ${marketItemName(def.kind, def.index)}${tail}`;
 }
 
 // Braucht der Inhalt einen Zielplaneten? (Ress01-05 und Schiffe: ja; Ress06-10 gehoeren dem Konto: nein)
 function inventoryNeedsPlanet(def) {
+    if (def.plunder) return false;   // §71: Plunder ist ortlos und wird nicht geoeffnet
     return def.kind !== 'resource' || def.index <= 4;
 }
 
@@ -13743,7 +13819,7 @@ app.get('/combat/features', async (req, res) => {
     const who = await marketIdentity(req);
     if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
     try {
-        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled(), wreck: wreckEnabled() });
+        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled(), wreck: wreckEnabled(), plunder: plunderEnabled() });
     } catch (e) { console.error('[Kampf] features:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
@@ -13758,12 +13834,15 @@ app.get('/inventory', async (req, res) => {
         const inv = crateNormalize(await inventoryLoad(who.playFabId));
         const player = await marketLoadPlayer(who.playFabId, []);   // NEU 02.12.2026 (§65): Heimat fuer die Anzeige der Kisten ohne Ort
         const homeCoord = player ? await crateHomeFor(player.commander) : '';
+        const plunderOn = plunderEnabled();   // §71: Plunder erscheint nur bei eingeschaltetem Schalter (alte Clients kennen die Gruppe nicht)
         const items = Object.keys(inv.items)
-            .filter(id => INVENTORY_ITEMS[id] && Number(inv.items[id]) > 0)
+            .filter(id => INVENTORY_ITEMS[id] && Number(inv.items[id]) > 0 && (plunderOn || !INVENTORY_ITEMS[id].plunder))
             .map(id => ({ itemId: id, count: Number(inv.items[id]), at: crateIsLocated(id) ? crateLocationsOf(inv, id, homeCoord) : {} }));
-        const catalog = Object.keys(INVENTORY_ITEMS).map(id => {
+        const catalog = Object.keys(INVENTORY_ITEMS).filter(id => plunderOn || !INVENTORY_ITEMS[id].plunder).map(id => {
             const d = INVENTORY_ITEMS[id];
-            return { itemId: id, group: d.group, kind: d.kind, index: d.index, amount: d.amount, needsPlanet: inventoryNeedsPlanet(d), tradable: !!d.tradable };
+            const row = { itemId: id, group: d.group, kind: d.kind, index: d.index, amount: d.amount, needsPlanet: inventoryNeedsPlanet(d), tradable: !!d.tradable };
+            if (d.plunder) { const p = PLUNDER_ITEMS[id]; row.name = p.name; row.value = p.value; row.rarity = p.rarity; }
+            return row;
         });
         let shipments = [];
         try {
@@ -13790,6 +13869,7 @@ app.post('/inventory/use', async (req, res) => {
     const target   = normalizeRegistryCoord(req.body && req.body.targetCoord);
     const def = INVENTORY_ITEMS[itemId];
     if (!def) return marketFail(res, 404, 'Unbekannter Gegenstand.');
+    if (def.plunder) return marketFail(res, 400, 'Plunder kann man nicht öffnen. Verkaufe ihn beim Schrotthändler oder biete ihn im Handel an.');   // §71 LOCALIZE
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > INVENTORY_MAX_USE_QUANTITY)
         return marketFail(res, 400, `Ungültige Anzahl (1 bis ${INVENTORY_MAX_USE_QUANTITY}).`);
     const needsPlanet = inventoryNeedsPlanet(def);
@@ -13871,6 +13951,210 @@ app.post('/inventory/use', async (req, res) => {
     } catch (error) {
         console.error('[Inventar] use Fehler:', error.message);
         marketFail(res, 500, 'Kiste konnte nicht geöffnet werden.');
+    }
+});
+
+// -------------------------------------------------------
+// §71  PLUNDER: Fall-Logik, Rueckflug-Zustellung, Schrotthaendler (Verkauf + Rueckkauf)
+// -------------------------------------------------------
+function plunderPickCommon(rnd) {
+    const total = PLUNDER.common.reduce((s, c) => s + c.weight, 0);
+    let x = rnd() * total;
+    for (const c of PLUNDER.common) { x -= c.weight; if (x < 0) return c.id; }
+    return PLUNDER.common[0].id;
+}
+
+// Reine Auswuerfelung (testbar). stageIdx = Stufe des Postens, sector = Sektor des Clans, factor = Beute-Faktor 0..1 (Wiederholungsabschlag), room = freie Stuecke der 24-h-Notbremse.
+// Gibt aggregiert [{ id, qty }] zurueck.
+function plunderRoll(stageIdx, sector, factor, room, rnd) {
+    const stages = PLUNDER.rollsByStage;
+    const rolls = stages[Math.max(0, Math.min(stages.length - 1, Math.floor(Number(stageIdx) || 0)))];
+    const f = Math.max(0, Math.min(1, Number(factor)));
+    const got = {};
+    let left = Math.max(0, Math.floor(Number(room) || 0));
+    const give = id => { if (left > 0) { got[id] = (got[id] || 0) + 1; left--; } };
+    const clan = PLUNDER.clans.find(c => c.sector === Number(sector));
+    for (let i = 0; i < rolls; i++) {
+        if (rnd() < PLUNDER.commonChancePerRoll * f) give(plunderPickCommon(rnd));
+        if (clan) {
+            if (rnd() < PLUNDER.clanWeapon.chance * f) give('plunder_s' + clan.sector + '_w');
+            if (rnd() < PLUNDER.clanEmblem.chance * f) give('plunder_s' + clan.sector + '_e');
+        }
+    }
+    return Object.keys(got).map(id => ({ id, qty: got[id] }));
+}
+
+// Nur nach gewonnenem Raubzug gegen einen Piratenposten. Bedingungen wie bei der Piraten-Kiste: mindestens 1 Abschuss, graue Ziele geben nichts, Wiederholungsabschlag je Posten.
+async function plunderDecide(commanderId, ctx, kills, rng, opts) {
+    if (!plunderEnabled() || !(Number(kills) >= 1) || !ctx) return [];
+    const o = opts || {};
+    const attackerPower = Number(o.attackerPower) || 0, npcPower = Number(o.npcPower) || 0;
+    if (npcPower > 0 && attackerPower >= npcPower * PIRATE_CRATE_GREY_RATIO) return [];
+    const used = await pool.query("SELECT COALESCE(SUM(qty), 0)::int AS n FROM plunder_loot WHERE commander_id = $1 AND created_at > now() - interval '24 hours'", [Number(commanderId)]);
+    const room = PLUNDER.dailyMaxPieces - used.rows[0].n;
+    if (room <= 0) return [];
+    const factor = Math.min(1, (Number(ctx.lootFactor) || 0) * (ctx.crateFactor === undefined ? 1 : Number(ctx.crateFactor)));
+    return plunderRoll(ctx.stageIdx, ctx.base && ctx.base.sector_id, factor, room, typeof rng === 'function' ? rng : Math.random);
+}
+
+async function plunderRecord(commanderId, returnFleetId, coord, list) {
+    for (const p of list) {
+        if (!PLUNDER_ITEMS[p.id] || !(p.qty >= 1)) continue;
+        await pool.query('INSERT INTO plunder_loot (commander_id, fleet_id, coord, item_id, qty) VALUES ($1, $2, $3, $4, $5)', [Number(commanderId), String(returnFleetId), String(coord), p.id, Math.floor(p.qty)]);
+    }
+}
+
+// Beim Landen der Rueckflug-Flotte: Plunder ins Inventar (genau einmal je Zeile). Gibt [{ id, qty }] zurueck. Nicht vom Schalter abhaengig: was gefallen ist, wird auch ausgeliefert.
+async function plunderClaim(playFabId, returnFleetId) {
+    const r = await pool.query('UPDATE plunder_loot SET granted = true WHERE fleet_id = $1 AND granted = false RETURNING id, item_id, qty', [String(returnFleetId)]);
+    const out = [];
+    for (const row of r.rows) {
+        try {
+            await inventoryGrant(playFabId, row.item_id, Number(row.qty));
+            out.push({ id: row.item_id, qty: Number(row.qty) });
+        } catch (e) {
+            console.error('[Plunder] Gutschrift fehlgeschlagen (Flotte ' + returnFleetId + ', ' + row.item_id + '), bleibt offen:', e.message);
+            try { await pool.query('UPDATE plunder_loot SET granted = false WHERE id = $1', [row.id]); } catch (e2) { console.error('[Plunder] FREIGABE FEHLGESCHLAGEN:', e2.message); }
+        }
+    }
+    return out;
+}
+
+function plunderRow(id, count) {
+    const p = PLUNDER_ITEMS[id];
+    return { itemId: id, name: p.name, value: p.value, rarity: p.rarity, kind: p.kind, sector: p.sector || 0, market: p.market, count };
+}
+
+// GET /plunder/state - mein Plunder (Anzahl > 0) + die Rueckkauf-Liste (zuletzt verkauft, noch kein Rueckkauf-Ablauf)
+app.get('/plunder/state', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!plunderEnabled()) return res.json({ success: true, enabled: false, items: [], buyback: [], buybackMinutes: PLUNDER.buybackMinutes });
+    try {
+        const inv = await inventoryLoad(who.playFabId);
+        const items = Object.keys(PLUNDER_ITEMS).filter(id => Number(inv.items && inv.items[id]) > 0).map(id => plunderRow(id, Number(inv.items[id])));
+        const bb = await pool.query("SELECT id, item_id, qty, price, EXTRACT(EPOCH FROM (sold_at + ($2 || ' minutes')::interval - now()))::int AS left_s FROM plunder_buyback WHERE commander_id = $1 AND taken = false AND sold_at > now() - ($2 || ' minutes')::interval ORDER BY sold_at DESC LIMIT 20", [who.commanderId, String(PLUNDER.buybackMinutes)]);
+        const buyback = bb.rows.filter(r => PLUNDER_ITEMS[r.item_id]).map(r => ({ buybackId: Number(r.id), itemId: r.item_id, name: PLUNDER_ITEMS[r.item_id].name, qty: Number(r.qty), price: Number(r.price), secondsLeft: Math.max(0, Number(r.left_s) || 0) }));
+        res.json({ success: true, enabled: true, items, buyback, buybackMinutes: PLUNDER.buybackMinutes });
+    } catch (error) {
+        console.error('[Plunder] state:', error.message);
+        marketFail(res, 500, 'Der Schrotthändler ist gerade nicht erreichbar.');
+    }
+});
+
+// POST /plunder/sell { targetCoord, items: [{ itemId, qty }] }  ODER  { targetCoord, all: true } (= alles Graue = alle allgemeinen Sorten)
+// Der Erloes (Festpreis je Stueck, keine Steuer) geht als ICC (Ress05) auf den gewaehlten eigenen Planeten. Reihenfolge: erst Plunder aus dem Inventar, dann ICC gutschreiben; scheitert das, kommt der Plunder zurueck.
+app.post('/plunder/sell', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!plunderEnabled()) return marketFail(res, 400, 'Der Schrotthändler hat noch geschlossen.');   // LOCALIZE
+    const target = normalizeRegistryCoord(req.body && req.body.targetCoord);
+    if (!target) return marketFail(res, 400, 'Bitte einen Planeten wählen.');
+    const wantAll = !!(req.body && req.body.all === true);
+    const asked = {};
+    if (!wantAll) {
+        const list = req.body && Array.isArray(req.body.items) ? req.body.items : [];
+        if (list.length < 1 || list.length > 40) return marketFail(res, 400, 'Nichts zum Verkaufen gewählt.');
+        for (const e of list) {
+            const id = e && typeof e.itemId === 'string' ? e.itemId : '';
+            const q = marketStrictInt(e && e.qty);
+            if (!PLUNDER_ITEMS[id] || !Number.isInteger(q) || q < 1 || q > INVENTORY_MAX_STACK) return marketFail(res, 400, 'Ungültige Angabe.');
+            asked[id] = (asked[id] || 0) + q;
+        }
+    }
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const inv = await inventoryLoad(who.playFabId);
+            if (!inv.items || typeof inv.items !== 'object') inv.items = {};
+            const sell = {};
+            if (wantAll) { for (const id of Object.keys(PLUNDER_ITEMS)) if (PLUNDER_ITEMS[id].kind === 'common' && Number(inv.items[id]) > 0) sell[id] = Number(inv.items[id]); }
+            else {
+                for (const id of Object.keys(asked)) {
+                    const have = Number(inv.items[id]) || 0;
+                    if (have < asked[id]) return { status: 400, body: { success: false, error: `Du hast nur ${have}x ${PLUNDER_ITEMS[id].name}.` } };   // LOCALIZE
+                    sell[id] = asked[id];
+                }
+            }
+            const ids = Object.keys(sell);
+            if (ids.length === 0) return { status: 400, body: { success: false, error: 'Du hast nichts, was der Schrotthändler nehmen würde.' } };   // LOCALIZE
+            const total = ids.reduce((s, id) => s + sell[id] * PLUNDER_ITEMS[id].value, 0);
+
+            const player = await marketLoadPlayer(who.playFabId, [target]);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            if (!player.commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
+            const planet = player.planets[target];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            if ((Number(planet.ressources[4]) || 0) + total > MARKET_RESOURCE_CAP) return { status: 400, body: { success: false, error: 'Auf diesem Planeten ist kein Platz für so viel ICC mehr.' } };   // LOCALIZE
+
+            const invBefore = JSON.parse(JSON.stringify(inv));
+            for (const id of ids) { const left = (Number(inv.items[id]) || 0) - sell[id]; if (left > 0) inv.items[id] = left; else delete inv.items[id]; }
+            await inventorySave(who.playFabId, inv);
+            try {
+                marketAdd(planet, 'resource', 4, total);
+                await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+            } catch (saveError) {
+                console.error('[Plunder] Verkauf: ICC-Gutschrift fehlgeschlagen, buche Plunder zurueck:', saveError.message);
+                try { await inventorySave(who.playFabId, invBefore); } catch (revertError) { console.error('[Plunder] RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + '):', revertError.message); }
+                throw saveError;
+            }
+            try {
+                for (const id of ids) await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price) VALUES ($1, $2, $3, $4)', [who.commanderId, id, sell[id], sell[id] * PLUNDER_ITEMS[id].value]);
+                await pool.query("DELETE FROM plunder_buyback WHERE sold_at < now() - interval '1 day'");
+            } catch (e) { console.error('[Plunder] Rueckkauf-Liste:', e.message); }
+            console.log(`[Plunder] Commander ${who.commanderId} verkauft ${ids.map(id => sell[id] + 'x ' + id).join(', ')} fuer ${total} ICC auf ${target}`);
+            return { status: 200, body: { success: true, total, sold: ids.map(id => ({ itemId: id, qty: sell[id], price: sell[id] * PLUNDER_ITEMS[id].value })),
+                effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: total } } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Plunder] sell Fehler:', error.message);
+        marketFail(res, 500, 'Der Verkauf hat nicht geklappt.');
+    }
+});
+
+// POST /plunder/buyback { buybackId, targetCoord } - zuletzt verkaufte Stuecke zum Verkaufspreis zurueckholen (30 Minuten). ICC wird von dem gewaehlten Planeten abgezogen.
+app.post('/plunder/buyback', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!plunderEnabled()) return marketFail(res, 400, 'Der Schrotthändler hat noch geschlossen.');   // LOCALIZE
+    const target = normalizeRegistryCoord(req.body && req.body.targetCoord);
+    const bid = marketStrictInt(req.body && req.body.buybackId);
+    if (!target || !Number.isInteger(bid) || bid < 1) return marketFail(res, 400, 'Ungültige Angabe.');
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const player = await marketLoadPlayer(who.playFabId, [target]);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            if (!player.commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
+            const planet = player.planets[target];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            const row = await pool.query("UPDATE plunder_buyback SET taken = true WHERE id = $1 AND commander_id = $2 AND taken = false AND sold_at > now() - ($3 || ' minutes')::interval RETURNING item_id, qty, price", [bid, who.commanderId, String(PLUNDER.buybackMinutes)]);
+            if (row.rows.length === 0) return { status: 404, body: { success: false, error: 'Das ist nicht mehr zurückzuholen.' } };   // LOCALIZE
+            const b = row.rows[0], price = Number(b.price), qty = Number(b.qty);
+            const release = async () => { try { await pool.query('UPDATE plunder_buyback SET taken = false WHERE id = $1', [bid]); } catch (e) { console.error('[Plunder] Rueckkauf freigeben fehlgeschlagen:', e.message); } };
+            if (!PLUNDER_ITEMS[b.item_id]) { await release(); return { status: 400, body: { success: false, error: 'Unbekannter Gegenstand.' } }; }
+            if ((Number(planet.ressources[4]) || 0) < price) { await release(); return { status: 400, body: { success: false, error: 'Dafür fehlt dir ICC auf diesem Planeten.' } }; }   // LOCALIZE
+            marketRemove(planet, 'resource', 4, price);
+            try {
+                await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+            } catch (saveError) { await release(); throw saveError; }
+            try {
+                const inv = await inventoryLoad(who.playFabId);
+                if (!inv.items || typeof inv.items !== 'object') inv.items = {};
+                inv.items[b.item_id] = Math.min(INVENTORY_MAX_STACK, (Number(inv.items[b.item_id]) || 0) + qty);
+                await inventorySave(who.playFabId, inv);
+            } catch (grantError) {
+                console.error('[Plunder] Rueckkauf: Gutschrift fehlgeschlagen, buche ICC zurueck:', grantError.message);
+                try { marketAdd(planet, 'resource', 4, price); await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet }); } catch (refundError) { console.error('[Plunder] ICC-RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + price + ' ICC):', refundError.message); }
+                await release();
+                throw grantError;
+            }
+            console.log(`[Plunder] Commander ${who.commanderId} kauft ${qty}x ${b.item_id} fuer ${price} ICC zurueck`);
+            return { status: 200, body: { success: true, itemId: b.item_id, qty, price, effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -price } } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Plunder] buyback Fehler:', error.message);
+        marketFail(res, 500, 'Der Rückkauf hat nicht geklappt.');
     }
 });
 
