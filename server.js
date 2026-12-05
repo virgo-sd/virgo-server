@@ -1754,6 +1754,14 @@ async function initDatabase() {
         await pool.query(`ALTER TABLE npc_bases ADD COLUMN IF NOT EXISTS heat REAL NOT NULL DEFAULT 0;`);   // Alarmbereitschaft (22.10.2026): haeufig angegriffene Posten rüsten schneller nach
         await pool.query(`ALTER TABLE npc_clans ADD COLUMN IF NOT EXISTS strength INTEGER NOT NULL DEFAULT 0;`);   // 22.10.2026: Spielerstaerke im Sektor (Stufe haengt daran, nicht am Alter)
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_npc_bases_sector ON npc_bases (sector_id);`);
+        // NEU 05.12.2026 (§70 Streuner/Lager/Boss): Ablaufzeit am Ziel + Protokoll (Zaehlung: wo erscheinen/fallen wie viele)
+        await pool.query(`ALTER TABLE npc_bases ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NULL;`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS npc_roam_log (
+            id SERIAL PRIMARY KEY, kind TEXT NOT NULL, coord TEXT NOT NULL, sector_id INTEGER NOT NULL, system_id INTEGER NOT NULL, planet_number INTEGER NOT NULL,
+            name TEXT NOT NULL DEFAULT '', cycle TEXT NOT NULL DEFAULT '', ships JSONB NOT NULL DEFAULT '[]', spawned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            expires_at TIMESTAMPTZ NULL, ended_at TIMESTAMPTZ NULL, end_reason TEXT NULL, killer_commander_id INTEGER NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_npc_roam_log_place ON npc_roam_log (sector_id, system_id, kind);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_npc_roam_log_open ON npc_roam_log (coord) WHERE ended_at IS NULL;`);
         // NEU 22.10.2026 (§38 Kampfpunkte): Pool je Allianz (kann ins Minus gehen) + Protokoll je Teilnehmer
         await pool.query(`ALTER TABLE alliances ADD COLUMN IF NOT EXISTS combat_points INTEGER NOT NULL DEFAULT 0;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS combat_points_log (
@@ -5776,7 +5784,7 @@ async function agiAnswer(word, arg, callerId) {
         if (!id || id < 1000000) id = Number(callerId);
         const r = (await pool.query('SELECT commander_id, commander_name, total_points, fleet_points, infrastructure_points, research_points FROM commander_highscore WHERE commander_id = $1', [id])).rows[0];
         if (!r) return ['Diesen Commander kenne ich nicht.', 'I do not know that Commander.'];
-        const rank = Number((await pool.query('SELECT COUNT(*)::int + 1 AS n FROM commander_highscore WHERE total_points > $1', [r.total_points])).rows[0].n);
+        const rank = Number((await pool.query('SELECT COUNT(*)::int + 1 AS n FROM commander_highscore WHERE total_points > $1 AND commander_id <> ALL($2::int[])', [r.total_points, ADMIN_COMMANDER_IDS])).rows[0].n);
         const col = Number((await pool.query("SELECT COUNT(*)::int AS n FROM planet_registry WHERE owner_commander_id = $1 AND kind = 'player'", [id])).rows[0].n) || 0;
         const tag = (await pool.query('SELECT a.tag FROM alliance_members m JOIN alliances a ON a.id = m.alliance_id WHERE m.commander_id = $1', [id])).rows[0];
         const name = agiClean(r.commander_name) + ' (ID ' + id + ')' + (tag ? ' [' + agiClean(tag.tag) + ']' : '');
@@ -5784,7 +5792,7 @@ async function agiAnswer(word, arg, callerId) {
             name + ': rank ' + rank + ' · ' + r.total_points + ' points (fleet ' + r.fleet_points + ', infrastructure ' + r.infrastructure_points + ', research ' + r.research_points + ') · ' + col + ' colonies.'];
     }
     if (word === 'top') {
-        const t = (await pool.query('SELECT commander_id, commander_name, total_points FROM commander_highscore ORDER BY total_points DESC, commander_id ASC LIMIT 3')).rows;
+        const t = (await pool.query('SELECT commander_id, commander_name, total_points FROM commander_highscore WHERE commander_id <> ALL($1::int[]) ORDER BY total_points DESC, commander_id ASC LIMIT 3', [ADMIN_COMMANDER_IDS])).rows;
         if (!t.length) return ['Noch keine Rangliste.', 'No ranking yet.'];
         const list = t.map((x, i) => (i + 1) + '. ' + agiClean(x.commander_name) + ' (ID ' + x.commander_id + ', ' + x.total_points + ')').join(' · ');
         return ['Die Besten: ' + list, 'The best: ' + list];
@@ -6405,7 +6413,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat'];
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log'];
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -6655,14 +6663,14 @@ async function updateAllianceHighscore(log) {
             UPDATE alliances a
             SET points = COALESCE(sub.total, 0)
             FROM (
-                SELECT m.alliance_id, SUM(h.total_points) AS total
+                SELECT m.alliance_id, SUM(CASE WHEN h.commander_id = ANY($1::int[]) THEN 0 ELSE h.total_points END) AS total
                 FROM alliance_members m
                 JOIN commander_highscore h ON h.commander_id = m.commander_id
                 GROUP BY m.alliance_id
             ) sub
             WHERE a.id = sub.alliance_id
             RETURNING a.id
-        `);
+        `, [ADMIN_COMMANDER_IDS]);   // 05.12.2026: Punkte des Admin-Kontos zaehlen in keiner Allianz-Wertung
         log.push(`Allianz-Highscore aktualisiert: ${result.rows.length} Allianzen`);
     } catch (e) {
         log.push(`Allianz-Highscore Fehler: ${e.message}`);
@@ -7226,7 +7234,9 @@ async function serverTickHandler(req, res) {
     await expireOldFriendships(log);
     await expireOldApplications(log);
     // NEU 21.10.2026 (§36): Piratenclans - neue Sektoren, Stufen-Chronik, Uebernahmen verlassener Planeten (Fehler hier beruehren den Tick nie)
+    try { await npcStageResetOnce(log); } catch (e) { console.error('[Piraten] Stufen-Neuberechnung:', e.message); }                      // NEU 05.12.2026: einmalig ohne Admin-Konto
     try { await npcTick(log); } catch (e) { log.push(`Piraten-Tick Fehler: ${e.message}`); console.error('[Piraten] Tick:', e.message); }
+    try { await npcRoamTick(log, now); } catch (e) { log.push(`Streuner-Tick Fehler: ${e.message}`); console.error('[Piraten-Spezial] Tick:', e.message); }   // NEU 05.12.2026 (§70)
 
     res.json({ success: true, log, timestamp: now.toISOString() });
 }
@@ -7538,8 +7548,9 @@ app.get('/highscore/commanders', async (req, res) => {
              FROM commander_highscore h
              LEFT JOIN alliance_members m ON m.commander_id = h.commander_id
              LEFT JOIN alliances a ON a.id = m.alliance_id
+             WHERE h.commander_id <> ALL($2::int[])
              ORDER BY h.total_points DESC LIMIT $1`,
-            [limit]
+            [limit, ADMIN_COMMANDER_IDS]
         );
         res.json({ success: true, highscore: result.rows });
     } catch (error) {
@@ -7595,8 +7606,8 @@ app.get('/highscore/achievements', async (req, res) => {
              FROM commander_highscore h
              LEFT JOIN alliance_members m ON m.commander_id = h.commander_id
              LEFT JOIN alliances a ON a.id = m.alliance_id
-             WHERE h.achievement_points > 0
-             ORDER BY h.achievement_points DESC, h.commander_id ASC LIMIT $1`, [limit]);
+             WHERE h.achievement_points > 0 AND h.commander_id <> ALL($2::int[])
+             ORDER BY h.achievement_points DESC, h.commander_id ASC LIMIT $1`, [limit, ADMIN_COMMANDER_IDS]);
         res.json({ success: true, highscore: result.rows });
     } catch (error) {
         console.error('[Server] highscore/achievements GET Fehler:', error.message);
@@ -7611,10 +7622,10 @@ app.get('/highscore/rank/:commanderId', async (req, res) => {
 
         const result = await pool.query(
             `SELECT
-                (SELECT COUNT(*) FROM commander_highscore WHERE total_points > me.total_points) + 1 AS rank,
-                (SELECT COUNT(*) FROM commander_highscore) AS total
+                (SELECT COUNT(*) FROM commander_highscore WHERE total_points > me.total_points AND commander_id <> ALL($2::int[])) + 1 AS rank,
+                (SELECT COUNT(*) FROM commander_highscore WHERE commander_id <> ALL($2::int[])) AS total
              FROM commander_highscore me WHERE me.commander_id = $1`,
-            [commanderId]
+            [commanderId, ADMIN_COMMANDER_IDS]
         );
         if (result.rows.length === 0)
             return res.status(404).json({ success: false, error: 'Commander nicht gefunden' });
@@ -8600,6 +8611,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             }
             if (!skipPhaseB) {
                 const hostSpec = { warships: defWarships, ships: defShips, research: v2ResearchOf(defenderCommander), tag: '' };
+                if (npcCtx && npcCtx.hpMul > 0) hostSpec.hpMul = npcCtx.hpMul;      // NEU 05.12.2026 (§70): der Boss haelt deutlich mehr aus (Faktor gilt auch im Regelkampf, siehe v2BuildSide)
                 v2Result = runCombatV2({
                     attacker: attSpec,
                     defender: stationed && stationed.allied.length > 0 ? { parts: [hostSpec].concat(stationed.allied.map(stationedPartSpec)) } : hostSpec,
@@ -8945,7 +8957,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             for (let i = 0; i < 10; i++) pirateKills += Math.max(0, (npcCtx.before[i] || 0) - (defenderAfterWarships[i] || 0));
             // GEAENDERT 02.12.2026 (T1): Abschlag je Posten (lootFactor) und "grau"-Pruefung (Kampfkraft Flotte gegen Posten vor dem Kampf)
             const crateItem = await pirateCrateDecide(attackerCommander.commanderId, destCoord, pirateKills, undefined,
-                { factor: npcCtx.lootFactor, attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });
+                { factor: npcCtx.lootFactor * (npcCtx.crateFactor === undefined ? 1 : npcCtx.crateFactor), attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });   // 05.12.2026: Streuner/Lager seltener
             if (crateItem) {
                 await pirateCrateRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, crateItem);
                 report.lootCrate = crateItem;
@@ -10286,11 +10298,16 @@ app.post('/admin/inspectPlayer', async (req, res) => {
 // #####################################################################
 
 const COMBAT_V2 = {
-    hpFactor:           5,     // HP je Schiff = hpFactor x Schutzsumme
+    hpFactor:           15,    // HP je Schiff = hpFactor x Schutzsumme (05.12.2026: 5 -> 15, Altan will mehr Runden; gleich starke Flotten ca. 10 Runden)
     hardness:           10,    // Schutz mindert Schaden: x 1 / (1 + Schutz / hardness)
     shotSize:           10,    // Rohschaden je Einzelschuss bei Zufallstreffern (Schwarm)
     carrierCover:       0.5,   // Zufallstreffer erreichen Traeger (hinten) nur mit dieser Chance
-    maxRounds:          30,    // danach Patt ("draw")
+    maxRounds:          40,    // danach Patt ("draw")
+    roundLossCap:       0.35,  // NEU 05.12.2026: eine Salve kann hoechstens diesen Anteil der Start-HP des Gegners vernichten -> auch bei 100facher Uebermacht mindestens 3 Runden Kampfgeschehen
+    // NEU 05.12.2026 (Altan: "bei Uebermacht nur 1 Runde, man sieht kein Kampfgeschehen"): gestaffelter Anflug des ANGREIFERS. Der Verteidiger wartet bereit und feuert ab Runde 1.
+    //   Mit Traegern: R1 nur die Traeger fliegen an (sie bekommen die erste Salve, schiessen selbst noch nicht), R2 feuern die Traeger, ab R3 werden die Jaeger nach und nach
+    //   freigesetzt (launchShares = kumulierter Anteil je Runde, danach alle). Ohne Traeger: eine Runde schneller - R1 Anflug der Jaeger (nur der Verteidiger feuert), R2 feuern alle.
+    entry:              { carrierFireRound: 2, launchStartRound: 3, launchShares: [0.5, 1], directFireRound: 2 },
     civilHp:            100,   // HP je Zivilschiff (wie bisher in der alten Formel)
     civilJoinLossShare: 0.5,   // Zivile treten ein, wenn so viel der Kriegsschiff-HP-Werte zerstoert ist
     mixPerGroup:        0.10,  // Flottenbonus je Gruppe (max. 4 Gruppen = 40 %)
@@ -10374,12 +10391,12 @@ function v2BuildSide(spec, isAttacker, mix, tag) {
         if (n <= 0) continue;
         totalShips += n;
         const st = V2_WARSHIPS[i];
-        const g = { id: st.id + tag, kind: 'war', idx: i, carrier: st.carrier, active: true, n0: n, w: [0, 0, 0], s: [0, 0, 0], hp0: 0, list: [] };
+        const g = { id: st.id + tag, kind: 'war', idx: i, carrier: st.carrier, active: true, n0: n, w: [0, 0, 0], s: [0, 0, 0], hp0: 0, list: [], bay: [], rel: 0, holdFire: false };
         for (let k = 0; k < 3; k++) {
             g.w[k] = st.w[k] * (1 + 0.01 * v2Num(rw[k], 1000)) * (isAttacker ? 1 + mix : 1);
             g.s[k] = st.s[k] * (1 + 0.01 * v2Num(rs[k], 1000));
         }
-        g.hp0 = (spec.hpFactor > 0 ? spec.hpFactor : COMBAT_V2.hpFactor) * (g.s[0] + g.s[1] + g.s[2]) * (isAttacker ? 1 : 1 + mix);   // spec.hpFactor: Kampfregeln (K1, 03.12.2026) strecken lange Schlachten
+        g.hp0 = (spec.hpFactor > 0 ? spec.hpFactor : COMBAT_V2.hpFactor) * (spec.hpMul > 0 ? spec.hpMul : 1) * (g.s[0] + g.s[1] + g.s[2]) * (isAttacker ? 1 : 1 + mix);   // spec.hpMul: Piraten-Boss (§70), bleibt auch bei Regelkampf; spec.hpFactor: Kampfregeln (K1, 03.12.2026) strecken lange Schlachten
         warHp0 += n * g.hp0;
         groups.push(g);
     }
@@ -10387,7 +10404,7 @@ function v2BuildSide(spec, isAttacker, mix, tag) {
         const n = Math.floor(v2Num((spec.ships || [])[i], 1e9));
         if (n <= 0) continue;
         totalShips += n;
-        groups.push({ id: 'Ship0' + i + tag, kind: 'civil', idx: i, carrier: false, active: false, n0: n, w: [0, 0, 0], s: [0, 0, 0], hp0: COMBAT_V2.civilHp, list: [] });
+        groups.push({ id: 'Ship0' + i + tag, kind: 'civil', idx: i, carrier: false, active: false, n0: n, w: [0, 0, 0], s: [0, 0, 0], hp0: COMBAT_V2.civilHp, list: [], bay: [], rel: 0, holdFire: false });
     }
     if (totalShips > COMBAT_V2.maxShipsPerSide) throw new Error('Kampf v2: zu viele Schiffe (' + totalShips + ')');
     // NEU 21.10.2026 (Nutzer: "Schiffe nehmen den Schaden aus der ersten Schlacht mit"): spec.hpCarry = Restlebenspunkte je Schiff aus einem
@@ -10401,7 +10418,7 @@ function v2BuildSide(spec, isAttacker, mix, tag) {
             for (let j = 0; j < g.n0; j++) g.list.push({ hp: g.hp0 });
         }
     }
-    return { groups, warHp0, civilActive: false };
+    return { groups, warHp0, civilActive: false, hpStart: groups.reduce((a, g) => a + g.list.length * g.hp0, 0) };
 }
 
 // NEU 18.10.2026 (§33 Stationieren): Seite aus mehreren Teilnehmern. parts = [{ warships, ships, research, tag }]. Jeder Teilnehmer bekommt SEINE
@@ -10415,26 +10432,54 @@ function v2BuildSideParts(parts, isAttacker) {
         warHp0 += one.warHp0;
     });
     if (total > COMBAT_V2.maxShipsPerSide) throw new Error('Kampf v2: zu viele Schiffe (' + total + ')');
-    return { groups, warHp0, civilActive: false };
+    return { groups, warHp0, civilActive: false, hpStart: groups.reduce((a, g) => a + g.list.length * g.hp0, 0) };
 }
+
+// Schiffe einer Gruppe = im Gefecht (list) + noch im Hangar des Traegers (bay, siehe COMBAT_V2.entry)
+function v2Cnt(g) { return g.list.length + g.bay.length; }
 
 function v2Alive(side) {
     let n = 0;
-    for (const g of side.groups) n += g.list.length;
+    for (const g of side.groups) n += v2Cnt(g);
     return n;
 }
 
 function v2WarAlive(side) {
     let n = 0;
-    for (const g of side.groups) if (g.kind === 'war') n += g.list.length;
+    for (const g of side.groups) if (g.kind === 'war') n += v2Cnt(g);
     return n;
+}
+
+// Gestaffelter Anflug des Angreifers (NEU 05.12.2026). Ruft man vor der ersten Runde auf: mit Traegern bleiben die Jaeger im Hangar,
+// ohne Traeger fliegen sie selbst an. side.entry = null heisst: sofort voll im Gefecht (Verteidiger, Folgegefecht mit mitgenommenem Schaden).
+function v2EntrySetup(side) {
+    const hasCarrier = side.groups.some(g => g.kind === 'war' && g.carrier && g.list.length > 0);
+    side.entry = { mode: hasCarrier ? 'carrier' : 'direct' };
+    if (hasCarrier) for (const g of side.groups) if (g.kind === 'war' && !g.carrier) { g.bay = g.list; g.list = []; }
+}
+
+// Vor jeder Runde: wer darf feuern, welche Jaeger kommen aus dem Hangar
+function v2EntryStep(side, round) {
+    if (!side.entry) return;
+    const E = COMBAT_V2.entry;
+    for (const g of side.groups) {
+        if (g.kind !== 'war') continue;
+        if (side.entry.mode === 'direct') { g.holdFire = round < E.directFireRound; continue; }
+        if (g.carrier) { g.holdFire = round < E.carrierFireRound; continue; }
+        g.holdFire = false;
+        if (g.bay.length > 0 && round >= E.launchStartRound) {
+            const share = E.launchShares[Math.min(round - E.launchStartRound, E.launchShares.length - 1)];
+            const n = Math.min(g.bay.length, Math.max(0, Math.ceil(share * g.n0) - g.rel));
+            if (n > 0) { for (const s of g.bay.splice(0, n)) g.list.push(s); g.rel += n; }
+        }
+    }
 }
 
 // Anteil der zerstoerten Kriegsschiffe (nach HP-Wert gewichtet, 0..1). Ohne Kriegsschiffe: 1.
 function v2DestroyedShare(side) {
     if (side.warHp0 <= 0) return 1;
     let left = 0;
-    for (const g of side.groups) if (g.kind === 'war') left += g.list.length * g.hp0;
+    for (const g of side.groups) if (g.kind === 'war') left += v2Cnt(g) * g.hp0;
     return Math.max(0, Math.min(1, 1 - left / side.warHp0));
 }
 
@@ -10473,7 +10518,7 @@ function v2RulesOf(rules) {
 // Ein Schwarm aus vielen kleinen Schiffen faellt damit nicht still und leise ganz weg, bevor der Deckel greift.
 function v2LossShare(side) {
     let n0 = 0, left = 0;
-    for (const g of side.groups) if (g.kind === 'war') { n0 += g.n0; left += g.list.length; }
+    for (const g of side.groups) if (g.kind === 'war') { n0 += g.n0; left += v2Cnt(g); }
     const count = n0 > 0 ? 1 - left / n0 : 1;
     return Math.max(count, v2DestroyedShare(side));
 }
@@ -10481,16 +10526,16 @@ function v2LossShare(side) {
 // Kampfwert einer Seite gegen die andere: HP x wirksamer Schaden pro Runde (Schutz des Gegners eingerechnet)
 function v2Power(side, other) {
     let hp = 0;
-    for (const g of side.groups) if (g.active) for (const s of g.list) hp += s.hp;
-    const d = v2FirePower(side);
+    for (const g of side.groups) if (g.active) { for (const s of g.list) hp += s.hp; for (const s of g.bay) hp += s.hp; }
+    const d = v2FirePower(side, true);
     let eff = 0;
     for (let k = 0; k < 3; k++) {
         if (d[k] <= 0) continue;
         let n = 0, f = 0;
         for (const g of other.groups) {
-            if (!g.active || g.list.length === 0) continue;
-            n += g.list.length;
-            f += g.list.length / (1 + g.s[k] / COMBAT_V2.hardness);
+            if (!g.active || v2Cnt(g) === 0) continue;
+            n += v2Cnt(g);
+            f += v2Cnt(g) / (1 + g.s[k] / COMBAT_V2.hardness);
         }
         eff += d[k] * (n > 0 ? f / n : 1);
     }
@@ -10608,11 +10653,33 @@ function v2Shuffle(arr, rng) {
     }
 }
 
-function v2FirePower(side) {
+// Salvendeckel (COMBAT_V2.roundLossCap): ist die erwartete Wirkung einer Salve groesser als dieser Anteil der Start-HP des Gegners, wird die Feuerkraft gleichmaessig gekuerzt
+function v2CapFire(d, target) {
+    const cap = COMBAT_V2.roundLossCap;
+    if (!(cap > 0) || !(target.hpStart > 0)) return d;
+    let eff = 0;
+    for (let k = 0; k < 3; k++) {
+        if (d[k] <= 0) continue;
+        let n = 0, f = 0;
+        for (const g of target.groups) {
+            if (!g.active || g.list.length === 0) continue;
+            n += g.list.length;
+            f += g.list.length / (1 + g.s[k] / COMBAT_V2.hardness);
+        }
+        eff += d[k] * (n > 0 ? f / n : 1);
+    }
+    const budget = cap * target.hpStart;
+    if (eff <= budget) return d;
+    const q = budget / eff;
+    return [d[0] * q, d[1] * q, d[2] * q];
+}
+
+function v2FirePower(side, potential) {   // potential = Gesamtstaerke fuer Kampfregeln (inkl. Hangar, ohne Feuerpause)
     const d = [0, 0, 0];
     for (const g of side.groups) {
-        if (!g.active) continue;
-        for (let k = 0; k < 3; k++) d[k] += g.w[k] * g.list.length;
+        if (!g.active || (g.holdFire && !potential)) continue;
+        const cnt = potential ? v2Cnt(g) : g.list.length;
+        for (let k = 0; k < 3; k++) d[k] += g.w[k] * cnt;
     }
     return d;
 }
@@ -10686,7 +10753,8 @@ function v2SideState(side, log) {
     const groups = side.groups.map(g => {
         let wounded = 0;
         for (const s of g.list) { hp += s.hp; if (s.hp < g.hp0 - 1e-4) wounded++; }
-        return { id: g.id, start: g.n0, alive: g.list.length, wounded };
+        for (const s of g.bay) { hp += s.hp; if (s.hp < g.hp0 - 1e-4) wounded++; }
+        return { id: g.id, start: g.n0, alive: v2Cnt(g), wounded, bay: g.bay.length };
     });
     return { groups, hp: v2Round1(hp), fired: v2ActionsForReport(log) };
 }
@@ -10716,6 +10784,7 @@ function runCombatV2(input) {
     const defMix = v2MixBonus(defParts ? defParts[0].warships : defSpec.warships);   // Bonus der Anzeige: der erste Teilnehmer (Planetenbesitzer)
     const att = v2BuildSide(attSpec, true, attMix);
     const def = defParts ? v2BuildSideParts(defParts, false) : v2BuildSide(defSpec, false, defMix);
+    if (!attSpec.hpCarry && !input.noEntry) v2EntrySetup(att);   // Folgegefecht (hpCarry) = Flotte steht schon im Gefecht
     const retreatPct = Math.min(100, v2Num(attSpec.retreatLossPercent, 100));
 
     // Zivile treten sofort ein, wenn die Seite gar keine Kriegsschiffe hat
@@ -10744,10 +10813,13 @@ function runCombatV2(input) {
     if (!retreated && !capitulated && v2Alive(att) > 0 && v2Alive(def) > 0) {
         for (let r = 1; r <= maxRounds; r++) {
             const logA = {}, logD = {};
-            const dAtt = v2FirePower(att);
-            const dDef = v2FirePower(def);
-            v2Attack(dAtt, def, r, logA, rng);
-            v2Attack(dDef, att, r, logD, rng);
+            v2EntryStep(att, r);   // gestaffelter Anflug des Angreifers (COMBAT_V2.entry)
+            const dAtt = v2CapFire(v2FirePower(att), def);
+            const dDef = v2CapFire(v2FirePower(def), att);
+            v2Attack(dAtt, def, att.fired ? 2 : 1, logA, rng);   // 1 = Eroeffnungssalve (erste eigene Salve der Seite)
+            v2Attack(dDef, att, def.fired ? 2 : 1, logD, rng);
+            if (dAtt[0] + dAtt[1] + dAtt[2] > 0) att.fired = true;
+            if (dDef[0] + dDef[1] + dDef[2] > 0) def.fired = true;
 
             const events = [];
             const aAlive = v2Alive(att), dAlive = v2Alive(def);
@@ -10808,8 +10880,8 @@ function runCombatV2(input) {
         const war = Array.from({ length: 10 }, (_, i) => Math.max(0, Math.floor(Number((spec.warships || [])[i]) || 0)));
         const civ = Array.from({ length: 6 }, (_, i) => Math.max(0, Math.floor(Number((spec.ships || [])[i]) || 0)));
         for (const g of side.groups) {
-            if (g.kind === 'war') war[g.idx] = g.list.length;
-            else civ[g.idx] = g.list.length;
+            if (g.kind === 'war') war[g.idx] = v2Cnt(g);
+            else civ[g.idx] = v2Cnt(g);
         }
         return { warships: war, ships: civ };
     };
@@ -10822,7 +10894,7 @@ function runCombatV2(input) {
             const civ = Array.from({ length: 6 }, (_, i) => Math.max(0, Math.floor(Number((p.ships || [])[i]) || 0)));
             for (const g of def.groups) {
                 if (g.part !== idx) continue;
-                if (g.kind === 'war') war[g.idx] = g.list.length; else civ[g.idx] = g.list.length;
+                if (g.kind === 'war') war[g.idx] = v2Cnt(g); else civ[g.idx] = v2Cnt(g);
             }
             return { warships: war, ships: civ, bonusPercent: v2Round1(v2MixBonus(p.warships) * 100) };
         });
@@ -10835,7 +10907,7 @@ function runCombatV2(input) {
         startState,
         attackerHp: (() => {      // Restlebenspunkte je Ueberlebendem (fuer ein Folgegefecht, siehe hpCarry)
             const out = {};
-            for (const g of att.groups) out[(g.kind === 'war' ? 'w' : 'c') + g.idx] = g.list.map(s => Math.round(s.hp * 1000) / 1000);
+            for (const g of att.groups) out[(g.kind === 'war' ? 'w' : 'c') + g.idx] = g.list.concat(g.bay).map(s => Math.round(s.hp * 1000) / 1000);
             return out;
         })(),
         attacker: survivors(attSpec, att),
@@ -16227,7 +16299,7 @@ function npcStageForStrength(points) {
 async function npcSectorStrength(sector) {
     const r = await pool.query(
         `SELECT MAX(h.total_points)::int AS points FROM planet_registry r JOIN commander_highscore h ON h.commander_id = r.owner_commander_id
-         WHERE r.galaxy_id = 1 AND r.sector_id = $1 AND r.kind = 'player' GROUP BY r.owner_commander_id`, [sector]);
+         WHERE r.galaxy_id = 1 AND r.sector_id = $1 AND r.kind = 'player' AND r.owner_commander_id <> ALL($2::int[]) GROUP BY r.owner_commander_id`, [sector, ADMIN_COMMANDER_IDS]);   // 05.12.2026: Admin-Konto (legaler Cheater) zaehlt nicht mit
     const pts = r.rows.map(x => Number(x.points) || 0).sort((a, b) => b - a).slice(0, Math.max(1, NPC_RULES.strengthTopN || 5));
     return pts.length > 0 ? Math.round(pts.reduce((a, b) => a + b, 0) / pts.length) : 0;
 }
@@ -16335,6 +16407,7 @@ function npcHeatNow(base, now) {
 
 // Aktueller Zustand eines Stuetzpunkts (rein rechnerisch, ohne Datenbank)
 function npcBaseState(base, clan, clanStageIdx, now) {
+    if (npcIsSpecial(base)) return npcSpecialState(base, clanStageIdx);     // NEU 05.12.2026 (§70): Streuner/Lager/Boss haben eine feste Flotte
     const outpost = base.origin === 'takeover';
     const stageIdx = npcBaseStage(base, clanStageIdx);                 // Einsteiger-/Aussenposten bleiben niedriger (NEU 23.10.2026)
     const target = npcShipsFor(clan, stageIdx, outpost, npcBaseJitter(base));
@@ -16548,6 +16621,9 @@ async function npcPrepareDefense(coord, attackerCommanderId, now) {
     const ownerId = npcOwnerId(base.sector_id);
     return {
         coord, clan, stageIdx, base, state: st, lootFactor, raidsToday: n,
+        special: npcIsSpecial(base) ? base.origin : '',                                                                                                   // NEU 05.12.2026 (§70)
+        hpMul: base.origin === 'boss' ? NPC_ROAM.boss.hpMul : 0,
+        crateFactor: base.origin === 'boss' ? NPC_ROAM.boss.crateChance : (base.origin === 'camp' ? NPC_ROAM.camp.crateChance : (base.origin === 'wanderer' ? NPC_ROAM.wanderer.crateChance : 1)),
         ownerInfo: { ownerCommanderId: ownerId, ownerName: clan.name, planetName: base.name || '', pfid: null, hqLevel: 0 },
         planet: { warships: st.ships.slice(), ships: [0, 0, 0, 0, 0, 0], buildings: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], ressources: st.stock.slice(), terraformUntilUtc: null },
         commander: { commanderId: ownerId, visibleName: clan.name, weapon01: research.w, weapon02: research.w, weapon03: research.w,
@@ -16559,6 +16635,7 @@ async function npcPrepareDefense(coord, attackerCommanderId, now) {
 // Schreibt Verluste und Beute zurueck (als Differenz zum aktuellen Stand - gleichzeitige Angriffe ueberschreiben sich nicht) und protokolliert den Angriff.
 async function npcFinalizeCombat(ctx, afterWarships, looted, attackerWins, attackerCommanderId, now) {
     const client = await pool.connect();
+    let specialDown = false;     // NEU 05.12.2026 (§70): ein Streuner/Lager/Boss ist gefallen -> nach dem Schreiben entfernen
     try {
         await client.query('BEGIN');
         const cur = (await client.query('SELECT * FROM npc_bases WHERE coord = $1 FOR UPDATE', [ctx.coord])).rows[0];
@@ -16573,6 +16650,7 @@ async function npcFinalizeCombat(ctx, afterWarships, looted, attackerWins, attac
             await client.query(
                 `UPDATE npc_bases SET ships = $2, stock = $3, last_update = $4, last_fight = $4, raids = raids + 1, defeats = defeats + $5, heat = $6 WHERE coord = $1`,
                 [ctx.coord, JSON.stringify(ships), JSON.stringify(stock), now, attackerWins ? 1 : 0, heat]);
+            if (npcIsSpecial(cur) && ships.slice(0, 10).every(n => !(n > 0))) specialDown = true;
         }
         const total = looted.reduce((a, b) => a + (b || 0), 0);
         let kills = 0;
@@ -16586,6 +16664,10 @@ async function npcFinalizeCombat(ctx, afterWarships, looted, attackerWins, attac
         throw e;
     } finally {
         client.release();
+    }
+    if (specialDown) {
+        try { await npcRoamEnd(ctx.coord, 'defeated', attackerCommanderId, now); }
+        catch (e) { console.error('[Piraten-Spezial] Entfernen nach Sieg fehlgeschlagen:', e.message); }
     }
 }
 
@@ -16613,7 +16695,8 @@ function npcBaseView(base, clan, stageIdx, now, lootFactor) {
         ships: st.ships.slice(0, 4), power: st.power, danger: st.danger, starter: st.tier === 'a' || st.tier === 'b',
         stock: st.stock, cap: st.cap,
         lootable: st.stock.map((s, i) => (i >= 1 && i <= 3) ? Math.floor(s * LOOT_MAX_SHARE * f) : 0),
-        lootFactor: f, raids: base.raids, defeats: base.defeats
+        lootFactor: f, raids: base.raids, defeats: base.defeats,
+        special: npcIsSpecial(base) ? base.origin : '', expiresAt: base.expires_at ? new Date(base.expires_at).toISOString() : ''   // NEU 05.12.2026 (§70)
     };
 }
 
@@ -16623,7 +16706,9 @@ async function npcClanProfile(sector, now, viewerCommanderId) {
     const clanRow = await npcEnsureClanRow(sector, now);
     const clan = npcClanDef(sector);
     const info = npcStageInfo(clanRow, now);
-    const bases = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1 ORDER BY origin, system_id, planet_number', [sector])).rows;
+    const baseRows = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1 ORDER BY origin, system_id, planet_number', [sector])).rows;
+    const bases = baseRows.filter(b => !npcIsSpecial(b));                                   // NEU 05.12.2026 (§70): Streuner/Lager/Boss zaehlen nicht zu Posten und Gefahr
+    const roamers = baseRows.filter(b => npcIsSpecial(b)).map(b => npcBaseView(b, clan, info.stage, now, 1));
     const views = [];
     for (const b of bases) {
         let f = 1;
@@ -16653,7 +16738,7 @@ async function npcClanProfile(sector, now, viewerCommanderId) {
         totalPower, maxPower, takeovers: clanRow.takeovers,
         raidsTotal: raids.total, raidsWon: raids.won, raids24h: raids.day,
         stages: NPC_STAGES.map(s => ({ name: s.name, days: 0, points: s.points })),
-        bases: views,
+        bases: views, roamers,
         chronicle: events.map(e => ({ kind: e.kind, text: e.text, at: new Date(e.created_at).toISOString() }))
     };
 }
@@ -16667,7 +16752,7 @@ app.get('/npc/clans', async (req, res) => {
             const cr = await npcEnsureClanRow(sec.id, now);
             const clan = npcClanDef(sec.id);
             const info = npcStageInfo(cr, now);
-            const bases = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1', [sec.id])).rows;
+            const bases = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1', [sec.id])).rows.filter(b => !npcIsSpecial(b));   // 05.12.2026 (§70): ohne Streuner/Lager/Boss
             let maxPower = 0;
             for (const b of bases) maxPower = Math.max(maxPower, npcBaseState(b, clan, info.stage, now).power);
             out.push({ sector: sec.id, ownerId: npcOwnerId(sec.id), name: clan.name, color: clan.color, stage: info.stage, stageName: info.stageName,
@@ -16729,7 +16814,8 @@ async function buildNpcAdminReport(rawQuery) {
     const now = new Date();
     const help = 'PIRATEN-Admin:\n  #npc                        alle Clans (Stufe, Stuetzpunkte, Kampfkraft, Uebernahmen)\n  #npc <Sektor>               Stuetzpunkte eines Clans\n' +
         '  #npc stage <Sektor> <0-' + (NPC_STAGES.length - 1) + '>   Entwicklungsstufe setzen (Gruendungsdatum wird passend verschoben)\n  #npc heal                   Stuetzpunkt-Netz aller offenen Sektoren nachtragen\n' +
-        '  #npc reset <Koordinate>     Stuetzpunkt voll auffuellen (Flotte + halbes Lager)\n  #npc takeover <Sektor>      Uebernahme sofort erzwingen (Test)';
+        '  #npc reset <Koordinate>     Stuetzpunkt voll auffuellen (Flotte + halbes Lager)\n  #npc takeover <Sektor>      Uebernahme sofort erzwingen (Test)\n' +
+        '  #npc zaehlung [Tage]        Streuner/Lager/Boss: erschienen / besiegt / weitergezogen je Sektor und System\n  #npc spezial <Sektor>       Streuner, Lager und Boss eines Sektors mit Koordinate und Flotte\n  #npc spawn                  Streuner/Lager/Boss-Tick sofort ausfuehren (Test)';
     try {
         if (tokens.length === 0) {
             const clans = (await pool.query('SELECT * FROM npc_clans ORDER BY sector_id')).rows;
@@ -16738,7 +16824,7 @@ async function buildNpcAdminReport(rawQuery) {
             for (const cr of clans) {
                 const clan = npcClanDef(cr.sector_id);
                 const info = npcStageInfo(cr, now);
-                const bases = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1', [cr.sector_id])).rows;
+                const bases = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1', [cr.sector_id])).rows.filter(b => !npcIsSpecial(b));   // 05.12.2026 (§70)
                 let power = 0;
                 for (const b of bases) power += npcBaseState(b, clan, info.stage, now).power;
                 lines.push(`  Sektor ${cr.sector_id}  ${clan.name}: Stufe ${info.stage} (${info.stageName}), Tag ${info.elapsedDays}, ${bases.length} Stuetzpunkte, Kampfkraft gesamt ${power}, Uebernahmen ${cr.takeovers}`);
@@ -16746,6 +16832,20 @@ async function buildNpcAdminReport(rawQuery) {
             return lines.join('\n') + '\n\n' + help;
         }
         const cmd = tokens[0].toLowerCase();
+        if (cmd === 'zaehlung') return await npcRoamReport(tokens[1]);
+        if (cmd === 'spawn') { const n = await npcRoamTick(null); return `Streuner/Lager/Boss-Tick ausgefuehrt: ${n} neu erschienen.`; }
+        if (cmd === 'spezial') {
+            const sector = parseInt(tokens[1], 10);
+            if (!Number.isInteger(sector)) return 'Verwendung: #npc spezial <Sektor>';
+            const rows = (await pool.query('SELECT * FROM npc_bases WHERE sector_id = $1 ORDER BY origin, system_id, planet_number', [sector])).rows.filter(b => npcIsSpecial(b));
+            if (rows.length === 0) return 'In Sektor ' + sector + ' gibt es gerade keine Streuner, Lager oder Boss.';
+            const lines = [`SPEZIAL-ZIELE Sektor ${sector} (${rows.length})`];
+            for (const b of rows) {
+                const st = npcSpecialState(b, 0);
+                lines.push(`  ${b.coord}  ${b.name} [${b.origin}]: Schiffe ${st.ships.slice(0, 4).join('/')}, Kampfkraft ${st.power}${b.expires_at ? ', bis ' + new Date(b.expires_at).toISOString() : ''}, Angriffe ${b.raids}`);
+            }
+            return lines.join('\n');
+        }
         if (cmd === 'heal') {
             npcEnsuredSectors.clear();
             await npcEnsureAll();
@@ -16796,6 +16896,344 @@ async function buildNpcAdminReport(rawQuery) {
 
 // Start: Stuetzpunkt-Netz aller offenen Sektoren anlegen (mit Verzoegerung, bis Datenbank + Galaxie-Struktur bereit sind)
 setTimeout(() => { npcEnsureAll().catch(e => console.error('[Piraten] Start:', e.message)); }, 20000);
+
+// #####################################################################
+// §70  PIRATEN-STREUNER, -LAGER UND -BOSS — NEU 05.12.2026 (Altan: "auch kleine Spieler sollen Piraten jagen koennen")
+//      Zusaetzlich zu den festen Stuetzpunkten (§36) gibt es drei SPEZIAL-Ziele. Sie liegen in derselben Tabelle npc_bases (origin 'wanderer' | 'camp' | 'boss')
+//      und im Planeten-Register (kind 'pirate') auf einem FREIEN Planeten; der Kampf laeuft ueber denselben Weg wie bei den Stuetzpunkten (npcPrepareDefense).
+//      - STREUNER (wanderer): 2-4 Warship01 (selten 1 Warship02), 24-48 h an einem Platz, dann zieht er weiter. Jedes Sonnensystem hat 1-2. Wird einer besiegt,
+//        entsteht nach 10-30 Minuten im selben System ein neuer an einem ANDEREN freien Planeten.
+//      - LAGER (camp): sehr kleine Verteidigung, etwa alle 2-3 Sonnensysteme eines Sektors, bleibt bis zur Niederlage, entsteht kurz darauf (5-20 Min.) anderswo neu.
+//        Faellt der Platz nicht (keine freien Planeten), wird nichts erzwungen (Altan entscheidet spaeter, wie es weitergeht).
+//      - BOSS (boss): einmal am Tag je Sektor, 10:00 bis 02:00 deutscher Zeit, an einem freien Planeten, eigener Name je Clan. Seine Verluste bleiben (kein Nachfuellen):
+//        mehrere Spieler koennen nacheinander oder gleichzeitig angreifen und ihn gemeinsam niederringen. Ueberdurchschnittlich viele HP (hpFactor). Faellt er: grosses
+//        Wrackfeld am Ort (wreck_fields, 7 Tage). Entkommt er, erscheint er am naechsten Tag in einem anderen System des Sektors.
+//      Zaehlung: Tabelle npc_roam_log (je Erscheinen eine Zeile: Ort, Zeitraum, Ende "defeated"/"expired", Besieger) - Auswertung im Admin "#npc zaehlung".
+//      Der Admin-Account zaehlt nirgends in die Piraten-Staerke (npcSectorStrength) und steht nicht in den Ranglisten.
+//      Zahlen: NPC_ROAM unten. Spezial-Ziele zaehlen NICHT zu "Posten"-Anzahl und Gefahr des Clans (die Zahlen im Clan-Profil bleiben die der festen Posten).
+// #####################################################################
+
+const NPC_ROAM = {
+    planetsMax: 10,                   // Planeten 1-10 (Altan)
+    preferredPlanets: [1, 2, 3, 10],  // zuerst diese (keine Startplaneten 4-9), die Startplaneten nur, wenn nichts anderes frei ist
+    maxSpawnsPerTick: 60,
+    wanderer: { min: 1, max: 2, lifeMinHours: 24, lifeMaxHours: 48, respawnMinMinutes: 10, respawnMaxMinutes: 30, crateChance: 0.3, stock: [0, 150, 300, 90, 0] },
+    camp:     { systemsPer: 2.5, respawnMinMinutes: 5, respawnMaxMinutes: 20, crateChance: 0.6, stock: [0, 600, 1200, 360, 0] },
+    boss:     { startHour: 10, endHour: 2, hpMul: 1.25, crateChance: 1, stageBonus: 2, shipFactor: 1.5, wreckShare: 0.75, stock: [0, 30000, 60000, 18000, 0] }
+};
+const NPC_SPECIAL_ORIGINS = ['wanderer', 'camp', 'boss'];
+function npcIsSpecial(base) { return !!base && NPC_SPECIAL_ORIGINS.indexOf(base.origin) >= 0; }
+
+// Boss-Namen je Clan (Sektor 1-6) und fuer alle weiteren Sektoren; der Name des Tages richtet sich nach dem Datum (Reihum)
+const NPC_BOSS_NAMES = {
+    1: ['Altmetall-Gorm', 'Rostkaiser Brakk', 'Schrottkönigin Ysa'],
+    2: ['Blitzkapitän Zeph', 'Donnerfalke Raya', 'Funkenfürst Orlan'],
+    3: ['Nebelfürst Fenrir', 'Grauwolf Ruun', 'Nebelmutter Sigra'],
+    4: ['Eisenvater Dorm', 'Panzerhäuptling Kolgrim', 'Stahlbrecherin Hedda'],
+    5: ['Frostadmiral Kjell', 'Eiskönigin Skadi', 'Kältefürst Vorn'],
+    6: ['Schwarmmutter Xhalra', 'Der Leerenhunger', 'Nullkönig Vael']
+};
+const NPC_BOSS_NAMES_GENERIC = ['Freibeuterkönig Malakh', 'Seeschlange Rhuna', 'Blutkapitän Dravik', 'Sternenräuber Tolm'];
+function npcBossName(sector, cycleKey) {
+    const list = NPC_BOSS_NAMES[sector] || NPC_BOSS_NAMES_GENERIC;
+    let h = 0;
+    for (const ch of String(cycleKey)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    return list[h % list.length];
+}
+
+// Zufallsbereich [a, b] (ganze Zahlen, beide inklusive); rnd = Zufallsquelle 0..1 (Tests)
+function npcRoamInt(rnd, a, b) { return a + Math.floor(rnd() * (b - a + 1)); }
+
+function npcWandererShips(clanStage, rnd) {
+    const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    s[0] = npcRoamInt(rnd, 2, 4) + (clanStage >= 3 ? 1 : 0) + (clanStage >= 5 ? 1 : 0);
+    if (rnd() < (clanStage >= 4 ? 0.3 : 0.15)) s[1] = 1;
+    return s;
+}
+function npcCampShips(clanStage, rnd) {
+    const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    s[0] = npcRoamInt(rnd, 4, 8);
+    s[1] = npcRoamInt(rnd, 0, 2) + Math.floor(clanStage / 3);
+    return s;
+}
+function npcBossStage(clanStage) { return Math.max(0, Math.min(NPC_STAGES.length - 1, (Number(clanStage) || 0) + NPC_ROAM.boss.stageBonus)); }
+function npcBossShips(clan, clanStage) {
+    const base = npcShipsFor(clan, npcBossStage(clanStage), false, 1);
+    const out = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < 4; i++) out[i] = Math.max(0, Math.round(base[i] * NPC_ROAM.boss.shipFactor));
+    out[3] += 1;                                           // mindestens ein Schlachtschiff mehr: der Boss soll auffallen
+    return out;
+}
+
+// Zustand eines Spezial-Ziels: feste Flotte, kein Nachfuellen, kein Ertrag (das Lager ist der Beute-Vorrat beim Erscheinen)
+function npcSpecialState(base, clanStageIdx) {
+    const stored = Array.isArray(base.ships) ? base.ships : [];
+    const ships = new Array(10).fill(0);
+    for (let i = 0; i < 4; i++) ships[i] = Math.max(0, Math.floor(Number(stored[i]) || 0));
+    const sst = Array.isArray(base.stock) ? base.stock : [];
+    const stock = [0, 0, 0, 0, 0];
+    for (let i = 0; i < 5; i++) stock[i] = Math.max(0, Math.floor(Number(sst[i]) || 0));
+    const cs = Math.max(0, Math.min(NPC_STAGES.length - 1, Number(clanStageIdx) || 0));
+    const stageIdx = base.origin === 'boss' ? npcBossStage(cs) : (base.origin === 'camp' ? Math.min(cs, 2) : 0);
+    const power = npcPowerOf(ships);
+    return { ships, target: ships.slice(0, 4), rates: [0, 0, 0, 0, 0], stock, cap: stock.slice(), power, danger: npcDangerOf(power), outpost: false, stageIdx, tier: 'special' };
+}
+
+// Berliner Zeit als Zahlen (Stunde 0-23) und Tagesschluessel
+function npcBerlinNumbers(now) {
+    const p = getBerlinParts(now);
+    return { hour: parseInt(p.hour, 10) % 24, key: `${p.year}-${p.month}-${p.day}`, y: parseInt(p.year, 10), m: parseInt(p.month, 10), d: parseInt(p.day, 10) };
+}
+// Boss-Zyklus: von 10:00 bis 02:00 des Folgetags; Schluessel = Datum des Starttags. null = ausserhalb (02:00-10:00)
+function npcBossCycle(now) {
+    const b = npcBerlinNumbers(now);
+    if (b.hour >= NPC_ROAM.boss.startHour) return b.key;
+    if (b.hour < NPC_ROAM.boss.endHour) {
+        const prev = new Date(Date.UTC(b.y, b.m - 1, b.d) - 86400000);
+        return `${prev.getUTCFullYear()}-${String(prev.getUTCMonth() + 1).padStart(2, '0')}-${String(prev.getUTCDate()).padStart(2, '0')}`;
+    }
+    return null;
+}
+// Ende des laufenden Zyklus: der naechste Zeitpunkt 02:00 deutscher Zeit (auf die volle Stunde abgerundet)
+function npcBossEndsAt(now) {
+    for (let i = 1; i <= 24 * 6; i++) {
+        const t = new Date(now.getTime() + i * 600000);
+        if (npcBerlinNumbers(t).hour === NPC_ROAM.boss.endHour) {
+            const p = getBerlinParts(t);
+            return new Date(t.getTime() - ((parseInt(p.minute, 10) || 0) * 60 + (parseInt(p.second, 10) || 0)) * 1000);
+        }
+    }
+    return new Date(now.getTime() + 16 * 3600000);
+}
+
+// Belegte Planetennummern eines Sektors je System
+async function npcRoamTaken(sector) {
+    const r = await pool.query('SELECT system_id, planet_number FROM planet_registry WHERE galaxy_id = 1 AND sector_id = $1', [sector]);
+    const map = new Map();
+    for (const row of r.rows) { if (!map.has(row.system_id)) map.set(row.system_id, new Set()); map.get(row.system_id).add(row.planet_number); }
+    return map;
+}
+// Waehlt einen freien Planeten im System (bevorzugt 1-3 und 10, dann 4-9); avoid = Nummern, die vermieden werden (z. B. der Platz des Vorgaengers). null = keiner frei.
+function npcRoamPickPlanet(sector, system, takenSet, rnd, avoid) {
+    const count = Math.min(NPC_ROAM.planetsMax, galaxyPlanetCount(1, sector, system));
+    const free = n => n >= 1 && n <= count && !(takenSet && takenSet.has(n)) && !(avoid && avoid.has(n));
+    const pref = NPC_ROAM.preferredPlanets.filter(free);
+    if (pref.length > 0) return pref[Math.floor(rnd() * pref.length)];
+    const rest = [];
+    for (let n = 1; n <= count; n++) if (free(n) && NPC_ROAM.preferredPlanets.indexOf(n) < 0) rest.push(n);
+    return rest.length > 0 ? rest[Math.floor(rnd() * rest.length)] : null;
+}
+
+// Legt ein Spezial-Ziel an (Register + Zeile + Protokoll in EINER Transaktion). Gibt die Koordinate zurueck oder null (Planet inzwischen belegt).
+async function npcRoamInsert(spec, now) {
+    const coord = `1:${spec.sector}:${spec.system}:${spec.planet}`;
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const ins = await client.query(
+            `INSERT INTO planet_registry (coord, galaxy_id, sector_id, system_id, planet_number, owner_commander_id, kind, owner_name, planet_name)
+             VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (coord) DO NOTHING RETURNING coord`,
+            [coord, spec.sector, spec.system, spec.planet, npcOwnerId(spec.sector), NPC_REGISTRY_KIND, spec.clanName, spec.name]);
+        if (ins.rows.length === 0) { await client.query('ROLLBACK'); return null; }
+        await client.query(
+            `INSERT INTO npc_bases (coord, sector_id, system_id, planet_number, origin, name, founded_at, ships, stock, last_update, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $7, $10) ON CONFLICT (coord) DO NOTHING`,
+            [coord, spec.sector, spec.system, spec.planet, spec.kind, spec.name, now, JSON.stringify(spec.ships), JSON.stringify(spec.stock), spec.expiresAt || null]);
+        await client.query(
+            `INSERT INTO npc_roam_log (kind, coord, sector_id, system_id, planet_number, name, cycle, ships, spawned_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            [spec.kind, coord, spec.sector, spec.system, spec.planet, spec.name, spec.cycle || '', JSON.stringify(spec.ships), now, spec.expiresAt || null]);
+        await client.query('COMMIT');
+        return coord;
+    } catch (e) {
+        try { await client.query('ROLLBACK'); } catch (e2) { /* Verbindung weg */ }
+        throw e;
+    } finally { client.release(); }
+}
+
+// Beendet ein Spezial-Ziel: besiegt ('defeated') oder abgelaufen/weitergezogen ('expired'). Der Planet wird frei (Register + planet_freed), das Protokoll wird abgeschlossen.
+// Beim Boss-Sieg entsteht ein grosses Wrackfeld. Gibt { origin, name, sector, killerCount } oder null (gibt es nicht / schon beendet).
+async function npcRoamEnd(coord, reason, killerId, now) {
+    const client = await pool.connect();
+    let base = null;
+    try {
+        await client.query('BEGIN');
+        const cur = await client.query('SELECT * FROM npc_bases WHERE coord = $1 FOR UPDATE', [coord]);
+        base = cur.rows[0] || null;
+        if (!base || !npcIsSpecial(base)) { await client.query('ROLLBACK'); return null; }
+        await client.query('DELETE FROM npc_bases WHERE coord = $1', [coord]);
+        await client.query("DELETE FROM planet_registry WHERE coord = $1 AND kind = 'pirate'", [coord]);
+        await client.query('INSERT INTO planet_freed (coord) VALUES ($1)', [coord]);
+        await client.query(
+            `UPDATE npc_roam_log SET ended_at = $2, end_reason = $3, killer_commander_id = $4
+             WHERE id = (SELECT id FROM npc_roam_log WHERE coord = $1 AND ended_at IS NULL ORDER BY id DESC LIMIT 1)`,
+            [coord, now, reason, killerId ? Number(killerId) : null]);
+        await client.query('COMMIT');
+    } catch (e) {
+        try { await client.query('ROLLBACK'); } catch (e2) { /* Verbindung weg */ }
+        throw e;
+    } finally { client.release(); }
+
+    const clan = npcClanDef(base.sector_id);
+    try {
+        if (base.origin === 'boss') {
+            if (reason === 'defeated') {
+                const first = (await pool.query("SELECT ships FROM npc_roam_log WHERE coord = $1 AND kind = 'boss' ORDER BY id DESC LIMIT 1", [coord])).rows[0];
+                const start = first && Array.isArray(first.ships) ? first.ships : [];
+                const parts = [0, 0, 0, 0, 0];
+                for (let i = 0; i < 4; i++) parts[i] = Math.max(0, Math.round((Number(start[i]) || 0) * NPC_ROAM.boss.wreckShare));
+                parts[4] = Math.max(0, Math.round(wreckSum(parts) * 0.2));    // dazu ein Teil "Unbekannt"
+                let fieldText = ' (Wrackfelder sind gerade nicht eingeschaltet)';
+                if (wreckEnabled() && wreckSum(parts) > 0) { await wreckFieldAdd(coord, parts, now); fieldText = ` Trümmerfeld bei ${coord}: ${wreckText(parts)}.`; }
+                await npcLogEvent(base.sector_id, 'boss', `${base.name} (${clan.name}) wurde besiegt!${fieldText}`);
+            } else await npcLogEvent(base.sector_id, 'boss', `${base.name} (${clan.name}) ist entkommen und zieht in ein anderes System.`);
+        }
+    } catch (e) { console.error('[Piraten-Spezial] Nachbereitung:', e.message); }
+    return { origin: base.origin, name: base.name, sector: base.sector_id };
+}
+
+// ---- Server-Tick: Streuner, Lager, Boss ----
+async function npcRoamTick(log, nowArg, rndArg) {
+    const now = nowArg || new Date();
+    const rnd = rndArg || Math.random;
+    let spawns = 0;
+    const note = t => { if (log) log.push(t); };
+    // 1. Abgelaufene beenden (Streuner nach 24-48 h, Boss nach 02:00)
+    const exp = await pool.query("SELECT coord, origin FROM npc_bases WHERE origin IN ('wanderer', 'boss') AND expires_at IS NOT NULL AND expires_at < $1", [now]);
+    for (const row of exp.rows) {
+        try { const r = await npcRoamEnd(row.coord, 'expired', null, now); if (r) note(`Piraten: ${r.origin} ${row.coord} zieht weiter`); }
+        catch (e) { console.error('[Piraten-Spezial] Ablauf:', e.message); }
+    }
+    // 2. Je offenem Sektor auffuellen
+    for (const sec of galaxyOpenSectorList()) {
+        if (spawns >= NPC_ROAM.maxSpawnsPerTick) break;
+        const systems = galaxySystemsIn(sec.id);
+        if (systems <= 0) continue;
+        const clanRow = await npcEnsureClanRow(sec.id, now);
+        const clan = npcClanDef(sec.id);
+        const clanStage = npcClanStage(clanRow);
+        const taken = await npcRoamTaken(sec.id);
+        const active = (await pool.query("SELECT system_id, origin FROM npc_bases WHERE sector_id = $1 AND origin IN ('wanderer', 'camp', 'boss')", [sec.id])).rows;
+        const lastEnd = (await pool.query(
+            "SELECT kind, system_id, MAX(ended_at) AS t FROM npc_roam_log WHERE sector_id = $1 AND kind IN ('wanderer', 'camp') AND ended_at IS NOT NULL AND end_reason = 'defeated' GROUP BY kind, system_id", [sec.id])).rows;   // nur Niederlagen loesen die Pause aus; wer weiterzieht, wird sofort ersetzt
+        const everSystem = new Set((await pool.query("SELECT DISTINCT system_id FROM npc_roam_log WHERE sector_id = $1 AND kind = 'wanderer'", [sec.id])).rows.map(r => r.system_id));
+        const endedAt = (kind, sys) => { const r = lastEnd.find(x => x.kind === kind && (sys === undefined || x.system_id === sys)); return r && r.t ? new Date(r.t).getTime() : 0; };
+
+        // Streuner: 1-2 je System (Ziel stabil aus den Koordinaten)
+        for (let sys = 1; sys <= systems && spawns < NPC_ROAM.maxSpawnsPerTick; sys++) {
+            const W = NPC_ROAM.wanderer;
+            const target = W.min + (galaxyHash(1, sec.id, sys, 7301) % (W.max - W.min + 1));
+            let have = active.filter(a => a.origin === 'wanderer' && a.system_id === sys).length;
+            while (have < target && spawns < NPC_ROAM.maxSpawnsPerTick) {
+                const delayMin = npcRoamInt(rnd, W.respawnMinMinutes, W.respawnMaxMinutes);
+                const last = endedAt('wanderer', sys);
+                if (everSystem.has(sys) && last > 0 && now.getTime() - last < delayMin * 60000) break;   // gerade erst einer gefallen: kurz warten
+                const avoid = new Set();
+                const prev = (await pool.query("SELECT planet_number FROM npc_roam_log WHERE sector_id = $1 AND system_id = $2 AND kind = 'wanderer' ORDER BY id DESC LIMIT 2", [sec.id, sys])).rows;
+                for (const p of prev) avoid.add(p.planet_number);
+                let planet = npcRoamPickPlanet(sec.id, sys, taken.get(sys), rnd, avoid);
+                if (planet === null) planet = npcRoamPickPlanet(sec.id, sys, taken.get(sys), rnd, null);
+                if (planet === null) { note(`Piraten: kein freier Planet fuer einen Streuner in ${sec.id}:${sys}`); break; }
+                const first = !everSystem.has(sys);
+                const lifeH = first ? 1 + rnd() * (W.lifeMaxHours - 1) : W.lifeMinHours + rnd() * (W.lifeMaxHours - W.lifeMinHours);   // erste Besetzung: gestaffelt, damit nicht alle zugleich weiterziehen
+                const coord = await npcRoamInsert({
+                    kind: 'wanderer', sector: sec.id, system: sys, planet, clanName: clan.name, name: `${clan.name}-Streuner`,
+                    ships: npcWandererShips(clanStage, rnd), stock: W.stock.map(v => Math.round(v * (0.7 + rnd() * 0.6))),
+                    expiresAt: new Date(now.getTime() + lifeH * 3600000)
+                }, now);
+                if (!coord) { (taken.get(sys) || taken.set(sys, new Set()).get(sys)).add(planet); continue; }
+                (taken.get(sys) || taken.set(sys, new Set()).get(sys)).add(planet);
+                have++; spawns++;
+            }
+        }
+        // Lager: etwa alle 2-3 Systeme eins, ueberall im Sektor
+        const C = NPC_ROAM.camp;
+        const campTarget = Math.max(1, Math.round(systems / C.systemsPer));
+        let campHave = active.filter(a => a.origin === 'camp').length;
+        let campTries = 0;
+        while (campHave < campTarget && spawns < NPC_ROAM.maxSpawnsPerTick && campTries < 12) {
+            campTries++;
+            const delayMin = npcRoamInt(rnd, C.respawnMinMinutes, C.respawnMaxMinutes);
+            const last = endedAt('camp');
+            if (last > 0 && now.getTime() - last < delayMin * 60000) break;
+            const campSystems = new Set(active.filter(a => a.origin === 'camp').map(a => a.system_id));
+            let sys = 1 + Math.floor(rnd() * systems);
+            for (let k = 0; k < 8 && (campSystems.has(sys) || campSystems.has(sys - 1) || campSystems.has(sys + 1)); k++) sys = 1 + Math.floor(rnd() * systems);   // Abstand zu anderen Lagern, wenn moeglich
+            const planet = npcRoamPickPlanet(sec.id, sys, taken.get(sys), rnd, null);
+            if (planet === null) continue;
+            const coord = await npcRoamInsert({
+                kind: 'camp', sector: sec.id, system: sys, planet, clanName: clan.name, name: `${clan.name}-Lager`,
+                ships: npcCampShips(clanStage, rnd), stock: C.stock.map(v => Math.round(v * (0.7 + rnd() * 0.6)))
+            }, now);
+            (taken.get(sys) || taken.set(sys, new Set()).get(sys)).add(planet);
+            if (!coord) continue;
+            active.push({ system_id: sys, origin: 'camp' });
+            campHave++; spawns++;
+        }
+        // Boss: einmal je Zyklus (10:00-02:00), nicht zweimal am selben Tag
+        const cycle = npcBossCycle(now);
+        if (cycle && !active.some(a => a.origin === 'boss')) {
+            const done = (await pool.query("SELECT 1 FROM npc_roam_log WHERE sector_id = $1 AND kind = 'boss' AND cycle = $2 LIMIT 1", [sec.id, cycle])).rows.length > 0;
+            if (!done) {
+                const lastBoss = (await pool.query("SELECT system_id FROM npc_roam_log WHERE sector_id = $1 AND kind = 'boss' ORDER BY id DESC LIMIT 1", [sec.id])).rows[0];
+                const order = [];
+                for (let s2 = 1; s2 <= systems; s2++) order.push(s2);
+                for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
+                if (lastBoss) order.sort((a, b) => (a === lastBoss.system_id ? 1 : 0) - (b === lastBoss.system_id ? 1 : 0));   // anderes System als gestern, wenn moeglich
+                for (const sys of order) {
+                    const planet = npcRoamPickPlanet(sec.id, sys, taken.get(sys), rnd, null);
+                    if (planet === null) continue;
+                    const name = npcBossName(sec.id, cycle);
+                    const coord = await npcRoamInsert({
+                        kind: 'boss', sector: sec.id, system: sys, planet, clanName: clan.name, name: `Boss: ${name}`, cycle,
+                        ships: npcBossShips(clan, clanStage), stock: NPC_ROAM.boss.stock.slice(), expiresAt: npcBossEndsAt(now)
+                    }, now);
+                    if (!coord) continue;
+                    spawns++;
+                    await npcLogEvent(sec.id, 'boss', `${name} (${clan.name}) ist bei ${coord} aufgetaucht!`);
+                    note(`Piraten: Boss ${name} bei ${coord}`);
+                    break;
+                }
+            }
+        }
+    }
+    return spawns;
+}
+
+// Einmalig (05.12.2026): Die Stufe der Clans wurde bisher auch von den Punkten des Admin-Kontos bestimmt und sank nie. Jetzt ohne Admin neu berechnen und
+// EINMAL auch nach unten setzen (Merker in galaxy_config). Danach gilt wieder: Stufe sinkt nie.
+async function npcStageResetOnce(log) {
+    const KEY = 'npc_stage_reset_20261205';
+    const done = await pool.query('SELECT 1 FROM galaxy_config WHERE key = $1', [KEY]);
+    if (done.rows.length > 0) return 0;
+    let n = 0;
+    for (const sec of galaxyOpenSectorList()) {
+        const cr = await npcEnsureClanRow(sec.id, new Date());
+        const strength = await npcSectorStrength(sec.id);
+        const stage = npcStageForStrength(strength);
+        await pool.query('UPDATE npc_clans SET strength = $2, stage_seen = $3 WHERE sector_id = $1', [sec.id, strength, stage]);
+        if (stage !== cr.stage_seen) { n++; await npcLogEvent(sec.id, 'admin', `Stufe neu berechnet (ohne Admin-Konto): ${cr.stage_seen} -> ${stage}.`); }
+        if (log) log.push(`Piraten: Sektor ${sec.id} Stufe ${cr.stage_seen} -> ${stage} (Staerke ${strength})`);
+    }
+    await pool.query('INSERT INTO galaxy_config (key, value, updated_at) VALUES ($1, $2, now()) ON CONFLICT (key) DO NOTHING', [KEY, new Date().toISOString()]);
+    return n;
+}
+
+// Zaehlung fuer den Admin: je Sektor und System, wie oft Streuner/Lager/Boss erschienen sind, besiegt wurden oder weitergezogen sind (letzte 7 Tage)
+async function npcRoamReport(days) {
+    const d = Math.max(1, Math.min(60, parseInt(days, 10) || 7));
+    const rows = (await pool.query(
+        `SELECT sector_id, system_id, kind, COUNT(*)::int AS spawned,
+                COUNT(*) FILTER (WHERE end_reason = 'defeated')::int AS defeated, COUNT(*) FILTER (WHERE end_reason = 'expired')::int AS expired
+         FROM npc_roam_log WHERE spawned_at > now() - ($1::int * interval '1 day') GROUP BY sector_id, system_id, kind ORDER BY sector_id, system_id, kind`, [d])).rows;
+    if (rows.length === 0) return `Zaehlung (${d} Tage): noch nichts erschienen.`;
+    const lines = [`ZAEHLUNG Streuner/Lager/Boss, letzte ${d} Tage (erschienen / besiegt / weitergezogen):`];
+    let sector = 0;
+    for (const r of rows) {
+        if (r.sector_id !== sector) { sector = r.sector_id; lines.push(`Sektor ${sector} (${npcClanDef(sector).name})`); }
+        lines.push(`  System ${r.system_id}  ${r.kind}: ${r.spawned} / ${r.defeated} / ${r.expired}`);
+    }
+    return lines.join('\n');
+}
 
 // #####################################################################
 // §37  TAEGLICHE AUFGABEN (Daily Quests) — NEU 21.10.2026
