@@ -1798,6 +1798,12 @@ async function initDatabase() {
             report_id TEXT NOT NULL DEFAULT '', queued_at TIMESTAMPTZ NOT NULL DEFAULT now(), start_at TIMESTAMPTZ NOT NULL, ready_at TIMESTAMPTZ NOT NULL,
             done BOOLEAN NOT NULL DEFAULT false, done_at TIMESTAMPTZ NULL);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_repair_jobs_open ON repair_jobs (commander_id, coord) WHERE done = false;`);
+        // NEU 06.12.2026 (§72 Orbitale Verteidigung): Tuerme + Bauschleife je Commander und Kolonie (der Server fuehrt die Zeit, fertig auch ohne den Bauherrn)
+        await pool.query(`CREATE TABLE IF NOT EXISTS tower_yards (
+            commander_id INTEGER NOT NULL, coord TEXT NOT NULL, t0 BIGINT NOT NULL DEFAULT 0, t1 BIGINT NOT NULL DEFAULT 0, t2 BIGINT NOT NULL DEFAULT 0,
+            state JSONB NOT NULL DEFAULT '{"orders":[],"jobs":[]}', level INTEGER NOT NULL DEFAULT 0, eng INTEGER NOT NULL DEFAULT 0, next_at TIMESTAMPTZ NULL,
+            last_cancel TIMESTAMPTZ NULL, imported BOOLEAN NOT NULL DEFAULT false, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (commander_id, coord));`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_tower_yards_next ON tower_yards (next_at) WHERE next_at IS NOT NULL;`);
         // NEU 03.12.2026 (§67 Wrackfelder, K6): Truemmer nach einem Kampf liegen als Feld am Planeten, jeder kann sie mit Containerschiffen bergen (Mission Bergen = 11)
         await pool.query(`CREATE TABLE IF NOT EXISTS debris_fields (
             coord TEXT PRIMARY KEY, owner_commander_id INTEGER NOT NULL DEFAULT 0, r0 BIGINT NOT NULL DEFAULT 0, r1 BIGINT NOT NULL DEFAULT 0, r2 BIGINT NOT NULL DEFAULT 0, r3 BIGINT NOT NULL DEFAULT 0,
@@ -6995,6 +7001,9 @@ async function serverTickHandler(req, res) {
 
         log.push(`Spieler: ${activeIds.length}`);
 
+        // NEU 06.12.2026 (§72): fertige Tuerme gutschreiben - unabhaengig davon, ob der Bauherr online ist
+        try { const nT = await towersTickSettle(now); if (nT > 0) log.push(`Tuerme fertig: ${nT} Schleifen`); } catch (e) { console.error('[Tuerme] Tick:', e.message); }
+
         // Jeden Spieler verarbeiten
         for (const playFabId of activeIds) {
             try {
@@ -8607,6 +8616,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     let stationed = null;          // NEU 18.10.2026 (§33): stationierte Flotten auf diesem Planeten
     let phaseA = null;             // Kampf gegen fremde stationierte Flotten (zuerst)
     let skipPhaseB = false;        // Angreifer hat Phase A nicht gewonnen: der Planet selbst wird nicht angegriffen
+    let hostTowers = null;         // NEU 06.12.2026 (§72): Tuerme des angegriffenen Planeten (nur Kolonien echter Spieler, nur COMBAT_ENGINE=v2)
     if (combatEngine !== 'v1') {
         try {
             const v2Seed = Math.floor(Math.random() * 2147483646) + 1;
@@ -8624,6 +8634,13 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             }
             if (!skipPhaseB) {
                 const hostSpec = { warships: defWarships, ships: defShips, research: v2ResearchOf(defenderCommander), tag: '' };
+                // NEU 06.12.2026 (§72): fertige Tuerme gutschreiben (auch wenn der Bauherr offline war) und als feste Reihe der Verteidigung mitkaempfen lassen
+                if (combatEngine === 'v2' && !npcCtx && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && (Number(defBuildings[TOWER_B.buildingIndex]) || 0) >= 1) {
+                    try {
+                        const tw = await towersForBattle(Number(ownerInfo.ownerCommanderId), destCoord, Number(defBuildings[TOWER_B.buildingIndex]) || 0, Number(defenderCommander.ingenieurwesen) || 0, Date.now());
+                        if (tw.some(n => n > 0)) { hostTowers = tw; hostSpec.towers = tw; }
+                    } catch (e) { log.push(`[Tuerme] nicht lesbar, Kampf ohne Tuerme: ${e.message}`); console.error('[Tuerme] Kampf:', e.message); }
+                }
                 if (npcCtx && npcCtx.hpMul > 0) hostSpec.hpMul = npcCtx.hpMul;      // NEU 05.12.2026 (§70): der Boss haelt deutlich mehr aus (Faktor gilt auch im Regelkampf, siehe v2BuildSide)
                 v2Result = runCombatV2({
                     attacker: attSpec,
@@ -8682,6 +8699,21 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         }        report.combatSeed        = v2Result.seed;
         report.rounds            = v2Result.roundLog;
         report.roundsStart       = { round: 0, att: v2Result.startState.att, def: v2Result.startState.def, events: [] };
+
+        // NEU 06.12.2026 (§72): Orbitale Verteidigung im Bericht (HQ-Stufe, Plattformen, Tuerme vor/nach dem Kampf, endgueltig verlorene Tuerme) + Verluste buchen
+        if (!npcCtx && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000) {
+            const orbLevel = Number(defBuildings[TOWER_B.buildingIndex]) || 0, hqLevel = Number(defBuildings[0]) || 0;
+            const platforms = towerPlatformsForLevel(orbLevel);
+            if (hqLevel > 0 || platforms > 0) {
+                report.defense = { hq: hqLevel, platforms, towers: hostTowers ? hostTowers.slice() : [0, 0, 0] };
+                const tr = v2Result.towers;
+                if (tr) {
+                    report.defense.towersAfter = tr.after; report.defense.towersDestroyed = tr.destroyed; report.defense.towersLost = tr.lost;
+                    try { await towersApplyLoss(Number(ownerInfo.ownerCommanderId), destCoord, tr.lost); }
+                    catch (e) { log.push(`[Tuerme] Verluste nicht gebucht: ${e.message}`); console.error('[Tuerme] Verluste:', e.message); }
+                }
+            }
+        }
 
         // NEU 18.10.2026 (§33): Ergebnisse der stationierten Teilnehmer, ein gemeinsamer Rundenverlauf
         const cut = a => (a || []);
@@ -10343,7 +10375,8 @@ const COMBAT_V2 = {
     civilHp:            100,   // HP je Zivilschiff (wie bisher in der alten Formel)
     civilJoinLossShare: 0.5,   // Zivile treten ein, wenn so viel der Kriegsschiff-HP-Werte zerstoert ist
     mixPerGroup:        0.10,  // Flottenbonus je Gruppe (max. 4 Gruppen = 40 %)
-    maxShipsPerSide:    200000 // Schutz vor absurden Zahlen (Speicher); darueber -> Fehler -> Rueckfall auf v1
+    maxShipsPerSide:    200000, // Schutz vor absurden Zahlen (Speicher); darueber -> Fehler -> Rueckfall auf v1
+    maxTowers:          50000   // NEU 06.12.2026 (§72): hoechstens so viele Tuerme rechnet die Engine je Kampf (Speicher); mehr stehen zwar, wirken aber nicht
 };
 
 // Grundwerte Warship01-04 (Quelle: Unity Assets/Ship Assets, Stand 22.09.2026). Warship05-10 sind gesperrt
@@ -10439,6 +10472,25 @@ function v2BuildSide(spec, isAttacker, mix, tag) {
         groups.push({ id: 'Ship0' + i + tag, kind: 'civil', idx: i, carrier: false, active: false, n0: n, w: [0, 0, 0], s: [0, 0, 0], hp0: COMBAT_V2.civilHp, list: [], bay: [], rel: 0, holdFire: false });
     }
     if (totalShips > COMBAT_V2.maxShipsPerSide) throw new Error('Kampf v2: zu viele Schiffe (' + totalShips + ')');
+    // NEU 06.12.2026 (§72 Orbitale Verteidigung): Tuerme des Planeten stehen als feste Gruppen auf der Verteidiger-Seite (kind 'tower', immer aktiv, werden erst beschossen,
+    // wenn kein anderes Ziel mehr steht - siehe v2Attack). Datenblatt wie bei Schiffen; Forschung des Planetenbesitzers wirkt, ein Flottenbonus nicht.
+    if (!isAttacker && Array.isArray(spec.towers)) {
+        let budget = COMBAT_V2.maxTowers;
+        for (let i = 0; i < TOWER_B.types && budget > 0; i++) {
+            const n = Math.min(budget, Math.floor(v2Num(spec.towers[i], 1e9)));
+            if (n <= 0) continue;
+            budget -= n;
+            const td = TOWER_DEFS[i];
+            const g = { id: td.id + tag, kind: 'tower', idx: i, carrier: false, active: true, n0: n, w: [0, 0, 0], s: [0, 0, 0], hp0: 0, list: [], bay: [], rel: 0, holdFire: false };
+            for (let k = 0; k < 3; k++) {
+                g.w[k] = td.w[k] * (1 + 0.01 * v2Num(rw[k], 1000));
+                g.s[k] = td.s[k] * (1 + 0.01 * v2Num(rs[k], 1000));
+            }
+            g.hp0 = (spec.hpFactor > 0 ? spec.hpFactor : COMBAT_V2.hpFactor) * (g.s[0] + g.s[1] + g.s[2]);
+            for (let j = 0; j < n; j++) g.list.push({ hp: g.hp0 });
+            groups.push(g);
+        }
+    }
     // NEU 21.10.2026 (Nutzer: "Schiffe nehmen den Schaden aus der ersten Schlacht mit"): spec.hpCarry = Restlebenspunkte je Schiff aus einem
     // frueheren Gefecht (z. B. Phase 1 gegen fremde stationierte Flotten), Schluessel 'w<idx>' / 'c<idx>'. Passt die Anzahl nicht, gilt voller Schutz.
     const carry = spec.hpCarry || null;
@@ -10718,7 +10770,12 @@ function v2FirePower(side, potential) {   // potential = Gesamtstaerke fuer Kamp
 
 // Ein Schlag einer Seite gegen die aktiven Gruppen des Gegners (d = Feuerkraft vom Rundenanfang)
 function v2Attack(d, defSide, round, log, rng) {
-    const active = () => defSide.groups.filter(g => g.active && g.list.length > 0);
+    // NEU 06.12.2026 (§72): Tuerme sind das letzte Ziel - solange andere Gruppen (Schiffe) stehen, bleiben sie unbeschossen
+    const active = () => {
+        const all = defSide.groups.filter(g => g.active && g.list.length > 0);
+        const others = all.filter(g => g.kind !== 'tower');
+        return others.length > 0 ? others : all;
+    };
 
     // Waffe01: Runde 1 gebuendelt (70 %) auf die Gruppe mit dem schwaechsten Schutz01, Rest gestreut
     if (d[0] > 0) {
@@ -10912,6 +10969,7 @@ function runCombatV2(input) {
         const war = Array.from({ length: 10 }, (_, i) => Math.max(0, Math.floor(Number((spec.warships || [])[i]) || 0)));
         const civ = Array.from({ length: 6 }, (_, i) => Math.max(0, Math.floor(Number((spec.ships || [])[i]) || 0)));
         for (const g of side.groups) {
+            if (g.kind === 'tower') continue;   // Tuerme stehen unter 'towers' (§72)
             if (g.kind === 'war') war[g.idx] = v2Cnt(g);
             else civ[g.idx] = v2Cnt(g);
         }
@@ -10925,11 +10983,19 @@ function runCombatV2(input) {
             const war = Array.from({ length: 10 }, (_, i) => Math.max(0, Math.floor(Number((p.warships || [])[i]) || 0)));
             const civ = Array.from({ length: 6 }, (_, i) => Math.max(0, Math.floor(Number((p.ships || [])[i]) || 0)));
             for (const g of def.groups) {
-                if (g.part !== idx) continue;
+                if (g.part !== idx || g.kind === 'tower') continue;
                 if (g.kind === 'war') war[g.idx] = v2Cnt(g); else civ[g.idx] = v2Cnt(g);
             }
             return { warships: war, ships: civ, bonusPercent: v2Round1(v2MixBonus(p.warships) * 100) };
         });
+    }
+
+    // NEU 06.12.2026 (§72): Tuerme vor/nach dem Kampf je Typ + endgueltige Verluste (hoechstens die Haelfte der zerstoerten, Zufall aus dem Seed des Berichts)
+    let towers = null;
+    if (def.groups.some(g => g.kind === 'tower')) {
+        const tb = [0, 0, 0], ta = [0, 0, 0];
+        for (const g of def.groups) if (g.kind === 'tower') { tb[g.idx] += g.n0; ta[g.idx] += v2Cnt(g); }
+        towers = towerResolveLosses(tb, ta, v2Rng((Number(input.seed) || 1) + 7919));
     }
 
     return {
@@ -10951,6 +11017,7 @@ function runCombatV2(input) {
         capitulated,
         endedBy,
         civilLost,
+        towers,
         rulesMode: rules ? rules.mode : '',
         seed: input.seed
     };
@@ -14252,6 +14319,405 @@ async function buildInventoryAdminReport(rawQuery) {
         return 'Fehler: ' + error.message;
     }
 }
+
+// #####################################################################
+// §72  ORBITALE VERTEIDIGUNG: TUERME (NEU 06.12.2026; Altan: "Tuerme muessen nach Fertigstellung verfuegbar sein, egal ob der Bauherr online war oder offline;
+//      eine kommende Spionage muss sie vor dem Einschlag sehen")
+//      Der SERVER fuehrt Bauschleife und Bestand der Tuerme (Tabelle tower_yards, eine Zeile je Commander + Kolonie). Die Schleife arbeitet wie die Werft des Spiels
+//      (ShipyardSim): Docks = Stufe des Gebaeudes 11, ein Turm je Dock gleichzeitig, Auftraege nacheinander. Fertige Tuerme werden
+//        - im Server-Tick,
+//        - bei jedem Zugriff (Liste/Auftrag/Storno) und
+//        - VOR JEDEM KAMPF gegen den Planeten
+//      gutgeschrieben ("settle"). Der Kampf (v2) kennt die Tuerme als feste Reihe der Verteidiger-Seite (kind 'tower', werden erst beschossen, wenn kein anderes Ziel mehr steht);
+//      nach dem Kampf gehen hoechstens die Haelfte der zerstoerten Tuerme endgueltig verloren, der Rest steht sofort wieder (towerResolveLosses).
+//      Ressourcen bezahlt weiter der Client (bis T7 "Bauen ueber den Server"); der Server prueft Gebaeude, Forschung, Turmplaetze, Mengen und fuehrt die Zeit.
+//      Import (einmalig, bis TOWER_B.importUntil): Tuerme/Auftraege, die mit Spiel-Version 06.12.2026-1330 lokal gebaut wurden, kann der neue Client einmal uebergeben.
+// #####################################################################
+// §72-REINE-RECHNUNG-START
+const TOWER_B = {
+    buildingIndex: 11, types: 3, maxPlatforms: 2, cancelFee: 0.30, cancelCooldownSec: 300, maxAmountPerOrder: 1000000,
+    werftBonus: 0.03, engBonus: 0.01, minTimeFactor: 0.5, advanceGuard: 200000,
+    importUntil: Date.parse('2026-12-13T00:00:00Z'),
+    lossShareMin: 0.30, lossShareMax: 0.50     // je Kampf zufaellig: so viel Anteil der zerstoerten Tuerme geht endgueltig verloren (nie mehr als die Haelfte)
+};
+const TOWER_SLOTS_BY_LEVEL = [0, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 500000, 1000000, 5000000, 10000000, 50000000, 100000000, 500000000];
+// Datenblaetter (Kopie von Assets/Resources/Towers/Tower01-03.asset; w/s = [kinetisch/Waffe01, chemisch/Waffe02, Energie/Waffe03] wie bei den Schiffen; cost = Ress01-05 je Turm)
+const TOWER_DEFS = [
+    { id: 'Tower01', kind: 'kinetic',  slotCost: 1, buildSeconds: 18000, reqLevel: 1, w: [20, 0, 0],  s: [4, 4, 2],    cost: [440, 660, 6160, 660, 0],       reqW: [1, 1, 0], reqS: [1, 1, 0] },
+    { id: 'Tower02', kind: 'energy',   slotCost: 2, buildSeconds: 21600, reqLevel: 2, w: [0, 0, 24],  s: [12, 4, 6],   cost: [1980, 4960, 9240, 4960, 0],    reqW: [2, 1, 1], reqS: [2, 1, 1] },
+    { id: 'Tower03', kind: 'chemical', slotCost: 4, buildSeconds: 25200, reqLevel: 3, w: [0, 44, 0],  s: [20, 16, 12], cost: [10780, 9240, 12320, 11560, 0], reqW: [3, 2, 2], reqS: [3, 2, 2] }
+];
+
+function towerSlotsForLevel(level) {
+    const l = Math.floor(Number(level) || 0);
+    if (l < 1) return 0;
+    return TOWER_SLOTS_BY_LEVEL[Math.min(l, TOWER_SLOTS_BY_LEVEL.length - 1)];
+}
+function towerDocksForLevel(level) { const l = Math.floor(Number(level) || 0); return l < 1 ? 0 : l; }
+function towerPlatformsForLevel(level) { const l = Math.floor(Number(level) || 0); return l < 1 ? 0 : (l < 3 ? 1 : TOWER_B.maxPlatforms); }
+function towerTypeOf(id) {
+    if (typeof id === 'number' && Number.isInteger(id) && id >= 0 && id < TOWER_B.types) return id;
+    const i = TOWER_DEFS.findIndex(d => d.id === id);
+    return i;
+}
+// Bauzeit-Faktor wie ShipyardRules.TimeFactor: 3 % je Gebaeudestufe ueber der Freischaltstufe (multiplikativ), 1 % je Stufe Ingenieurwesen, mindestens die Haelfte
+function towerTimeFactor(level, reqLevel, eng) {
+    const over = Math.max(0, Math.floor(Number(level) || 0) - Math.max(1, reqLevel));
+    const f = Math.pow(1 - TOWER_B.werftBonus, over) * (1 - TOWER_B.engBonus * Math.max(0, Math.floor(Number(eng) || 0)));
+    return Math.max(TOWER_B.minTimeFactor, f);
+}
+function towerDuration(type, level, eng) {
+    const d = TOWER_DEFS[type];
+    return d ? Math.max(1, d.buildSeconds * towerTimeFactor(level, d.reqLevel, eng)) : 1;
+}
+function towerSlotsOfStock(t) { let u = 0; for (let k = 0; k < TOWER_B.types; k++) u += Math.max(0, Number(t && t[k]) || 0) * TOWER_DEFS[k].slotCost; return u; }
+function towerSlotsPending(st) {
+    let u = 0;
+    for (const o of (st && st.orders) || []) { const t = towerTypeOf(o.shipId); if (t >= 0) u += Math.max(0, o.amount - o.amountCompleted) * TOWER_DEFS[t].slotCost; }
+    return u;
+}
+
+// --- Simulation der Bauschleife (Port von ShipyardSim.StartNext/Advance; Zeit in ms) ---
+// st = { orders: [{ orderId, shipId, amount, amountStarted, amountCompleted, placedUtc, costPercent }], jobs: [{ orderId, shipId, startUtc, durationSeconds }] }
+function towerJobEnd(j) { return Date.parse(j.startUtc) + j.durationSeconds * 1000; }
+function towerSimStartNext(st, docks, startMs, durOf, maxStarts) {
+    let started = 0;
+    while (started < maxStarts && st.jobs.length < docks) {
+        const o = st.orders.find(x => x.amountStarted < x.amount);
+        if (!o) break;
+        let d = durOf(o.shipId);
+        if (!(d > 0)) d = 1;
+        st.jobs.push({ orderId: o.orderId, shipId: o.shipId, startUtc: new Date(startMs).toISOString(), durationSeconds: d });
+        o.amountStarted++;
+        started++;
+    }
+    return started;
+}
+// Spielt die Schleife bis nowMs durch. Rueckgabe { done: [je Turmtyp fertig], steps }. Bei sehr langen Schleifen hoert sie nach advanceGuard Schritten auf (naechster Zugriff macht weiter).
+function towerSimAdvance(st, docks, nowMs, durOf) {
+    const done = [0, 0, 0];
+    let steps = 0;
+    while (steps < TOWER_B.advanceGuard) {
+        let next = null, nextEnd = Infinity;
+        for (const j of st.jobs) { const e = towerJobEnd(j); if (e <= nowMs && e < nextEnd) { next = j; nextEnd = e; } }
+        if (!next) break;
+        st.jobs.splice(st.jobs.indexOf(next), 1);
+        const oi = st.orders.findIndex(x => x.orderId === next.orderId);
+        if (oi >= 0) {
+            st.orders[oi].amountCompleted++;
+            if (st.orders[oi].amountCompleted >= st.orders[oi].amount) st.orders.splice(oi, 1);
+        }
+        const t = towerTypeOf(next.shipId);
+        if (t >= 0) done[t]++;
+        towerSimStartNext(st, docks, nextEnd, durOf, 1);
+        steps++;
+    }
+    if (steps < TOWER_B.advanceGuard) towerSimStartNext(st, docks, nowMs, durOf, Infinity);
+    return { done, steps };
+}
+function towerNextEnd(st) { let m = null; for (const j of st.jobs) { const e = towerJobEnd(j); if (m === null || e < m) m = e; } return m; }
+
+// Eine Zeile (row = { t:[3], state, level, eng }) bis nowMs weiterrechnen; liefert die Zahl fertiger Tuerme
+function towerRowSettle(row, nowMs) {
+    const docks = towerDocksForLevel(row.level);
+    const durOf = id => towerDuration(towerTypeOf(id), row.level, row.eng);
+    const r = towerSimAdvance(row.state, docks, nowMs, durOf);
+    for (let k = 0; k < TOWER_B.types; k++) row.t[k] = (Number(row.t[k]) || 0) + r.done[k];
+    return r.done.reduce((a, n) => a + n, 0);
+}
+
+// Nach dem Kampf: von den zerstoerten Tuermen gehen hoechstens die Haelfte endgueltig verloren (zufaelliger Anteil 30-50 %, nie mehr als aufgerundet die Haelfte), der Rest steht sofort wieder.
+// before/alive = je Typ; rnd = Zufall 0..1. Liefert { before, alive, destroyed, lost, recovered, after }
+function towerResolveLosses(before, alive, rnd) {
+    const destroyed = [0, 0, 0], lost = [0, 0, 0], recovered = [0, 0, 0], after = [0, 0, 0];
+    const pool = [];
+    for (let k = 0; k < TOWER_B.types; k++) {
+        const b = Math.max(0, Math.floor(Number(before[k]) || 0)), a = Math.max(0, Math.min(b, Math.floor(Number(alive[k]) || 0)));
+        destroyed[k] = b - a;
+        for (let j = 0; j < destroyed[k]; j++) pool.push(k);
+    }
+    const d = pool.length;
+    if (d > 0) {
+        const share = TOWER_B.lossShareMin + (TOWER_B.lossShareMax - TOWER_B.lossShareMin) * rnd();
+        const x = d * share, base = Math.floor(x);
+        let n = base + (rnd() < x - base ? 1 : 0);
+        const cap = Math.floor(d / 2) + (d % 2 === 1 && rnd() < 0.5 ? 1 : 0);
+        n = Math.min(n, cap, d);
+        for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+        for (let i = 0; i < n; i++) lost[pool[i]]++;
+    }
+    for (let k = 0; k < TOWER_B.types; k++) {
+        const b = Math.max(0, Math.floor(Number(before[k]) || 0));
+        recovered[k] = destroyed[k] - lost[k];
+        after[k] = b - lost[k];
+    }
+    return { before: before.map(n => Math.max(0, Math.floor(Number(n) || 0))), alive: alive.map(n => Math.max(0, Math.floor(Number(n) || 0))), destroyed, lost, recovered, after };
+}
+// §72-REINE-RECHNUNG-ENDE
+
+function towersEnabled() { return String(process.env.TOWERS || 'on').toLowerCase() !== 'off'; }   // Notbremse: TOWERS=off nimmt die Tuerme aus dem Kampf (Bauen bleibt)
+
+// --- Datenbank ---
+function towerRowFromDb(r) {
+    let st = r.state;
+    if (typeof st === 'string') { try { st = JSON.parse(st); } catch (e) { st = null; } }
+    if (!st || !Array.isArray(st.orders) || !Array.isArray(st.jobs)) st = { orders: [], jobs: [] };
+    return { commanderId: r.commander_id, coord: r.coord, t: [Number(r.t0) || 0, Number(r.t1) || 0, Number(r.t2) || 0], state: st, level: Number(r.level) || 0, eng: Number(r.eng) || 0,
+             lastCancel: r.last_cancel ? new Date(r.last_cancel).getTime() : 0, imported: !!r.imported };
+}
+async function towerYardLoad(c, cid, coord, lock) {
+    const r = await c.query('SELECT * FROM tower_yards WHERE commander_id = $1 AND coord = $2' + (lock ? ' FOR UPDATE' : ''), [cid, coord]);
+    return r.rows.length > 0 ? towerRowFromDb(r.rows[0]) : null;
+}
+async function towerYardSave(c, row) {
+    const nextEnd = towerNextEnd(row.state);
+    await c.query(
+        `INSERT INTO tower_yards (commander_id, coord, t0, t1, t2, state, level, eng, next_at, last_cancel, imported, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+         ON CONFLICT (commander_id, coord) DO UPDATE SET t0 = $3, t1 = $4, t2 = $5, state = $6, level = $7, eng = $8, next_at = $9, last_cancel = $10, imported = $11, updated_at = now()`,
+        [row.commanderId, row.coord, row.t[0], row.t[1], row.t[2], JSON.stringify(row.state), row.level, row.eng, nextEnd === null ? null : new Date(nextEnd), row.lastCancel ? new Date(row.lastCancel) : null, !!row.imported]);
+}
+// Laeuft fn(row, client) in einer Transaktion mit gesperrter Zeile. create = Zeile anlegen, falls es noch keine gibt. fn darf die Zeile aendern (dann speichern, wenn fn true liefert).
+async function towerWithYard(cid, coord, create, fn) {
+    const c = await pool.connect();
+    try {
+        await c.query('BEGIN');
+        let row = await towerYardLoad(c, cid, coord, true);
+        if (!row && create) row = { commanderId: cid, coord, t: [0, 0, 0], state: { orders: [], jobs: [] }, level: 0, eng: 0, lastCancel: 0, imported: false, fresh: true };
+        const out = await fn(row, c);
+        if (row && out && out.save) await towerYardSave(c, row);
+        await c.query('COMMIT');
+        return out ? out.value : null;
+    } catch (e) {
+        try { await c.query('ROLLBACK'); } catch (e2) { /* Verbindung ist ohnehin kaputt */ }
+        throw e;
+    } finally { c.release(); }
+}
+// Fertige Tuerme gutschreiben (ctx = { level, eng } optional: frischer Stand aus Planet/Commander). Liefert die Zeile oder null.
+async function towerSettleCoord(cid, coord, ctx, nowMs) {
+    return towerWithYard(cid, coord, false, async (row) => {
+        if (!row) return { value: null };
+        if (ctx && Number.isFinite(ctx.level)) row.level = ctx.level;
+        if (ctx && Number.isFinite(ctx.eng)) row.eng = ctx.eng;
+        towerRowSettle(row, nowMs);
+        return { value: row, save: true };
+    });
+}
+// Sicht fuer den Client (und spaeter die Spionage): Bestand + Auftraege + Docks in den Feldnamen von BuildOrder/DockJob des Spiels
+function towerPublicView(row) {
+    const st = row.state;
+    return {
+        coord: row.coord, level: row.level, towers: row.t.slice(0, 3),
+        orders: st.orders.map(o => ({ orderId: o.orderId, shipId: o.shipId, planetCoord: row.coord, amount: o.amount, amountStarted: o.amountStarted, amountCompleted: o.amountCompleted, placedUtc: o.placedUtc, costPercent: 100 })),
+        jobs: st.jobs.map(j => ({ orderId: j.orderId, shipId: j.shipId, planetCoord: row.coord, startUtc: j.startUtc, durationSeconds: j.durationSeconds })),
+        slotsUsed: towerSlotsOfStock(row.t) + towerSlotsPending(st), slotCapacity: towerSlotsForLevel(row.level), docks: towerDocksForLevel(row.level)
+    };
+}
+
+// Fuer den Kampf: Bestand des Planeten nach dem Gutschreiben aller bis jetzt fertigen Tuerme. [0,0,0], wenn es keine gibt.
+async function towersForBattle(cid, coord, level, eng, nowMs) {
+    if (!towersEnabled() || !(Number(cid) >= 1000000)) return [0, 0, 0];
+    const row = await towerSettleCoord(cid, coord, { level: Number(level) || 0, eng: Number(eng) || 0 }, nowMs);
+    return row ? row.t.slice(0, 3) : [0, 0, 0];
+}
+// Nach dem Kampf: endgueltig verlorene Tuerme abziehen
+async function towersApplyLoss(cid, coord, lost) {
+    if (!lost || !lost.some(n => n > 0)) return;
+    await towerWithYard(cid, coord, false, async (row) => {
+        if (!row) return { value: null };
+        for (let k = 0; k < TOWER_B.types; k++) row.t[k] = Math.max(0, row.t[k] - Math.max(0, Math.floor(Number(lost[k]) || 0)));
+        return { value: true, save: true };
+    });
+}
+// Tick: alle Schleifen, in denen etwas fertig ist
+async function towersTickSettle(now) {
+    const r = await pool.query('SELECT commander_id, coord FROM tower_yards WHERE next_at IS NOT NULL AND next_at <= $1 ORDER BY next_at LIMIT 1000', [now]);
+    let n = 0;
+    for (const x of r.rows) {
+        try { const row = await towerSettleCoord(x.commander_id, x.coord, null, now.getTime()); if (row) n++; }
+        catch (e) { console.error('[Tuerme] Tick ' + x.commander_id + ' ' + x.coord + ':', e.message); }
+    }
+    return n;
+}
+
+// --- Endpunkte ---
+function towerCleanCoord(c) { return normalizeRegistryCoord(typeof c === 'string' ? c.trim() : ''); }
+async function towerContext(who, coord) {
+    const player = await marketLoadPlayer(who.playFabId, [coord]);
+    if (!player) return { error: [404, 'Commander nicht gefunden.'] };
+    const commander = player.commander;
+    if (!commander.colonies.includes(coord)) return { error: [403, 'Das ist nicht deine Kolonie.'] };   // LOCALIZE
+    const planet = player.planets[coord] || null;
+    const level = planet && Array.isArray(planet.buildings) ? Math.max(0, Math.floor(Number(planet.buildings[TOWER_B.buildingIndex]) || 0)) : 0;
+    return { commander, planet, level, eng: Math.max(0, Math.floor(Number(commander.ingenieurwesen) || 0)) };
+}
+
+app.get('/towers/state', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    try {
+        const rows = (await pool.query('SELECT * FROM tower_yards WHERE commander_id = $1', [who.commanderId])).rows;
+        const nowMs = Date.now(), yards = [];
+        for (const r of rows) {
+            let row = towerRowFromDb(r);
+            if (row.state.jobs.some(j => towerJobEnd(j) <= nowMs)) row = (await towerSettleCoord(who.commanderId, row.coord, null, nowMs)) || row;
+            yards.push(towerPublicView(row));
+        }
+        res.json({ success: true, enabled: towersEnabled(), serverNow: new Date(nowMs).toISOString(), importOpen: nowMs < TOWER_B.importUntil, yards });
+    } catch (e) { console.error('[Tuerme] state:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+app.post('/towers/order', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    const coord = towerCleanCoord(req.body && req.body.coord);
+    const type = towerTypeOf(req.body && req.body.towerId);
+    const amount = Math.floor(Number(req.body && req.body.amount));
+    if (!coord) return res.status(400).json({ success: false, error: 'Ungültige Kolonie.' });
+    if (type < 0) return res.status(400).json({ success: false, error: 'Unbekannter Turm.' });   // LOCALIZE
+    if (!Number.isFinite(amount) || amount < 1) return res.status(400).json({ success: false, error: 'Menge fehlt.' });   // LOCALIZE
+    if (amount > TOWER_B.maxAmountPerOrder) return res.status(400).json({ success: false, error: 'Zu viele Türme in einem Auftrag.' });   // LOCALIZE
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const ctx = await towerContext(who, coord);
+            if (ctx.error) return { status: ctx.error[0], body: { success: false, error: ctx.error[1] } };
+            const def = TOWER_DEFS[type];
+            if (ctx.level < 1) return { status: 400, body: { success: false, error: 'Auf diesem Planeten fehlt die Orbitale Verteidigung.' } };   // LOCALIZE
+            if (ctx.level < def.reqLevel) return { status: 400, body: { success: false, error: 'Dafür braucht die Orbitale Verteidigung Stufe ' + def.reqLevel + '.' } };   // LOCALIZE
+            const c = ctx.commander;
+            const wOk = [c.weapon01, c.weapon02, c.weapon03].every((v, i) => (Number(v) || 0) >= def.reqW[i]);
+            const sOk = [c.shield01, c.shield02, c.shield03].every((v, i) => (Number(v) || 0) >= def.reqS[i]);
+            if (!wOk || !sOk) return { status: 400, body: { success: false, error: 'Voraussetzungen nicht erfüllt.' } };   // LOCALIZE
+            const body = await towerWithYard(who.commanderId, coord, true, async (row) => {
+                row.level = ctx.level; row.eng = ctx.eng;
+                towerRowSettle(row, Date.now());
+                const free = towerSlotsForLevel(row.level) - towerSlotsOfStock(row.t) - towerSlotsPending(row.state);
+                if (amount * def.slotCost > free) return { value: { status: 400, body: { success: false, error: 'Nicht genug Turmplätze.', slotsFree: Math.max(0, free) } } };   // LOCALIZE
+                const now = Date.now();
+                row.state.orders.push({ orderId: crypto.randomBytes(4).toString('hex'), shipId: def.id, amount, amountStarted: 0, amountCompleted: 0, placedUtc: new Date(now).toISOString(), costPercent: 100 });
+                towerSimStartNext(row.state, towerDocksForLevel(row.level), now, id => towerDuration(towerTypeOf(id), row.level, row.eng), Infinity);
+                return { save: true, value: { status: 200, body: { success: true, yard: towerPublicView(row), cost: def.cost.map(n => n * amount) } } };
+            });
+            return body;
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (e) { console.error('[Tuerme] order:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+app.post('/towers/cancel', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    const coord = towerCleanCoord(req.body && req.body.coord);
+    const orderId = req.body && typeof req.body.orderId === 'string' ? req.body.orderId.slice(0, 40) : '';
+    if (!coord || !orderId) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const ctx = await towerContext(who, coord);
+            if (ctx.error) return { status: ctx.error[0], body: { success: false, error: ctx.error[1] } };
+            return await towerWithYard(who.commanderId, coord, false, async (row) => {
+                if (!row) return { value: { status: 404, body: { success: false, error: 'Auftrag nicht gefunden.' } } };   // LOCALIZE
+                row.level = ctx.level || row.level; row.eng = ctx.eng;
+                const nowMs = Date.now();
+                towerRowSettle(row, nowMs);
+                const o = row.state.orders.find(x => x.orderId === orderId);
+                if (!o) return { save: true, value: { status: 404, body: { success: false, error: 'Auftrag nicht gefunden.' } } };   // LOCALIZE
+                const wait = Math.max(0, TOWER_B.cancelCooldownSec - (nowMs - row.lastCancel) / 1000);
+                if (wait > 0) return { save: true, value: { status: 429, body: { success: false, error: 'Stornieren ist erst in ' + Math.ceil(wait / 60) + ' Min. wieder möglich.', waitSeconds: Math.ceil(wait) } } };   // LOCALIZE
+                const unstarted = o.amount - o.amountStarted;
+                if (unstarted <= 0) return { save: true, value: { status: 400, body: { success: false, error: 'Alle Türme dieses Auftrags sind schon in Bau.' } } };   // LOCALIZE
+                const def = TOWER_DEFS[towerTypeOf(o.shipId)];
+                const refund = def.cost.map(n => Math.floor(n * unstarted * (1 - TOWER_B.cancelFee)));
+                o.amount = o.amountStarted;
+                if (o.amountCompleted >= o.amount) row.state.orders.splice(row.state.orders.indexOf(o), 1);
+                row.lastCancel = nowMs;
+                towerSimStartNext(row.state, towerDocksForLevel(row.level), nowMs, id => towerDuration(towerTypeOf(id), row.level, row.eng), Infinity);
+                return { save: true, value: { status: 200, body: { success: true, yard: towerPublicView(row), cancelled: unstarted, refund, feePercent: Math.round(TOWER_B.cancelFee * 100) } } };
+            });
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (e) { console.error('[Tuerme] cancel:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+app.post('/towers/move-up', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    const coord = towerCleanCoord(req.body && req.body.coord);
+    const orderId = req.body && typeof req.body.orderId === 'string' ? req.body.orderId.slice(0, 40) : '';
+    if (!coord || !orderId) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            return await towerWithYard(who.commanderId, coord, false, async (row) => {
+                if (!row) return { value: { status: 404, body: { success: false, error: 'Auftrag nicht gefunden.' } } };
+                const nowMs = Date.now();
+                towerRowSettle(row, nowMs);
+                const i = row.state.orders.findIndex(x => x.orderId === orderId);
+                if (i < 0) return { save: true, value: { status: 404, body: { success: false, error: 'Auftrag nicht gefunden.' } } };
+                if (i > 0) {
+                    const o = row.state.orders.splice(i, 1)[0];
+                    row.state.orders.splice(i - 1, 0, o);
+                }
+                towerSimStartNext(row.state, towerDocksForLevel(row.level), nowMs, id => towerDuration(towerTypeOf(id), row.level, row.eng), Infinity);
+                return { save: true, value: { status: 200, body: { success: true, yard: towerPublicView(row) } } };
+            });
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (e) { console.error('[Tuerme] move-up:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// Einmaliger Import lokal gebauter Tuerme (Spiel-Version 06.12.2026-1330) - nur bis TOWER_B.importUntil, nur wenn der Server noch keine Zeile fuer diese Kolonie hat,
+// nur innerhalb der Turmplaetze des Gebaeudes. Alles andere lehnt der Server ab.
+app.post('/towers/import', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+    if (Date.now() >= TOWER_B.importUntil) return res.status(410).json({ success: false, error: 'Der Import ist beendet.' });
+    const coord = towerCleanCoord(req.body && req.body.coord);
+    if (!coord) return res.status(400).json({ success: false, error: 'Ungültige Kolonie.' });
+    const num = (x, max) => Math.max(0, Math.min(max, Math.floor(Number(x) || 0)));
+    const towers = [0, 1, 2].map(k => num(req.body && Array.isArray(req.body.towers) ? req.body.towers[k] : 0, 1e7));
+    const ordersIn = Array.isArray(req.body && req.body.orders) ? req.body.orders.slice(0, 50) : [];
+    const jobsIn = Array.isArray(req.body && req.body.jobs) ? req.body.jobs.slice(0, 500) : [];
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const ctx = await towerContext(who, coord);
+            if (ctx.error) return { status: ctx.error[0], body: { success: false, error: ctx.error[1] } };
+            if (ctx.level < 1) return { status: 400, body: { success: false, error: 'Auf diesem Planeten fehlt die Orbitale Verteidigung.' } };
+            return await towerWithYard(who.commanderId, coord, true, async (row) => {
+                if (!row.fresh) return { value: { status: 409, body: { success: false, error: 'Für diese Kolonie gibt es schon einen Serverstand.', yard: towerPublicView(row) } } };
+                row.level = ctx.level; row.eng = ctx.eng; row.t = towers.slice(); row.imported = true;
+                const orders = [], seen = new Set();
+                for (const o of ordersIn) {
+                    const type = towerTypeOf(o && o.shipId);
+                    const id = o && typeof o.orderId === 'string' ? o.orderId.slice(0, 40) : '';
+                    if (type < 0 || !id || seen.has(id)) continue;
+                    const amount = num(o.amount, TOWER_B.maxAmountPerOrder), started = Math.min(amount, num(o.amountStarted, amount)), completed = Math.min(started, num(o.amountCompleted, started));
+                    if (amount <= completed) continue;
+                    seen.add(id);
+                    orders.push({ orderId: id, shipId: TOWER_DEFS[type].id, amount, amountStarted: started, amountCompleted: completed, placedUtc: typeof o.placedUtc === 'string' && !isNaN(Date.parse(o.placedUtc)) ? new Date(o.placedUtc).toISOString() : new Date().toISOString(), costPercent: 100 });
+                }
+                const jobs = [];
+                for (const j of jobsIn) {
+                    const type = towerTypeOf(j && j.shipId);
+                    if (type < 0 || !orders.some(o => o.orderId === j.orderId)) continue;
+                    const start = Date.parse(j.startUtc), dur = Number(j.durationSeconds);
+                    if (!Number.isFinite(start) || !(dur > 0) || dur > 864000) continue;
+                    jobs.push({ orderId: j.orderId, shipId: TOWER_DEFS[type].id, startUtc: new Date(start).toISOString(), durationSeconds: dur });
+                }
+                // Gestartet - fertig = in Bau: es muss je Auftrag genau so viele Jobs geben (sonst Jobs neu ableiten: Zaehler zurueck)
+                for (const o of orders) {
+                    const running = jobs.filter(j => j.orderId === o.orderId).length;
+                    o.amountStarted = Math.min(o.amount, o.amountCompleted + running);
+                }
+                row.state = { orders, jobs };
+                if (jobs.length > towerDocksForLevel(row.level)) return { value: { status: 400, body: { success: false, error: 'Mehr laufende Türme als Docks.' } } };
+                if (towerSlotsOfStock(row.t) + towerSlotsPending(row.state) > towerSlotsForLevel(row.level)) return { value: { status: 400, body: { success: false, error: 'Mehr Türme als Turmplätze.' } } };
+                towerRowSettle(row, Date.now());
+                console.log(`[Tuerme] Import Commander ${who.commanderId} ${coord}: Bestand ${row.t.join('/')}, Auftraege ${orders.length}, Jobs ${jobs.length}`);
+                return { save: true, value: { status: 200, body: { success: true, yard: towerPublicView(row) } } };
+            });
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (e) { console.error('[Tuerme] import:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
 
 // #####################################################################
 // §29  TRANSPORT-LIEFERUNGEN an andere Commander (NEU 07.10.2026)
