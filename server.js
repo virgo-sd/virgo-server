@@ -8468,6 +8468,10 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         planetOwnerId: ownerInfo ? ownerInfo.ownerCommanderId : -1,
         planetOwnerName: ownerInfo ? ownerInfo.ownerName : 'Unbekannt',
         planetName: ownerInfo && ownerInfo.planetName ? ownerInfo.planetName : '',
+        // NEU 06.12.2026 (Kampfbericht-Wiedergabe): Art des Schauplatzes - 'colony' (Spielerplanet), sonst Herkunft des Piratenpostens
+        // ('wanderer' Streuner, 'camp' Lager, 'boss' Boss, 'takeover'/andere = fester Posten). Der Client waehlt damit Planetenbild bzw. Boss-Auftritt.
+        scene: npcCtx && npcCtx.base ? String(npcCtx.base.origin || 'base') : 'colony',
+        sceneName: npcCtx && npcCtx.base ? String(npcCtx.base.name || '') : '',
         attackers: [],
         defenders: [],
         totalAttackerShips: 0,
