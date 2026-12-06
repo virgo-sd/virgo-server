@@ -14335,7 +14335,7 @@ async function buildInventoryAdminReport(rawQuery) {
 // #####################################################################
 // §72-REINE-RECHNUNG-START
 const TOWER_B = {
-    buildingIndex: 11, types: 3, maxPlatforms: 2, cancelFee: 0.30, cancelCooldownSec: 300, maxAmountPerOrder: 1000000,
+    buildingIndex: 11, types: 3, maxPlatforms: 2, cancelFee: 0.30, cancelCooldownSec: 300, maxAmountPerOrder: 10000000,
     werftBonus: 0.03, engBonus: 0.01, minTimeFactor: 0.5, advanceGuard: 200000,
     importUntil: Date.parse('2026-12-13T00:00:00Z'),
     lossShareMin: 0.30, lossShareMax: 0.50     // je Kampf zufaellig: so viel Anteil der zerstoerten Tuerme geht endgueltig verloren (nie mehr als die Haelfte)
@@ -14591,10 +14591,19 @@ app.post('/towers/order', async (req, res) => {
             const body = await towerWithYard(who.commanderId, coord, true, async (row) => {
                 row.level = ctx.level; row.eng = ctx.eng;
                 towerRowSettle(row, Date.now());
+                // Der Client darf seine 8-stellige Auftrags-ID mitschicken (der Eintrag erscheint sofort in seiner Liste). Wiederholt er dieselbe ID (Antwort ging verloren),
+                // ist das ein und derselbe Auftrag: erfolgreich antworten, nichts doppelt anlegen (die letzten 40 IDs merkt sich die Zeile in state.placed).
+                const wanted = req.body && typeof req.body.orderId === 'string' && /^[0-9a-f]{8}$/.test(req.body.orderId) ? req.body.orderId : '';
+                if (!Array.isArray(row.state.placed)) row.state.placed = [];
+                if (wanted && (row.state.placed.includes(wanted) || row.state.orders.some(x => x.orderId === wanted)))
+                    return { save: true, value: { status: 200, body: { success: true, repeated: true, yard: towerPublicView(row) } } };
                 const free = towerSlotsForLevel(row.level) - towerSlotsOfStock(row.t) - towerSlotsPending(row.state);
                 if (amount * def.slotCost > free) return { value: { status: 400, body: { success: false, error: 'Nicht genug Turmplätze.', slotsFree: Math.max(0, free) } } };   // LOCALIZE
                 const now = Date.now();
-                row.state.orders.push({ orderId: crypto.randomBytes(4).toString('hex'), shipId: def.id, amount, amountStarted: 0, amountCompleted: 0, placedUtc: new Date(now).toISOString(), costPercent: 100 });
+                const orderId = wanted || crypto.randomBytes(4).toString('hex');
+                row.state.placed.push(orderId);
+                if (row.state.placed.length > 40) row.state.placed.splice(0, row.state.placed.length - 40);
+                row.state.orders.push({ orderId, shipId: def.id, amount, amountStarted: 0, amountCompleted: 0, placedUtc: new Date(now).toISOString(), costPercent: 100 });
                 towerSimStartNext(row.state, towerDocksForLevel(row.level), now, id => towerDuration(towerTypeOf(id), row.level, row.eng), Infinity);
                 return { save: true, value: { status: 200, body: { success: true, yard: towerPublicView(row), cost: def.cost.map(n => n * amount) } } };
             });
