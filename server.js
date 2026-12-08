@@ -6592,6 +6592,7 @@ app.post('/processFleet', async (req, res) => {
         return res.status(400).json({ error: 'playFabId und fleetId erforderlich' });
     if (!(await requireCaller(req, res, { playFabId }))) return; // NEU 07.10.2026: nur eigene Flotten
 
+    let colonizeClaim = null;   // NEU 08.12.2026 (§32b): Kolonisierung ist wiederholbar -> bei Fehler den Claim sofort freigeben
     try {
         const userData = await playfabServer('/Server/GetUserData', {
             PlayFabId: playFabId,
@@ -6649,6 +6650,7 @@ app.post('/processFleet', async (req, res) => {
         if (!claimed) {
             return res.json({ success: true, message: 'Flotte wird bereits verarbeitet (Duplikat verhindert)' });
         }
+        if (classifyFleetMission(fleet.mission) === 'colonize') colonizeClaim = fleet.fleetId;
 
         // Flotte verarbeiten (Kampf oder Rückflug-Landung)
         const arrivalOut = {};   // NEU 08.12.2026 (§32b): Kolonisierung liefert den neuen Planeten zurueck
@@ -6671,6 +6673,7 @@ app.post('/processFleet', async (req, res) => {
 
     } catch (error) {
         console.error('[Server] Fehler:', error.message);
+        if (colonizeClaim) { try { await pool.query('DELETE FROM processed_fleets WHERE fleet_id = $1', [colonizeClaim]); } catch (e) { /* laeuft nach 5 Min. ab */ } }
         // NEU: Fehlschlag in der Angriffs-Akte vermerken, damit der
         // "Fehler melden"-Button im Client genau diesen Zeitpunkt und
         // diese Fehlermeldung anzeigen kann, statt dass die Flotte einfach
