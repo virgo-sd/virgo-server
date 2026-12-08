@@ -792,8 +792,10 @@ function wordFilterMask(text) {
 }
 // WORTFILTER-ENDE
 
-// NEU 01.11.2026: Der Admin-Schluessel darf im Header X-Admin-Key geschickt werden (landet dann nicht in Adresszeilen/Logs); ?key= bleibt aus Kompatibilitaet erlaubt.
-function adminKeyFrom(req) { return req.get('X-Admin-Key') || (req.query && req.query.key); }
+// NEU 01.11.2026: Der Admin-Schluessel darf im Header X-Admin-Key geschickt werden (landet dann nicht in Adresszeilen/Logs).
+// GEAENDERT 08.12.2026 (Altan: sofort absichern): NUR noch der Header. "?key=" in der Adresse wird nicht mehr angenommen (Adressen landen in Logs/Verlaeufen);
+// einziger Nutzer ist Tools/Betrieb/betrieb.js, und der schickt den Header.
+function adminKeyFrom(req) { return req.get('X-Admin-Key'); }
 
 function adminKeyOk(provided) {
     const expected = process.env.ADMIN_KEY;
@@ -801,6 +803,41 @@ function adminKeyOk(provided) {
     const a = Buffer.from(provided), b = Buffer.from(expected);
     return a.length === b.length && require('crypto').timingSafeEqual(a, b);
 }
+
+// NEU 08.12.2026 (Altan): Fehlversuche mit dem Admin-Schluessel bremsen und melden. Zaehlt je Absender (nur im Arbeitsspeicher, IP wird NICHT geloggt)
+// jede abgelehnte Anfrage (401/403) auf die Schluessel-Wege; ab 10 Fehlversuchen in 10 Minuten ist dieser Absender 30 Minuten gesperrt (429).
+// Eine erfolgreiche Anfrage setzt den Zaehler zurueck. Log-Zeilen "[Admin-Schluessel]" zeigen Versuche (Weg + Anzahl), nie den Schluessel.
+const ADMIN_KEY_PATHS = /^\/(devtodos|admin\/support|admin\/reports|admin\/db-export|admin\/db-import)(\/|$)/;
+const ADMIN_KEY_FAIL_LIMIT = 10, ADMIN_KEY_FAIL_WINDOW_MS = 10 * 60 * 1000, ADMIN_KEY_BLOCK_MS = 30 * 60 * 1000;
+const adminKeyFails = new Map();   // Absender -> { count, firstAt, blockedUntil }
+app.use((req, res, next) => {
+    if (!ADMIN_KEY_PATHS.test(req.path)) return next();
+    const who = gateClientIp(req), now = Date.now();
+    const entry = adminKeyFails.get(who);
+    if (entry && entry.blockedUntil > now) {
+        console.warn(`[Admin-Schluessel] gesperrter Absender versucht ${req.method} ${req.path} (noch ${Math.ceil((entry.blockedUntil - now) / 60000)} Min.)`);
+        return res.status(429).json({ success: false, error: 'Zu viele Fehlversuche. Bitte später erneut versuchen.' });
+    }
+    res.on('finish', () => {
+        const t = Date.now();
+        if (res.statusCode !== 401 && res.statusCode !== 403) { if (res.statusCode < 400) adminKeyFails.delete(who); return; }
+        let x = adminKeyFails.get(who);
+        if (!x || t - x.firstAt > ADMIN_KEY_FAIL_WINDOW_MS) x = { count: 0, firstAt: t, blockedUntil: 0 };
+        x.count++;
+        if (x.count >= ADMIN_KEY_FAIL_LIMIT) {
+            x.blockedUntil = t + ADMIN_KEY_BLOCK_MS;
+            console.warn(`[Admin-Schluessel] ${x.count} Fehlversuche in ${Math.round((t - x.firstAt) / 1000)} s (${req.method} ${req.path}) - Absender 30 Min. gesperrt`);
+        } else {
+            console.warn(`[Admin-Schluessel] Fehlversuch ${x.count}/${ADMIN_KEY_FAIL_LIMIT} auf ${req.method} ${req.path}`);
+        }
+        adminKeyFails.set(who, x);
+    });
+    next();
+});
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of adminKeyFails) if (v.blockedUntil < now && now - v.firstAt > ADMIN_KEY_FAIL_WINDOW_MS) adminKeyFails.delete(k);
+}, 10 * 60 * 1000).unref();
 
 // Identitaet NUR aus dem Ticket. Antwortet bei Fehlern selbst (401/403) und gibt dann null zurueck.
 // claimed: { playFabId?, commanderId? } - Angaben aus dem Body, die zum Ticket passen MUESSEN.
