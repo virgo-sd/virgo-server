@@ -1813,6 +1813,8 @@ async function initDatabase() {
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_npc_bases_sector ON npc_bases (sector_id);`);
         // NEU 05.12.2026 (§70 Streuner/Lager/Boss): Ablaufzeit am Ziel + Protokoll (Zaehlung: wo erscheinen/fallen wie viele)
         await pool.query(`ALTER TABLE npc_bases ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NULL;`);
+        // NEU 08.12.2026 (Altan, Piraten-Umbau): Streuner koennen ein Containerschiff dabeihaben (mehr Beute, kein Kampfwert)
+        await pool.query(`ALTER TABLE npc_bases ADD COLUMN IF NOT EXISTS container INTEGER NOT NULL DEFAULT 0;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS npc_roam_log (
             id SERIAL PRIMARY KEY, kind TEXT NOT NULL, coord TEXT NOT NULL, sector_id INTEGER NOT NULL, system_id INTEGER NOT NULL, planet_number INTEGER NOT NULL,
             name TEXT NOT NULL DEFAULT '', cycle TEXT NOT NULL DEFAULT '', ships JSONB NOT NULL DEFAULT '[]', spawned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -17526,7 +17528,7 @@ const NPC_CLANS = [
     {"sector":6,"id":"Clan06","name":"Leerenschwarm","motto":"Wir sind viele.","lore":"Niemand weiß, woher sie kommen. Sie fliegen in riesigen Schwärmen kleiner Schiffe und überrennen jeden, der nicht genug Feuerkraft mitbringt.","color":"9B6BD6","strength":1.75,"mix":[2,0.8,0.6,0.6],"focus":"weapon","counter":"Flächenwaffen und Trägerverbände: gegen Schwärme zählt die Zahl der Treffer."}
 ];
 const NPC_SHIP_POWER = [10,30,70,1000];
-const NPC_RULES = {"dangerSteps":[100,300,1000,4000],"stockHours":24,"regenMinutes":60,"heatPerRaid":1,"heatHalfLifeDays":3,"heatRegenFactor":0.15,"regenMinutesMin":20,"baseSpacingMin":2,"baseSpacingMax":3,"basePlanetMax":3,"lootFactors":[1,0.5,0.25,0.1],"strengthTopN":5,"takeoverMax":8,"outpostShare":0.5,"beginner":{"tierAPercent":30,"tierBPercent":25,"outpostMaxStage":3,"jitter":0.3}};
+const NPC_RULES = {"dangerSteps":[100,300,1000,4000],"stockHours":24,"regenMinutes":60,"heatPerRaid":1,"heatHalfLifeDays":3,"heatRegenFactor":0.15,"regenMinutesMin":20,"baseSpacingMin":2,"baseSpacingMax":3,"basePlanetMax":3,"lootFactors":[1,0.5,0.25,0.1],"strengthTopN":5,"takeoverMax":8,"outpostShare":1,"beginner":{"tierAPercent":0,"tierBPercent":0,"outpostMaxStage":7,"jitter":0.3}};
 // PIRATEN-KATALOG-ENDE
 
 const NPC_OWNER_BASE = 910000;
@@ -17720,6 +17722,38 @@ async function npcEnsureClanRow(sector, now) {
     return r.rows[0];
 }
 
+// NEU 08.12.2026 (Altan, Piraten-Umbau): naechste freie Festungs-Nummer eines Sektors (feste Festungen + Uebernahmen)
+async function npcNextFortressNumber(sector) {
+    const r = await pool.query("SELECT name FROM npc_bases WHERE sector_id = $1 AND origin NOT IN ('wanderer', 'camp', 'boss')", [sector]);
+    let max = 0;
+    for (const row of r.rows) {
+        const m = /-(?:Festung|Posten|Außenposten) (\d+)$/.exec(String(row.name || ''));
+        if (m) max = Math.max(max, parseInt(m[1], 10) || 0);
+    }
+    return max + 1;
+}
+
+// NEU 08.12.2026 (Altan): alte Namen einmalig umstellen - "-Posten N" -> "-Festung N", "-Aussenposten N" -> "-Festung <naechste Nummer>",
+// "-Lager" -> "-Kolonie". Idempotent (aendert nur Zeilen mit altem Namen); Register-Name (Galaxie-Ansicht) wird mitgezogen.
+async function npcRenameLegacyBases() {
+    let n = 0;
+    const setName = async (coord, name) => {
+        await pool.query('UPDATE npc_bases SET name = $2 WHERE coord = $1', [coord, name]);
+        await pool.query('UPDATE planet_registry SET planet_name = $2 WHERE coord = $1 AND kind = $3', [coord, name, NPC_REGISTRY_KIND]);
+        n++;
+    };
+    const posts = await pool.query("SELECT coord, name FROM npc_bases WHERE name LIKE '%-Posten %' AND name NOT LIKE '%-Außenposten %'");
+    for (const b of posts.rows) await setName(b.coord, b.name.replace(/-Posten (\d+)$/, '-Festung $1'));
+    const outs = await pool.query("SELECT coord, sector_id, name FROM npc_bases WHERE name LIKE '%-Außenposten %' ORDER BY sector_id, founded_at, coord");
+    for (const b of outs.rows) {
+        const nr = await npcNextFortressNumber(b.sector_id);
+        await setName(b.coord, b.name.replace(/-Außenposten \d+$/, '-Festung ' + nr));
+    }
+    const camps = await pool.query("SELECT coord, name FROM npc_bases WHERE origin = 'camp' AND name LIKE '%-Lager'");
+    for (const b of camps.rows) await setName(b.coord, b.name.replace(/-Lager$/, '-Kolonie'));
+    return n;
+}
+
 async function npcLogEvent(sector, kind, text) {
     try { await pool.query('INSERT INTO npc_events (sector_id, kind, text) VALUES ($1, $2, $3)', [sector, kind, String(text).slice(0, 300)]); }
     catch (e) { console.error('[Piraten] Ereignis-Log:', e.message); }
@@ -17763,7 +17797,7 @@ async function npcEnsureSector(sector, now) {
     let placed = 0, index = 0;
     for (const s of slots) {
         index++;
-        const name = `${clan.name}-Posten ${index}`;
+        const name = `${clan.name}-Festung ${index}`;   // 08.12.2026 (Altan): vorher "-Posten N"
         const order = [s.planet];
         for (let p = 1; p <= NPC_RULES.basePlanetMax; p++) if (p !== s.planet) order.push(p);   // Ersatz, falls der Wunschplanet schon belegt ist
         for (const p of order) {
@@ -17774,8 +17808,14 @@ async function npcEnsureSector(sector, now) {
     return placed;
 }
 
+let npcLegacyRenameDone = false;   // NEU 08.12.2026: alte Namen (Posten/Aussenposten/Lager) einmal je Serverstart umstellen
 async function npcEnsureAll(log) {
     const now = new Date();
+    if (!npcLegacyRenameDone) {
+        npcLegacyRenameDone = true;
+        try { const n = await npcRenameLegacyBases(); if (n > 0) console.log(`[Piraten] ${n} Stuetzpunkte auf neue Namen (Festung/Kolonie) umgestellt`); }
+        catch (e) { npcLegacyRenameDone = false; console.error('[Piraten] Umbenennung:', e.message); }
+    }
     for (const sec of galaxyOpenSectorList()) {
         if (npcEnsuredSectors.has(sec.id)) continue;
         try {
@@ -17795,8 +17835,8 @@ async function npcTakeOne(clan, clanRow, now) {
          ORDER BY updated_at ASC LIMIT 1`, [sector]);
     const row = cand.rows[0];
     if (!row) return null;
-    const count = (await pool.query("SELECT COUNT(*)::int AS n FROM npc_bases WHERE sector_id = $1 AND origin = 'takeover'", [sector])).rows[0].n;
-    const name = `${clan.name}-Außenposten ${count + 1}`;
+    // 08.12.2026 (Altan): uebernommene Planeten sind Festungen (vorher "-Aussenposten N"), Nummer nach der hoechsten Festung des Sektors
+    const name = `${clan.name}-Festung ${await npcNextFortressNumber(sector)}`;
     const upd = await pool.query(
         `UPDATE planet_registry SET owner_commander_id = $2, kind = $3, owner_name = $4, planet_name = $5, updated_at = now()
          WHERE coord = $1 AND kind = 'abandoned' RETURNING coord`, [row.coord, npcOwnerId(sector), NPC_REGISTRY_KIND, clan.name, name]);
@@ -17864,7 +17904,7 @@ async function npcPrepareDefense(coord, attackerCommanderId, now) {
         await pool.query(
             `INSERT INTO npc_bases (coord, sector_id, system_id, planet_number, origin, name, founded_at, ships, stock, last_update)
              VALUES ($1, $2, $3, $4, 'slot', $5, $6, '[]', '[0,0,0,0,0]', $6) ON CONFLICT (coord) DO NOTHING`,
-            [coord, sector, p[2], p[3], row.planet_name || 'Posten', now]);
+            [coord, sector, p[2], p[3], row.planet_name || 'Festung', now]);
         base = await npcLoadBase(coord);
         if (!base) throw new Error('Piratenstuetzpunkt nicht anlegbar: ' + coord);
         void clanRow0;
@@ -18180,7 +18220,8 @@ const NPC_ROAM = {
     planetsMax: 10,                   // Planeten 1-10 (Altan)
     preferredPlanets: [1, 2, 3, 10],  // zuerst diese (keine Startplaneten 4-9), die Startplaneten nur, wenn nichts anderes frei ist
     maxSpawnsPerTick: 60,
-    wanderer: { min: 1, max: 2, lifeMinHours: 24, lifeMaxHours: 48, respawnMinMinutes: 10, respawnMaxMinutes: 30, crateChance: 0.3, stock: [0, 150, 300, 90, 0] },
+    wanderer: { min: 1, max: 2, lifeMinHours: 24, lifeMaxHours: 48, respawnMinMinutes: 10, respawnMaxMinutes: 30, crateChance: 0.3, stock: [0, 150, 300, 90, 0],
+                containerChance: 0.3, containerStockFactor: 1.6 },   // 08.12.2026: 30 % der Streuner mit Containerschiff, dann 1,6-facher Vorrat
     camp:     { systemsPer: 2.5, respawnMinMinutes: 5, respawnMaxMinutes: 20, crateChance: 0.6, stock: [0, 600, 1200, 360, 0] },
     boss:     { startHour: 10, endHour: 2, hpMul: 1.25, crateChance: 1, stageBonus: 2, shipFactor: 1.5, wreckShare: 0.75, stock: [0, 30000, 60000, 18000, 0] }
 };
@@ -18207,16 +18248,20 @@ function npcBossName(sector, cycleKey) {
 // Zufallsbereich [a, b] (ganze Zahlen, beide inklusive); rnd = Zufallsquelle 0..1 (Tests)
 function npcRoamInt(rnd, a, b) { return a + Math.floor(rnd() * (b - a + 1)); }
 
+// 08.12.2026 (Altan): Streuner = fuer Spielanfaenger, "nur ein paar Warship01, ggf. auch ein Containerschiff" (kein Warship02 mehr)
 function npcWandererShips(clanStage, rnd) {
     const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     s[0] = npcRoamInt(rnd, 2, 4) + (clanStage >= 3 ? 1 : 0) + (clanStage >= 5 ? 1 : 0);
-    if (rnd() < (clanStage >= 4 ? 0.3 : 0.15)) s[1] = 1;
     return s;
 }
+// Containerschiff beim Streuner: kein Kampfwert, traegt mehr Beute (Vorrat x containerStockFactor)
+function npcWandererContainer(rnd) { return rnd() < NPC_ROAM.wanderer.containerChance ? 1 : 0; }
+// 08.12.2026 (Altan): Kolonie = "etwas staerker, wird auch von Warship02 und/oder Warship03 begleitet"
 function npcCampShips(clanStage, rnd) {
     const s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     s[0] = npcRoamInt(rnd, 4, 8);
-    s[1] = npcRoamInt(rnd, 0, 2) + Math.floor(clanStage / 3);
+    s[1] = npcRoamInt(rnd, 1, 3) + Math.floor(clanStage / 3);
+    s[2] = (rnd() < 0.5 ? 1 : 0) + (clanStage >= 4 ? 1 : 0);
     return s;
 }
 function npcBossStage(clanStage) { return Math.max(0, Math.min(NPC_STAGES.length - 1, (Number(clanStage) || 0) + NPC_ROAM.boss.stageBonus)); }
@@ -18298,10 +18343,12 @@ async function npcRoamInsert(spec, now) {
              VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (coord) DO NOTHING RETURNING coord`,
             [coord, spec.sector, spec.system, spec.planet, npcOwnerId(spec.sector), NPC_REGISTRY_KIND, spec.clanName, spec.name]);
         if (ins.rows.length === 0) { await client.query('ROLLBACK'); return null; }
+        const container = spec.container > 0 ? 1 : 0;   // NEU 08.12.2026: Containerschiff (nur Streuner) -> mehr Vorrat = mehr Beute
+        const stock = container ? spec.stock.map(v => Math.round(v * NPC_ROAM.wanderer.containerStockFactor)) : spec.stock;
         await client.query(
-            `INSERT INTO npc_bases (coord, sector_id, system_id, planet_number, origin, name, founded_at, ships, stock, last_update, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $7, $10) ON CONFLICT (coord) DO NOTHING`,
-            [coord, spec.sector, spec.system, spec.planet, spec.kind, spec.name, now, JSON.stringify(spec.ships), JSON.stringify(spec.stock), spec.expiresAt || null]);
+            `INSERT INTO npc_bases (coord, sector_id, system_id, planet_number, origin, name, founded_at, ships, stock, last_update, expires_at, container)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $7, $10, $11) ON CONFLICT (coord) DO NOTHING`,
+            [coord, spec.sector, spec.system, spec.planet, spec.kind, spec.name, now, JSON.stringify(spec.ships), JSON.stringify(stock), spec.expiresAt || null, container]);
         await client.query(
             `INSERT INTO npc_roam_log (kind, coord, sector_id, system_id, planet_number, name, cycle, ships, spawned_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
             [spec.kind, coord, spec.sector, spec.system, spec.planet, spec.name, spec.cycle || '', JSON.stringify(spec.ships), now, spec.expiresAt || null]);
@@ -18401,7 +18448,7 @@ async function npcRoamTick(log, nowArg, rndArg) {
                 const coord = await npcRoamInsert({
                     kind: 'wanderer', sector: sec.id, system: sys, planet, clanName: clan.name, name: `${clan.name}-Streuner`,
                     ships: npcWandererShips(clanStage, rnd), stock: W.stock.map(v => Math.round(v * (0.7 + rnd() * 0.6))),
-                    expiresAt: new Date(now.getTime() + lifeH * 3600000)
+                    expiresAt: new Date(now.getTime() + lifeH * 3600000), container: npcWandererContainer(rnd)
                 }, now);
                 if (!coord) { (taken.get(sys) || taken.set(sys, new Set()).get(sys)).add(planet); continue; }
                 (taken.get(sys) || taken.set(sys, new Set()).get(sys)).add(planet);
@@ -18424,7 +18471,7 @@ async function npcRoamTick(log, nowArg, rndArg) {
             const planet = npcRoamPickPlanet(sec.id, sys, taken.get(sys), rnd, null);
             if (planet === null) continue;
             const coord = await npcRoamInsert({
-                kind: 'camp', sector: sec.id, system: sys, planet, clanName: clan.name, name: `${clan.name}-Lager`,
+                kind: 'camp', sector: sec.id, system: sys, planet, clanName: clan.name, name: `${clan.name}-Kolonie`,   // 08.12.2026 (Altan): vorher "-Lager"
                 ships: npcCampShips(clanStage, rnd), stock: C.stock.map(v => Math.round(v * (0.7 + rnd() * 0.6)))
             }, now);
             (taken.get(sys) || taken.set(sys, new Set()).get(sys)).add(planet);
