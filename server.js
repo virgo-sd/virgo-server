@@ -1658,6 +1658,11 @@ async function initDatabase() {
             );
         `);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_processed_fleets_time ON processed_fleets (processed_at);`);
+        // NEU 08.12.2026 (§32b Reihenfolge): fluechtige Liste der Kolonisationsflotten, die der Tick unterwegs gesehen hat (Ziel + Ankunft).
+        // Wer FRUEHER ankommt, wird zuerst entschieden. Nur Commander-ID, keine Personendaten; Eintraege verfallen nach 2 Std. Nicht in DB_EXPORT_TABLES.
+        await pool.query(`CREATE TABLE IF NOT EXISTS colonize_watch (fleet_id TEXT PRIMARY KEY, coord TEXT NOT NULL, arrival_utc TIMESTAMPTZ NOT NULL,
+            commander_id INTEGER NOT NULL, seen_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_colonize_watch_coord ON colonize_watch (coord);`);
 
         // NEU: Angriffs-Verfolgung ("Angriffs-Akte"). Protokolliert pro
         // Angriffs-Flotte JEDEN Schritt des Lebenszyklus, dauerhaft und
@@ -6655,6 +6660,10 @@ app.post('/processFleet', async (req, res) => {
         // Flotte verarbeiten (Kampf oder Rückflug-Landung)
         const arrivalOut = {};   // NEU 08.12.2026 (§32b): Kolonisierung liefert den neuen Planeten zurueck
         const returnFleet = await processFleetArrival(playFabId, commander, fleet, now, arrivalOut);
+        if (returnFleet === COLONIZE_DEFER) {   // NEU 08.12.2026 (§32b): eine frueher angekommene Flotte ist zuerst dran
+            await releaseFleetClaim(fleet.fleetId);
+            return res.status(409).json({ success: false, waiting: true, error: 'Eine früher angekommene Flotte wird zuerst entschieden. Neuer Versuch gleich.' });   // LOCALIZE
+        }
 
         // WICHTIG: alte Flotte(n) aus der Liste entfernen (alle mit
         // gleicher fleetId, siehe Kommentar oben), ggf. neue
@@ -6673,7 +6682,7 @@ app.post('/processFleet', async (req, res) => {
 
     } catch (error) {
         console.error('[Server] Fehler:', error.message);
-        if (colonizeClaim) { try { await pool.query('DELETE FROM processed_fleets WHERE fleet_id = $1', [colonizeClaim]); } catch (e) { /* laeuft nach 5 Min. ab */ } }
+        if (colonizeClaim) await releaseFleetClaim(colonizeClaim);
         // NEU: Fehlschlag in der Angriffs-Akte vermerken, damit der
         // "Fehler melden"-Button im Client genau diesen Zeitpunkt und
         // diese Fehlermeldung anzeigen kann, statt dass die Flotte einfach
@@ -7156,6 +7165,7 @@ async function serverTickHandler(req, res) {
                         const fleet = commander.activeFleets[f];
                         if (!fleet || !fleet.arrivalUtc) continue;
                         if (fleet.hasArrived) { idsToRemove.add(fleet.fleetId); continue; }
+                        if (classifyFleetMission(fleet.mission) === 'colonize') await colonizeWatchSeen(fleet, commander);   // NEU 08.12.2026 (§32b Reihenfolge)
                         if (new Date(fleet.arrivalUtc) > now) continue;
 
                         // Nur Missionen bearbeiten, die der SERVER kennt. Alles andere (Verlegen,
@@ -7195,8 +7205,17 @@ async function serverTickHandler(req, res) {
                             const homeFleet = await processStationingArrival(playFabId, commander, fleet, now);
                             if (homeFleet) returnFleets.push(homeFleet);
                         } else if (missionKind === 'colonize') {
-                            // NEU 08.12.2026 (§32b, Support #6): Kolonisierung auch, wenn der Spieler offline ist
-                            const colHome = await processColonizeArrival(playFabId, commander, fleet, now, null);
+                            // NEU 08.12.2026 (§32b, Support #6): Kolonisierung auch, wenn der Spieler offline ist.
+                            // Fehler/Warten duerfen den Durchgang dieses Spielers NICHT abbrechen (sonst gingen andere Ergebnisse desselben Ticks verloren):
+                            // Flotte bleibt unveraendert liegen, Claim frei, naechster Tick versucht es erneut.
+                            let colHome = null;
+                            try { colHome = await processColonizeArrival(playFabId, commander, fleet, now, null); }
+                            catch (e) { console.warn(`[Kolonisation §32b] ${fleet.fleetId}: ${e.message} - neuer Versuch im naechsten Tick`); colHome = COLONIZE_DEFER; }
+                            if (colHome === COLONIZE_DEFER) {
+                                commander.activeFleets[f].hasArrived = false;
+                                await releaseFleetClaim(fleet.fleetId);
+                                continue;
+                            }
                             if (colHome) returnFleets.push(colHome);
                             log.push(`Kolonisation verarbeitet: ${fleet.fleetId} -> ${fleet.destinationCoord}`);
                         } else {
@@ -7297,6 +7316,7 @@ async function serverTickHandler(req, res) {
     // Spieler-Schleife oben, damit die Allianz-Aggregation die in DIESEM
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
     try { await siegeSweep(log, now); } catch (e) { console.error('[Belagerung] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§68)
+    await colonizeWatchSweep();   // NEU 08.12.2026 (§32b): Merkliste der Kolonisationsflotten
     try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
     try { await pool.query('DELETE FROM wreck_fields WHERE expires_at < now()'); await pool.query("DELETE FROM wreck_ops WHERE ends_at < now() - interval '1 hour'"); } catch (e) { console.error('[Wrackteile] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§69)
     await updateAllianceHighscore(log);
@@ -11281,6 +11301,9 @@ app.post('/planet/claim', async (req, res) => {
         // NEU 18.10.2026 (§31): Regeln der Besiedlung (Habitatentwicklung, erlaubte Planeten, Kolonie-Limit). Wiederholter Aufruf fuer einen schon eigenen Planeten bleibt idempotent.
         let terraformHours = 0;
         const already = await pool.query('SELECT owner_commander_id, terraform_until FROM planet_registry WHERE coord = $1', [coord]);
+        // NEU 08.12.2026 (§32b Reihenfolge): ein anderer Commander kam frueher an und ist noch nicht entschieden -> spaeter erneut (Client wiederholt nach 20 s)
+        if (!already.rows[0] && await colonizeEarlierBlocker(coord, '', new Date(), commanderId))
+            return res.status(503).json({ success: false, retry: true, error: 'Eine früher angekommene Flotte wird zuerst entschieden.' });   // LOCALIZE
         if (!(already.rows[0] && already.rows[0].owner_commander_id === commanderId)) {
             const rule = await colonizationRuleCheck(regCaller, commanderId, coord);
             if (!rule.ok) return res.status(rule.status || 403).json({ success: false, rule: !rule.retry, retry: !!rule.retry, error: rule.error });
@@ -15593,6 +15616,49 @@ function stationedBuildHomeFleet(ownerCommander, fromCoord, originCoord, fleet, 
 // #####################################################################
 const COLONIZE_TICK_GRACE_MS = 10 * 60 * 1000;
 const COLONY_SHIP_INDEX = 3;   // Ship03 = Kolonisationsschiff (Fleet.ships[3])
+// Reihenfolge (NEU 08.12.2026, Altan: "wichtig ist, dass der Planet nicht doppelt besiedelt wird"): Doppelt besiedelt werden kann ein Planet ohnehin nicht
+// (Register-Eintrag ist atomar). Hier geht es um FAIRNESS: wer zuerst ANKOMMT, gewinnt - nicht wer zuerst verarbeitet wird. Der Tick merkt sich
+// Kolonisationsflotten unterwegs (colonize_watch); vor der Entscheidung wird gewartet, solange eine frueher angekommene Flotte zum selben Ziel
+// noch offen ist. Schutz gegen ewiges Warten: nur Eintraege, die der Tick in den letzten 30 Min. gesehen hat und die hoechstens 60 Min. alt sind.
+const COLONIZE_DEFER = Object.freeze({ colonizeDeferred: true });   // Rueckgabe "warten" - niemals in activeFleets schreiben
+const COLONIZE_WATCH_SEEN_MIN = 30, COLONIZE_WATCH_MAX_WAIT_MIN = 60;
+
+async function releaseFleetClaim(fleetId) {
+    try { await pool.query('DELETE FROM processed_fleets WHERE fleet_id = $1', [fleetId]); } catch (e) { /* Claim laeuft nach 5 Min. ab */ }
+}
+async function colonizeWatchSeen(fleet, commander) {
+    try {
+        const coord = normalizeRegistryCoord(fleet.destinationCoord);
+        const arr = new Date(fleet.arrivalUtc);
+        if (!coord || !fleet.fleetId || isNaN(arr.getTime())) return;
+        await pool.query(
+            `INSERT INTO colonize_watch (fleet_id, coord, arrival_utc, commander_id, seen_at) VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (fleet_id) DO UPDATE SET coord = EXCLUDED.coord, arrival_utc = EXCLUDED.arrival_utc, seen_at = now()`,
+            [String(fleet.fleetId).slice(0, 80), coord, arr.toISOString(), Number(commander.commanderId) || 0]);
+    } catch (e) { console.error('[Kolonisation §32b] Merkliste:', e.message); }
+}
+async function colonizeWatchDone(fleetId) {
+    try { await pool.query('DELETE FROM colonize_watch WHERE fleet_id = $1', [fleetId]); } catch (e) { /* verfaellt */ }
+}
+async function colonizeWatchSweep() {
+    try { await pool.query("DELETE FROM colonize_watch WHERE seen_at < now() - interval '2 hours'"); } catch (e) { console.error('[Kolonisation §32b] Aufraeumen:', e.message); }
+}
+// Gibt die fleetId einer FRUEHER angekommenen, noch offenen Kolonisationsflotte zum selben Ziel zurueck (oder null).
+// Gleichstand: kleinere fleetId zuerst. exceptCommanderId: Flotten dieses Commanders ignorieren (/planet/claim kennt seine Flotte nicht).
+// Im Zweifel (Datenbankfehler) wird NICHT gewartet - doppelt besiedeln verhindert der atomare Register-Eintrag ohnehin.
+async function colonizeEarlierBlocker(coord, fleetId, arrival, exceptCommanderId) {
+    try {
+        const r = await pool.query(
+            `SELECT fleet_id FROM colonize_watch
+              WHERE coord = $1 AND fleet_id <> $2 AND commander_id <> $4
+                AND (arrival_utc < $3 OR (arrival_utc = $3 AND fleet_id < $2))
+                AND arrival_utc > now() - ($5 || ' minutes')::interval
+                AND seen_at > now() - ($6 || ' minutes')::interval
+              ORDER BY arrival_utc, fleet_id LIMIT 1`,
+            [coord, String(fleetId || ''), arrival.toISOString(), Number(exceptCommanderId) || 0, String(COLONIZE_WATCH_MAX_WAIT_MIN), String(COLONIZE_WATCH_SEEN_MIN)]);
+        return r.rows[0] ? r.rows[0].fleet_id : null;
+    } catch (e) { console.error('[Kolonisation §32b] Reihenfolge-Pruefung:', e.message); return null; }
+}
 
 function colonizeIntArray(arr, n) {
     const out = [];
@@ -15601,6 +15667,12 @@ function colonizeIntArray(arr, n) {
 }
 
 async function processColonizeArrival(playFabId, commander, fleet, now, out) {
+    const result = await processColonizeArrivalInner(playFabId, commander, fleet, now, out);
+    if (result !== COLONIZE_DEFER) await colonizeWatchDone(fleet.fleetId);   // entschieden (Kolonie oder Rueckflug) -> blockiert niemanden mehr
+    return result;
+}
+
+async function processColonizeArrivalInner(playFabId, commander, fleet, now, out) {
     const coord = normalizeRegistryCoord(fleet.destinationCoord);
     const commanderId = Number(commander.commanderId);
     const homeWith = async (subject, text) => {
@@ -15633,6 +15705,14 @@ async function processColonizeArrival(playFabId, commander, fleet, now, out) {
         terraformUntilIso = before.rows[0].terraform_until ? new Date(before.rows[0].terraform_until).toISOString() : '';
     } else {
         if (before.rows[0]) return await homeWith('Kolonisation fehlgeschlagen', `Kolonisation von ${coord} fehlgeschlagen: Planet bereits besiedelt.`);   // LOCALIZE
+        // Reihenfolge: kam eine andere Flotte frueher an und ist noch offen? Dann zuerst die (diese Flotte bleibt liegen)
+        let myArrival = new Date(fleet.arrivalUtc);
+        if (isNaN(myArrival.getTime()) || myArrival > now) myArrival = now;
+        const blocker = await colonizeEarlierBlocker(coord, fleet.fleetId, myArrival, 0);
+        if (blocker) {
+            console.log(`[Kolonisation §32b] ${fleet.fleetId} wartet auf frueher angekommene Flotte ${blocker} (${coord})`);
+            return COLONIZE_DEFER;
+        }
         const rule = await colonizationRuleCheck({ playFabId }, commanderId, coord);
         if (!rule.ok) {
             if (rule.retry) throw new Error('Kolonisationsregeln gerade nicht pruefbar: ' + rule.error);
@@ -15677,7 +15757,8 @@ async function processColonizeArrival(playFabId, commander, fleet, now, out) {
     let body = `Das Terraforming von ${coord} hat begonnen. Der Planet gehört dir schon, ist aber erst nach Abschluss voll nutzbar.`;   // LOCALIZE
     if (terraformUntilIso) body += ` Fertig am ${formatTimestamp(new Date(terraformUntilIso))} Uhr. Greift ein Feind an und gewinnt, bricht das Terraforming ab.`;   // LOCALIZE
     else body = `${coord} ist jetzt deine Kolonie.`;   // LOCALIZE
-    await sendMail(commander, 'Kolonisierung', body, 3);   // 3 = MailCategory.Colony
+    try { await sendMail(commander, 'Kolonisierung', body, 3); }   // 3 = MailCategory.Colony; darf nach dem Eintrag nicht mehr werfen (siehe oben)
+    catch (e) { console.error('[Kolonisation §32b] Mail fehlgeschlagen:', e.message); }
     console.log(`[Kolonisation §32b] ${commanderId} besiedelt ${coord}${resumed ? ' (fortgesetzt)' : ''}, Terraforming bis ${terraformUntilIso || '-'}`);
     if (out) out.colony = { coord, planet, nextColonyNumber: Number(commander.nextColonyNumber) || 1 };
     return null;
@@ -15851,6 +15932,7 @@ app.post('/fleets/recall', async (req, res) => {
         if (!claimed) return res.status(409).json({ success: false, error: 'Die Flotte wird gerade verarbeitet.' });         // LOCALIZE
         commander.activeFleets = commander.activeFleets.filter(f => !(f && f.fleetId === fleetId)).concat([r.home]);
         await stationedSaveCommanderData(caller.playFabId, commander);
+        await colonizeWatchDone(fleetId);   // NEU 08.12.2026 (§32b): zurueckgerufene Kolonisationsflotte blockiert niemanden mehr
         res.json({ success: true, oldFleetId: fleetId, fleet: r.home });
     } catch (error) {
         console.error('[Flotte] recall Fehler:', error.message);
