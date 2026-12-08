@@ -57,6 +57,7 @@
 //  §53  PRIVATNACHRICHTEN (dm_messages/dm_reads, GET /dm/conversations|with|unread|find, POST /dm/send|delete; Beziehungsfarbe, Spamschutz); steht VOR §11
 //  §54  AGI AITAN IM CHAT (agi_messages, GET /agi/messages, POST /agi/command; Begruessung, Krieg/Frieden/Buendnis, neue Sektoren); steht VOR §11
 //  §56  PLAYFAB-SCHUTZ UND WARTERAUM (pfCall-Tor mit Prioritaeten, 429-Abwarten, 503 statt Abmelden, /gate/enter|poll|report|status); steht VOR §02b
+//  §73  FLOTTEN-LOGBUCH (fleet_journal, GET/POST /fleets/journal; 3 Tage, je Spieler nur die eigenen Flotten, Pruefung verschollen/doppelt); steht hinter §32b
 //  §55  OEFFENTLICHE CHATS (public_chat, GET/POST /chat/:kanal, POST /chat/:kanal/delete; Global 0, Handel 1, Event 3; Zwischenspeicher, kein PlayFab); steht VOR §11
 //  §45  KONTO AENDERN: E-MAIL UND PASSWORT (POST /account/change-email, /account/password-link; verlangen das aktuelle Passwort); steht VOR §21
 //  §44  PASSWORT-BESTAETIGUNG FUER HEIKLE AKTIONEN (verifyAccountPassword; Konto loeschen verlangt das Passwort, wenn ACCOUNT_DELETE_NEEDS_PASSWORD=true); steht VOR §21
@@ -1663,6 +1664,12 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS colonize_watch (fleet_id TEXT PRIMARY KEY, coord TEXT NOT NULL, arrival_utc TIMESTAMPTZ NOT NULL,
             commander_id INTEGER NOT NULL, seen_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_colonize_watch_coord ON colonize_watch (coord);`);
+        // NEU 08.12.2026 (§73 Flotten-Logbuch): je Flotte Start/Aktion/Landung/Ende, 3 Tage. Fluechtig: nicht in DB_EXPORT_TABLES, beim Server-Reset nicht mitnehmen.
+        await pool.query(`CREATE TABLE IF NOT EXISTS fleet_journal (id BIGSERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, fleet_id TEXT NOT NULL, parent_id TEXT,
+            kind TEXT NOT NULL, mission INTEGER, from_coord TEXT, to_coord TEXT, ships INTEGER, lost INTEGER, arrival_utc TIMESTAMPTZ, note TEXT, source TEXT,
+            at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_fleet_journal_fleet_kind ON fleet_journal (fleet_id, kind);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_fleet_journal_cmd_at ON fleet_journal (commander_id, at);`);
 
         // NEU: Angriffs-Verfolgung ("Angriffs-Akte"). Protokolliert pro
         // Angriffs-Flotte JEDEN Schritt des Lebenszyklus, dauerhaft und
@@ -6659,11 +6666,13 @@ app.post('/processFleet', async (req, res) => {
 
         // Flotte verarbeiten (Kampf oder Rückflug-Landung)
         const arrivalOut = {};   // NEU 08.12.2026 (§32b): Kolonisierung liefert den neuen Planeten zurueck
+        await fleetJournalStart(commander, fleet, null, 'gesehen');   // NEU 08.12.2026 (§73)
         const returnFleet = await processFleetArrival(playFabId, commander, fleet, now, arrivalOut);
         if (returnFleet === COLONIZE_DEFER) {   // NEU 08.12.2026 (§32b): eine frueher angekommene Flotte ist zuerst dran
             await releaseFleetClaim(fleet.fleetId);
             return res.status(409).json({ success: false, waiting: true, error: 'Eine früher angekommene Flotte wird zuerst entschieden. Neuer Versuch gleich.' });   // LOCALIZE
         }
+        await fleetJournalArrival(commander, fleet, classifyFleetMission(fleet.mission), returnFleet || null);   // NEU 08.12.2026 (§73)
 
         // WICHTIG: alte Flotte(n) aus der Liste entfernen (alle mit
         // gleicher fleetId, siehe Kommentar oben), ggf. neue
@@ -7166,6 +7175,7 @@ async function serverTickHandler(req, res) {
                         if (!fleet || !fleet.arrivalUtc) continue;
                         if (fleet.hasArrived) { idsToRemove.add(fleet.fleetId); continue; }
                         if (classifyFleetMission(fleet.mission) === 'colonize') await colonizeWatchSeen(fleet, commander);   // NEU 08.12.2026 (§32b Reihenfolge)
+                        await fleetJournalStart(commander, fleet, null, 'gesehen');   // NEU 08.12.2026 (§73): Sicherheitsnetz, falls der Client den Start nicht gemeldet hat
                         if (new Date(fleet.arrivalUtc) > now) continue;
 
                         // Nur Missionen bearbeiten, die der SERVER kennt. Alles andere (Verlegen,
@@ -7186,6 +7196,7 @@ async function serverTickHandler(req, res) {
 
                         commander.activeFleets[f].hasArrived = true;
                         const missionNum = fleet.mission;
+                        const rfCountBefore = returnFleets.length;   // NEU 08.12.2026 (§73): neue Rueckflug-Flotte dieser Ankunft erkennen
 
                         if (missionKind === 'combat') {
                             const returnFleet = await resolveCombat(playFabId, commander, fleet, now, log);
@@ -7227,6 +7238,7 @@ async function serverTickHandler(req, res) {
                             log.push(`Mission ${missionNum} nicht verfuegbar, Flotte ${fleet.fleetId} kehrt zurueck`);
                         }
 
+                        await fleetJournalArrival(commander, fleet, missionKind, returnFleets.length > rfCountBefore ? returnFleets[returnFleets.length - 1] : null);   // NEU 08.12.2026 (§73)
                         idsToRemove.add(fleet.fleetId);
                         changed = true;
                     }
@@ -7317,6 +7329,7 @@ async function serverTickHandler(req, res) {
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
     try { await siegeSweep(log, now); } catch (e) { console.error('[Belagerung] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§68)
     await colonizeWatchSweep();   // NEU 08.12.2026 (§32b): Merkliste der Kolonisationsflotten
+    await fleetJournalSweep();    // NEU 08.12.2026 (§73): Logbuch nur 3 Tage
     try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
     try { await pool.query('DELETE FROM wreck_fields WHERE expires_at < now()'); await pool.query("DELETE FROM wreck_ops WHERE ends_at < now() - interval '1 hour'"); } catch (e) { console.error('[Wrackteile] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§69)
     await updateAllianceHighscore(log);
@@ -13841,6 +13854,7 @@ async function siegeReleaseFleet(row, asAttack, attackMode, now) {
     if (!Array.isArray(commander.activeFleets)) commander.activeFleets = [];
     commander.activeFleets.push(out);
     await stationedSaveCommanderData(row.owner_playfab_id, commander);
+    await fleetJournalStart(commander, out, stored.fleetId, 'aus_belagerung');   // NEU 08.12.2026 (§73)
     return out;
 }
 
@@ -15463,6 +15477,7 @@ async function terraformAbort(commander, coord, planet, now, reasonText) {
             mission: 0, warships, ships, ressources: carried,
             isReturnFlight: false, hasArrived: false, engineLevel: 1, fuelFactor: 1
         };
+        fleetJournalStart(commander, fleet, null, 'terraform_abbruch');   // NEU 08.12.2026 (§73), wirft nie
         if (!Array.isArray(commander.activeFleets)) commander.activeFleets = [];
         commander.activeFleets.push(fleet);
     }
@@ -15597,6 +15612,7 @@ function stationedBuildHomeFleet(ownerCommander, fromCoord, originCoord, fleet, 
     };
     if (!Array.isArray(ownerCommander.activeFleets)) ownerCommander.activeFleets = [];
     ownerCommander.activeFleets.push(home);
+    fleetJournalStart(ownerCommander, home, fleet.fleetId, 'heimflug');   // NEU 08.12.2026 (§73), wirft nie
     return home;
 }
 
@@ -15763,6 +15779,163 @@ async function processColonizeArrivalInner(playFabId, commander, fleet, now, out
     if (out) out.colony = { coord, planet, nextColonyNumber: Number(commander.nextColonyNumber) || 1 };
     return null;
 }
+
+// #####################################################################
+// §73  FLOTTEN-LOGBUCH (NEU 08.12.2026, Altan: "wenn ein Spieler seine Flotte vermisst, in den aktuellsten Logs nach einem Fehler suchen koennen")
+//      Je Flotte: start (Client meldet nach dem Speichern, der Server traegt zusaetzlich jede gesehene Flotte ein), aktion (Kampf, Bergung, Belagerung,
+//      Stationierung abgewiesen, Rueckruf ...), landung (Rueckflug/Verlegen gelandet), ende (keine Landung: kolonisiert, stationiert, keine Rueckkehr).
+//      Jeder Spieler sieht NUR seine eigenen Eintraege (GET /fleets/journal). 3 Tage, dann geloescht; nicht im DB-Export (Server-Reset: nicht mitnehmen).
+//      Pruefung (beim Abruf): Start ohne Landung/Ende/Nachfolger, nicht mehr unterwegs, 30 Min. nach Ankunft -> "verschollen"; Landung ohne Start;
+//      zweite Landung/Aktion/Ende derselben Flotte -> "doppelt" (UNIQUE fleet_id+kind); Rueckflug einer schon beendeten Flotte -> "nach_ende".
+//      Nur Protokoll - aendert nie Spielstand. Fehler hier werden geschluckt (das Logbuch darf keine Flotte aufhalten).
+// #####################################################################
+const FLEET_JOURNAL_DAYS = 3, FLEET_JOURNAL_MAX_ROWS = 3000, FLEET_JOURNAL_LOST_MIN = 30;
+const FLEET_JOURNAL_CLIENT_NOTES = ['', 'gestartet', 'verlegt', 'verladen', 'entladen', 'geliefert', 'rueckflug'];
+function fleetJournalShips(f) { return f ? sumArray(f.warships) + sumArray(f.ships) : 0; }
+function fleetJournalParentOf(id) { const m = /^(.+)-(R|S\d+|H\d+|C\d+)$/.exec(String(id || '')); return m ? m[1] : null; }
+
+async function fleetJournalAdd(commanderId, fleet, kind, note, parentId, extra) {
+    try {
+        if (!fleet || !fleet.fleetId || !commanderId) return false;
+        extra = extra || {};
+        const arr = fleet.arrivalUtc ? new Date(fleet.arrivalUtc) : null;
+        const vals = [Number(commanderId), String(fleet.fleetId).slice(0, 80), parentId ? String(parentId).slice(0, 80) : fleetJournalParentOf(fleet.fleetId),
+            kind, Number.isFinite(Number(fleet.mission)) ? Number(fleet.mission) : null, fleet.originCoord || null, fleet.destinationCoord || null,
+            extra.ships !== undefined ? extra.ships : fleetJournalShips(fleet), extra.lost !== undefined ? extra.lost : null,
+            arr && !isNaN(arr.getTime()) ? arr.toISOString() : null, note || '', extra.source || 'server'];
+        const r = await pool.query(
+            `INSERT INTO fleet_journal (commander_id, fleet_id, parent_id, kind, mission, from_coord, to_coord, ships, lost, arrival_utc, note, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (fleet_id, kind) DO NOTHING RETURNING id`, vals);
+        if (r.rows.length > 0) return true;
+        if (kind !== 'start') {   // dieselbe Flotte landet/kaempft/endet ein zweites Mal -> rot im Logbuch
+            vals[3] = 'doppelt'; vals[10] = kind;
+            await pool.query(
+                `INSERT INTO fleet_journal (commander_id, fleet_id, parent_id, kind, mission, from_coord, to_coord, ships, lost, arrival_utc, note, source)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (fleet_id, kind) DO NOTHING`, vals);
+            console.warn(`[Logbuch §73] ${fleet.fleetId}: ${kind} ein zweites Mal (doppelt)`);
+        }
+        return false;
+    } catch (e) { console.error('[Logbuch §73] Eintrag:', e.message); return false; }
+}
+const fleetJournalStartSeen = new Set();   // Start schon eingetragen -> Tick fragt nicht jede Minute erneut die DB
+async function fleetJournalStart(commander, fleet, parentId, note) {
+    if (!commander || !fleet || fleet.hasArrived || !fleet.fleetId) return false;
+    const key = String(fleet.fleetId);
+    if (fleetJournalStartSeen.has(key)) return false;
+    const ok = await fleetJournalAdd(commander.commanderId, fleet, 'start', note || 'gestartet', parentId, {});
+    if (fleetJournalStartSeen.size > 20000) fleetJournalStartSeen.clear();
+    fleetJournalStartSeen.add(key);
+    return ok;
+}
+// Nach der Ankunft (Tick und /processFleet). produced = neue Rueckflug-Flotte dieser Ankunft oder null.
+async function fleetJournalArrival(commander, fleet, kind, produced) {
+    if (!commander || !fleet || produced === COLONIZE_DEFER) return;
+    const id = commander.commanderId;
+    const before = fleetJournalShips(fleet);
+    const after = produced ? fleetJournalShips(produced) : 0;
+    const lost = Math.max(0, before - after);
+    const withChild = async (note) => {
+        await fleetJournalAdd(id, fleet, 'aktion', note, null, { lost });
+        await fleetJournalAdd(id, produced, 'start', 'rueckflug', fleet.fleetId, {});
+    };
+    if (kind === 'return') return fleetJournalAdd(id, fleet, 'landung', 'gelandet', null, {});
+    if (kind === 'combat') return produced ? withChild('kampf') : fleetJournalAdd(id, fleet, 'ende', 'keine_rueckkehr', null, { lost: before });
+    if (kind === 'stationing') return produced ? withChild('stationierung_abgewiesen') : fleetJournalAdd(id, fleet, 'ende', 'stationiert', null, {});
+    if (kind === 'salvage') return produced ? withChild('bergung') : fleetJournalAdd(id, fleet, 'ende', 'keine_rueckkehr', null, { lost: before });
+    if (kind === 'siege') return produced ? withChild('belagerung') : fleetJournalAdd(id, fleet, 'ende', 'belagerung', null, {});
+    if (kind === 'colonize') return produced ? withChild('kolonisierung_abgewiesen') : fleetJournalAdd(id, fleet, 'ende', 'kolonisiert', null, {});
+    if (kind === 'unsupported') return produced ? withChild('nicht_verfuegbar') : null;
+}
+async function fleetJournalSweep() {
+    try { await pool.query(`DELETE FROM fleet_journal WHERE at < now() - interval '${FLEET_JOURNAL_DAYS} days'`); }
+    catch (e) { console.error('[Logbuch §73] Aufraeumen:', e.message); }
+}
+
+// Pruefung beim Abruf. rows = Eintraege des Spielers (3 Tage), activeIds = Flotten, die laut Kommandodaten noch unterwegs sind.
+function fleetJournalProblems(rows, activeIds, now) {
+    const byFleet = new Map(), children = new Map();
+    for (const r of rows) {
+        if (!byFleet.has(r.fleet_id)) byFleet.set(r.fleet_id, {});
+        byFleet.get(r.fleet_id)[r.kind] = r;
+        if (r.parent_id && r.kind === 'start') { if (!children.has(r.parent_id)) children.set(r.parent_id, []); children.get(r.parent_id).push(r); }
+    }
+    const problems = [];
+    for (const [fid, k] of byFleet) {
+        if (k.doppelt) problems.push({ fleetId: fid, code: 'doppelt', detail: k.doppelt.note || '', at: k.doppelt.at });
+        if (k.start && !k.landung && !k.ende && !children.has(fid) && !activeIds.has(fid)) {
+            const arr = k.start.arrival_utc ? new Date(k.start.arrival_utc).getTime() : new Date(k.start.at).getTime() + 6 * 3600 * 1000;
+            if (now.getTime() > arr + FLEET_JOURNAL_LOST_MIN * 60 * 1000) problems.push({ fleetId: fid, code: 'verschollen', detail: '', at: k.start.at, ships: k.start.ships });
+        }
+        if ((k.landung || k.aktion || k.ende) && !k.start) {
+            const parent = fleetJournalParentOf(fid);
+            const anyRow = k.landung || k.aktion || k.ende;
+            const parentKnown = (anyRow.parent_id && byFleet.has(anyRow.parent_id)) || (parent && byFleet.has(parent));
+            // abgeleitete IDs (…-R/-H/-S/-C), deren Vorgaenger aelter als 3 Tage ist, sind kein Fehler
+            if (!parentKnown && !parent) problems.push({ fleetId: fid, code: 'ohne_start', detail: '', at: anyRow.at });
+        }
+        if (k.start && k.start.parent_id && byFleet.has(k.start.parent_id)) {
+            const pk = byFleet.get(k.start.parent_id);
+            const ended = pk.landung || (pk.ende && ['kolonisiert', 'keine_rueckkehr'].includes(pk.ende.note) ? pk.ende : null);
+            if (ended && new Date(ended.at) < new Date(k.start.at)) problems.push({ fleetId: fid, code: 'nach_ende', detail: k.start.parent_id, at: k.start.at, ships: k.start.ships });
+        }
+    }
+    problems.sort((a, b) => new Date(b.at) - new Date(a.at));
+    return problems;
+}
+
+app.get('/fleets/journal', async (req, res) => {
+    const commanderId = parseInt(req.query.commanderId, 10);
+    if (!commanderId) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    const caller = await requireCaller(req, res, { commanderId });
+    if (!caller) return;
+    try {
+        const r = await pool.query(
+            `SELECT fleet_id, parent_id, kind, mission, from_coord, to_coord, ships, lost, arrival_utc, note, source, at FROM fleet_journal
+             WHERE commander_id = $1 AND at > now() - interval '${FLEET_JOURNAL_DAYS} days' ORDER BY at DESC, id DESC LIMIT ${FLEET_JOURNAL_MAX_ROWS}`, [commanderId]);
+        let activeIds = new Set(), activeKnown = true;
+        try {
+            const c = await stationedLoadCommanderData(caller.playFabId);
+            for (const f of (c && c.activeFleets) || []) if (f && f.fleetId) activeIds.add(f.fleetId);
+        } catch (e) { activeKnown = false; }
+        const problems = activeKnown ? fleetJournalProblems(r.rows, activeIds, new Date()) : [];
+        const iso = d => (d ? new Date(d).toISOString() : '');
+        res.json({ success: true, days: FLEET_JOURNAL_DAYS,
+            entries: r.rows.slice(0, 400).map(x => ({ at: iso(x.at), fleetId: x.fleet_id, parentId: x.parent_id || '', kind: x.kind, mission: x.mission === null ? -1 : x.mission,
+                from: x.from_coord || '', to: x.to_coord || '', ships: x.ships || 0, lost: x.lost === null ? -1 : x.lost, arrivalUtc: iso(x.arrival_utc), note: x.note || '', source: x.source || '' })),
+            problems: problems.slice(0, 50).map(p => ({ fleetId: p.fleetId, code: p.code, detail: p.detail || '', at: iso(p.at), ships: p.ships || 0 })) });
+    } catch (error) {
+        console.error('[Logbuch §73] lesen:', error.message);
+        res.status(500).json({ success: false, error: 'Logbuch gerade nicht verfügbar.' });   // LOCALIZE
+    }
+});
+
+// Der Client meldet Starts (nach dem Speichern) und Ereignisse, die nur er verarbeitet (Verlegen/Verladen/Transport zu eigenen Planeten).
+app.post('/fleets/journal', async (req, res) => {
+    const b = req.body || {};
+    const commanderId = parseInt(b.commanderId, 10);
+    if (!commanderId) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    const caller = await requireCaller(req, res, { commanderId });
+    if (!caller) return;
+    const idOk = v => new RegExp('^F-' + commanderId + '-[A-Za-z0-9-]{1,40}$').test(String(v || ''));
+    const kind = String(b.kind || '');
+    const note = String(b.noteCode || '');
+    if (!idOk(b.fleetId) || (b.parentId && !idOk(b.parentId)) || !['start', 'aktion', 'landung'].includes(kind) || !FLEET_JOURNAL_CLIENT_NOTES.includes(note))
+        return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    if (rateLimited('journal|' + caller.playFabId, 60, 60 * 1000)) return res.status(429).json({ success: false, error: 'Zu viele Einträge.' });
+    try {
+        const cnt = await pool.query(`SELECT COUNT(*)::int AS n FROM fleet_journal WHERE commander_id = $1 AND at > now() - interval '${FLEET_JOURNAL_DAYS} days'`, [commanderId]);
+        if (cnt.rows[0].n >= FLEET_JOURNAL_MAX_ROWS) return res.json({ success: true, skipped: true });
+        const num = (v, max) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 0 ? Math.min(n, max) : 0; };
+        const fleet = { fleetId: String(b.fleetId), mission: num(b.mission, 20), originCoord: normalizeRegistryCoord(b.from) || null, destinationCoord: normalizeRegistryCoord(b.to) || null,
+            arrivalUtc: b.arrivalUtc && !isNaN(new Date(b.arrivalUtc).getTime()) ? new Date(b.arrivalUtc).toISOString() : null };
+        await fleetJournalAdd(commanderId, fleet, kind, note, b.parentId || null, { ships: num(b.ships, 100000000), source: 'client' });
+        res.json({ success: true });
+    } catch (error) {
+        console.error('[Logbuch §73] melden:', error.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+// §73-ENDE
 
 async function processStationingArrival(playFabId, commander, fleet, now) {
     // NEU 13.11.2026 (§60): Flottenstart serverseitig pruefen; Verstoss: nicht stationieren, Flotte kehrt heim
@@ -15933,6 +16106,8 @@ app.post('/fleets/recall', async (req, res) => {
         commander.activeFleets = commander.activeFleets.filter(f => !(f && f.fleetId === fleetId)).concat([r.home]);
         await stationedSaveCommanderData(caller.playFabId, commander);
         await colonizeWatchDone(fleetId);   // NEU 08.12.2026 (§32b): zurueckgerufene Kolonisationsflotte blockiert niemanden mehr
+        await fleetJournalAdd(commander.commanderId, fleet, 'aktion', 'zurueckgerufen', null, {});   // NEU 08.12.2026 (§73)
+        await fleetJournalStart(commander, r.home, fleetId, 'heimflug');
         res.json({ success: true, oldFleetId: fleetId, fleet: r.home });
     } catch (error) {
         console.error('[Flotte] recall Fehler:', error.message);
