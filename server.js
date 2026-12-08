@@ -5841,8 +5841,8 @@ async function agiAnswer(word, arg, callerId) {
         const colonies = await q("SELECT COUNT(*)::int AS n FROM planet_registry WHERE kind = 'player'");
         const pirates = await q("SELECT COUNT(*)::int AS n FROM planet_registry WHERE kind = 'pirate'");
         const open = galaxyOpenSectorList().length;
-        return ['Serverstatistik: ' + players + ' Commander · ' + alliances + ' Allianzen · ' + colonies + ' Kolonien · ' + pirates + ' Piratenposten · ' + open + ' offene Sektoren.',
-            'Server statistics: ' + players + ' Commanders · ' + alliances + ' alliances · ' + colonies + ' colonies · ' + pirates + ' pirate outposts · ' + open + ' open sectors.'];
+        return ['Serverstatistik: ' + players + ' Commander · ' + alliances + ' Allianzen · ' + colonies + ' Kolonien · ' + pirates + ' Piratenstützpunkte · ' + open + ' offene Sektoren.',
+            'Server statistics: ' + players + ' Commanders · ' + alliances + ' alliances · ' + colonies + ' colonies · ' + pirates + ' pirate bases · ' + open + ' open sectors.'];
     }
     if (word === 'playerstats') {
         let id = parseInt(String(arg).replace(/[^0-9]/g, ''), 10);
