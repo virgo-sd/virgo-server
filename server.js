@@ -15807,6 +15807,9 @@ async function fleetJournalAdd(commanderId, fleet, kind, note, parentId, extra) 
             `INSERT INTO fleet_journal (commander_id, fleet_id, parent_id, kind, mission, from_coord, to_coord, ships, lost, arrival_utc, note, source)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (fleet_id, kind) DO NOTHING RETURNING id`, vals);
         if (r.rows.length > 0) return true;
+        if (kind === 'start' && parentId) {   // Tick hat den Rueckflug zuerst gesehen (ohne Vorgaenger) -> Vorgaenger nachtragen
+            await pool.query(`UPDATE fleet_journal SET parent_id = $1 WHERE fleet_id = $2 AND kind = 'start' AND parent_id IS NULL AND commander_id = $3`, [vals[2], vals[1], vals[0]]);
+        }
         if (kind !== 'start') {   // dieselbe Flotte landet/kaempft/endet ein zweites Mal -> rot im Logbuch
             vals[3] = 'doppelt'; vals[10] = kind;
             await pool.query(
@@ -15860,9 +15863,15 @@ function fleetJournalProblems(rows, activeIds, now) {
         if (r.parent_id && r.kind === 'start') { if (!children.has(r.parent_id)) children.set(r.parent_id, []); children.get(r.parent_id).push(r); }
     }
     const problems = [];
+    // Verlegen/Transport/Verladen (Mission 0/1/2) landet nur im Client. Alte Clients melden das nicht -> dort kein "verschollen",
+    // solange dieser Spieler noch nie etwas vom (neuen) Client gemeldet hat.
+    let firstClientAt = Infinity;
+    for (const r of rows) if (r.source === 'client') firstClientAt = Math.min(firstClientAt, new Date(r.at).getTime());
+    const clientOnly = m => m === null || m === undefined || m === 0 || m === 1 || m === 2;
+    const watched = st => !clientOnly(st.mission) || new Date(st.at).getTime() >= firstClientAt;
     for (const [fid, k] of byFleet) {
         if (k.doppelt) problems.push({ fleetId: fid, code: 'doppelt', detail: k.doppelt.note || '', at: k.doppelt.at });
-        if (k.start && !k.landung && !k.ende && !children.has(fid) && !activeIds.has(fid)) {
+        if (k.start && !k.landung && !k.ende && !children.has(fid) && !activeIds.has(fid) && watched(k.start)) {
             const arr = k.start.arrival_utc ? new Date(k.start.arrival_utc).getTime() : new Date(k.start.at).getTime() + 6 * 3600 * 1000;
             if (now.getTime() > arr + FLEET_JOURNAL_LOST_MIN * 60 * 1000) problems.push({ fleetId: fid, code: 'verschollen', detail: '', at: k.start.at, ships: k.start.ships });
         }
