@@ -9085,12 +9085,14 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             let pirateKills = 0;
             for (let i = 0; i < 10; i++) pirateKills += Math.max(0, (npcCtx.before[i] || 0) - (defenderAfterWarships[i] || 0));
             // GEAENDERT 02.12.2026 (T1): Abschlag je Posten (lootFactor) und "grau"-Pruefung (Kampfkraft Flotte gegen Posten vor dem Kampf)
-            const crateItem = await pirateCrateDecide(attackerCommander.commanderId, destCoord, pirateKills, undefined,
-                { factor: npcCtx.lootFactor * (npcCtx.crateFactor === undefined ? 1 : npcCtx.crateFactor), attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });   // 05.12.2026: Streuner/Lager seltener
-            if (crateItem) {
-                await pirateCrateRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, crateItem);
-                report.lootCrate = crateItem;
-                log.push(`Piraten-Kiste ${crateItem} fuer ${attackerCommander.commanderId} (Rueckflug ${attackerFleet.fleetId}-R)`);
+            // GEAENDERT 08.12.2026 (Support #11): mehrere Kisten je nach Ziel (PIRATE_CRATE_COUNTS); Streuner/Lager/Boss immer, auch wenn "grau"
+            const crates = await pirateCrateDecideList(attackerCommander.commanderId, pirateKills, npcCtx,
+                { attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });
+            for (const crateItem of crates) await pirateCrateRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, crateItem);
+            if (crates.length > 0) {
+                report.lootCrate = crates[0];
+                report.pirateCrates = crates;
+                log.push(`Piraten-Kisten ${crates.join(', ')} fuer ${attackerCommander.commanderId} (Rueckflug ${attackerFleet.fleetId}-R)`);
             }
         } catch (e) { console.error('[Piraten-Kiste] Entscheidung fehlgeschlagen:', e.message); }
         // NEU 05.12.2026 (§71): Piraten-Plunder (Schalter PLUNDER) - gleiche Bedingungen wie die Kiste, eigene Wuerfe und Tagesgrenze
@@ -9559,8 +9561,12 @@ async function processReturn(playFabId, commander, fleet, log) {
     // NEU 08.11.2026 (§58): Piraten-Kiste kommt mit der Flotte an
     let crateLine = '';
     try {
-        const crate = await pirateCrateClaim(playFabId, fleet.fleetId, fleet.destinationCoord);
-        if (crate) crateLine = ` Beute: 1x ${inventoryItemLabel(crate)} liegt auf ${fleet.destinationCoord}.`;   // LOCALIZE
+        const crates = await pirateCrateClaimAll(playFabId, fleet.fleetId, fleet.destinationCoord);   // GEAENDERT 08.12.2026: mehrere Kisten
+        if (crates.length > 0) {
+            const byId = {};
+            for (const c of crates) byId[c] = (byId[c] || 0) + 1;
+            crateLine = ` Beute: ${Object.keys(byId).map(c => byId[c] + 'x ' + inventoryItemLabel(c)).join(', ')} ${crates.length === 1 ? 'liegt' : 'liegen'} auf ${fleet.destinationCoord}.`;   // LOCALIZE
+        }
     } catch (e) { console.error('[Piraten-Kiste] Rueckflug:', e.message); }
     // NEU 05.12.2026 (§71): Plunder kommt mit der Flotte an (ortlos im Inventar)
     try {
@@ -12607,23 +12613,69 @@ async function pirateCrateDecide(commanderId, coord, kills, rng, opts) {
     return 'crate_res_' + Math.min(4, Math.floor(r * 5)) + '_t';
 }
 
+// NEU 08.12.2026 (Support #11, Altan: "etwas mehr Beute muss es schon sein"): MEHRERE Kisten je Sieg, je nach Ziel.
+//   Streuner  immer mind. 1 Kiste (auch wenn die eigene Flotte viel staerker ist), groessere Streuner (Clan-Stufe 3 / 5) je +1
+//   Lager     2 Kisten, Clan-Stufe 3 / 5 je +1
+//   Boss      4 Kisten, Clan-Stufe 3 / 5 je +1 (bekommt, wer ihn niederringt)
+//   Posten    nach Stufe des Postens: 1 (Stufe 0-1), 2 (2-3), 3 (4-5), 4 (6-7); jede Kiste mit Wiederholungsabschlag (lootFactor); graue Posten weiter nichts
+// Streuner/Lager/Boss verschwinden nach der Niederlage (§70) -> kein Dauerfarmen am selben Ort; Tagesdeckel PIRATE_CRATE_DAILY_MAX gilt fuer alles zusammen.
+const PIRATE_CRATE_COUNTS = {
+    wanderer: { base: 1, plusAtStage: [3, 5], grey: false },
+    camp:     { base: 2, plusAtStage: [3, 5], grey: false },
+    boss:     { base: 4, plusAtStage: [3, 5], grey: false },
+    post:     { base: 1, plusAtStage: [2, 4, 6], grey: true }
+};
+function pirateCrateCount(special, stage) {
+    const rule = PIRATE_CRATE_COUNTS[special] || PIRATE_CRATE_COUNTS.post;
+    const s = Math.max(0, Math.floor(Number(stage) || 0));
+    return rule.base + rule.plusAtStage.filter(x => s >= x).length;
+}
+// ctx = npcCtx aus npcPrepareDefense (special, stageIdx = Clan-Stufe, state.stageIdx = Stufe des Postens, lootFactor). Gibt eine Liste von Kisten-Schluesseln.
+async function pirateCrateDecideList(commanderId, kills, ctx, opts, rng) {
+    if (!(Number(kills) >= PIRATE_CRATE_MIN_KILLS) || !ctx) return [];
+    const o = opts || {};
+    const special = ctx.special || '';
+    const rule = PIRATE_CRATE_COUNTS[special] || PIRATE_CRATE_COUNTS.post;
+    const attackerPower = Number(o.attackerPower) || 0, npcPower = Number(o.npcPower) || 0;
+    if (rule.grey && npcPower > 0 && attackerPower >= npcPower * PIRATE_CRATE_GREY_RATIO) return [];   // grau: harmloser Posten
+    const day = await pool.query("SELECT COUNT(*)::int AS n FROM pirate_crate_loot WHERE commander_id = $1 AND created_at > now() - interval '24 hours'", [Number(commanderId)]);
+    const room = PIRATE_CRATE_DAILY_MAX - day.rows[0].n;
+    if (room <= 0) return [];
+    const stage = special ? ctx.stageIdx : (ctx.state && ctx.state.stageIdx !== undefined ? ctx.state.stageIdx : ctx.stageIdx);
+    const count = pirateCrateCount(special, stage);
+    const factor = special ? 1 : Math.max(0, Math.min(1, ctx.lootFactor === undefined ? 1 : Number(ctx.lootFactor)));
+    const rnd = typeof rng === 'function' ? rng : Math.random;
+    const out = [];
+    for (let i = 0; i < count && out.length < room; i++) {
+        if (factor < 1 && !(rnd() < factor)) continue;
+        out.push('crate_res_' + Math.min(4, Math.floor(rnd() * 5)) + '_t');
+    }
+    return out;
+}
+
 async function pirateCrateRecord(commanderId, returnFleetId, coord, itemId) {
     await pool.query('INSERT INTO pirate_crate_loot (commander_id, fleet_id, coord, item_id) VALUES ($1, $2, $3, $4)', [Number(commanderId), String(returnFleetId), String(coord), itemId]);
 }
 
-// Beim Landen der Rueckflug-Flotte: die Kiste ins Inventar legen (genau einmal). Gibt den Schluessel zurueck oder null.
-async function pirateCrateClaim(playFabId, returnFleetId, atCoord) {   // atCoord (NEU §65): Planet, auf dem die Flotte landet
+// Beim Landen der Rueckflug-Flotte: ALLE Kisten dieser Flotte ins Inventar legen (je Zeile genau einmal). Gibt die gutgeschriebenen Schluessel zurueck.
+// GEAENDERT 08.12.2026: vorher wurde nur die erste Zeile gutgeschrieben (bei mehreren Kisten waeren die anderen als "vergeben" markiert, aber verloren gewesen).
+async function pirateCrateClaimAll(playFabId, returnFleetId, atCoord) {   // atCoord (NEU §65): Planet, auf dem die Flotte landet
     const r = await pool.query('UPDATE pirate_crate_loot SET granted = true WHERE fleet_id = $1 AND granted = false RETURNING id, item_id', [String(returnFleetId)]);
-    if (r.rows.length === 0) return null;
-    const row = r.rows[0];
-    try {
-        await inventoryGrant(playFabId, row.item_id, 1, atCoord);
-        return row.item_id;
-    } catch (e) {
-        console.error('[Piraten-Kiste] Gutschrift fehlgeschlagen (Flotte ' + returnFleetId + '), bleibt offen:', e.message);
-        try { await pool.query('UPDATE pirate_crate_loot SET granted = false WHERE id = $1', [row.id]); } catch (e2) { console.error('[Piraten-Kiste] FREIGABE FEHLGESCHLAGEN:', e2.message); }
-        return null;
+    const out = [];
+    for (const row of r.rows) {
+        try {
+            await inventoryGrant(playFabId, row.item_id, 1, atCoord);
+            out.push(row.item_id);
+        } catch (e) {
+            console.error('[Piraten-Kiste] Gutschrift fehlgeschlagen (Flotte ' + returnFleetId + '), bleibt offen:', e.message);
+            try { await pool.query('UPDATE pirate_crate_loot SET granted = false WHERE id = $1', [row.id]); } catch (e2) { console.error('[Piraten-Kiste] FREIGABE FEHLGESCHLAGEN:', e2.message); }
+        }
     }
+    return out;
+}
+async function pirateCrateClaim(playFabId, returnFleetId, atCoord) {
+    const got = await pirateCrateClaimAll(playFabId, returnFleetId, atCoord);
+    return got.length > 0 ? got[0] : null;
 }
 // Admin-Werkzeug (Spieler-Info-Feld): #gift | #gift <ID> | #gift reset <ID> [Art Index] | #gift add <ID> <Art> <Index> <Menge>    (Art: resource | warship | ship)
 async function buildGiftAdminReport(raw) {
