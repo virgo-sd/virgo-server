@@ -13751,6 +13751,7 @@ async function wreckSalvageArrival(playFabId, commander, fleet, now) {
     const workMs = workShips * WRECK.minutesPerShip * 60000;
     const rf = back();
     rf.arrivalUtc = new Date(Date.parse(rf.arrivalUtc) + workMs).toISOString();   // die Arbeit am Feld verlaengert die Reise (siehe wreck_ops fuer die Anzeige am Feld)
+    rf.workUntilUtc = new Date(now.getTime() + workMs).toISOString();   // NEU 08.12.2026 (Support #8): bis hier "Bergungsarbeiten" anzeigen, danach "Rueckkehr"
     try {
         await pool.query('INSERT INTO wreck_ops (fleet_id, coord, commander_id, commander_name, ships, started_at, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fleet_id) DO NOTHING',
             [fleet.fleetId, coord, Number(commander.commanderId), String(commander.visibleName || commander.commanderName || ''), workShips, now, new Date(now.getTime() + workMs)]);
