@@ -12592,7 +12592,7 @@ async function giftTransportLimits(playFabId, commander, commanderId, thisFleetI
 // GEAENDERT 02.12.2026 (T1): Kiste bei JEDEM Sieg mit mindestens 1 zerstoertem Schiff (vorher 10). Deckel 10 je 24 h (vorher 2).
 // Abschlag je Stuetzpunkt: die Fall-Wahrscheinlichkeit ist der Beute-Faktor des Postens (1. Angriff 100 %, 2. 50 %, 3. 25 %, danach 10 % je 24 h; npcCtx.lootFactor).
 // Graue Ziele (eigene Flotte mindestens PIRATE_CRATE_GREY_RATIO mal so stark wie der Posten) geben keine Kiste. Alle Zahlen hier anpassbar.
-const PIRATE_CRATE_MIN_KILLS = 1, PIRATE_CRATE_DAILY_MAX = 10, PIRATE_CRATE_GREY_RATIO = 8;
+const PIRATE_CRATE_MIN_KILLS = 1, PIRATE_CRATE_DAILY_MAX = 10, PIRATE_CRATE_GREY_RATIO = 10;   // 08.12.2026 (Altan): Grau ab 10-fach (vorher 8)
 
 // Wuerfelt, ob (und welche) Kiste faellt. Gibt den Inventar-Schluessel der HANDELBAREN Kleinen Kiste oder null.
 // opts (alle optional): factor = Beute-Faktor des Postens 0..1 (Standard 1), attackerPower/npcPower = Kampfkraft (fuer "grau"), roll = Zufall fuer den Faktor (nur Tests).
@@ -17638,7 +17638,9 @@ function npcPowerOf(ships) {
 // NEU 02.12.2026 (T2 Gegner-Einschaetzung): Farbstufe eines Postens RELATIV zur eigenen Flotte (wie bei World of Warcraft).
 // ratio = Kampfkraft der Flotte / Kampfkraft des Postens. Grenzen VORLAEUFIG, werden mit dem Kampfsimulator an echten Verlusten kalibriert.
 // Muss mit dem Client (EnemyAssessment.cs) uebereinstimmen. Gegen echte Spieler gibt es KEINE Einschaetzung (bleibt verborgen).
-const NPC_ASSESS = [ { tier: 'grey', min: 8 }, { tier: 'green', min: 3 }, { tier: 'yellow', min: 1.8 }, { tier: 'orange', min: 1.3 }, { tier: 'red', min: 0.6 }, { tier: 'skull', min: 0 } ];
+// GEAENDERT 08.12.2026 (Altan): Grau > 10-fach, Gruen 5-10, Gelb 2-5, Orange 1-2 (fast gleich), Rot = Gegner staerker (Niederlage, Schiffe ziehen sich zurueck),
+// Totenkopf = Kriegsverhaeltnisse (Komplettverlust moeglich). Grenze Rot/Totenkopf bleibt 0,6 (vorher 8 / 3 / 1,8 / 1,3 / 0,6).
+const NPC_ASSESS = [ { tier: 'grey', min: 10 }, { tier: 'green', min: 5 }, { tier: 'yellow', min: 2 }, { tier: 'orange', min: 1 }, { tier: 'red', min: 0.6 }, { tier: 'skull', min: 0 } ];
 const NPC_GREY_LOOT_FACTOR = 0.25;   // graue Posten: ein Viertel der Beute (und nie eine Kiste, siehe PIRATE_CRATE_GREY_RATIO)
 function npcAssessOf(attackerPower, npcPower) {
     const a = Number(attackerPower) || 0, n = Number(npcPower) || 0;
