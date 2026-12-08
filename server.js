@@ -6651,7 +6651,8 @@ app.post('/processFleet', async (req, res) => {
         }
 
         // Flotte verarbeiten (Kampf oder Rückflug-Landung)
-        const returnFleet = await processFleetArrival(playFabId, commander, fleet, now);
+        const arrivalOut = {};   // NEU 08.12.2026 (§32b): Kolonisierung liefert den neuen Planeten zurueck
+        const returnFleet = await processFleetArrival(playFabId, commander, fleet, now, arrivalOut);
 
         // WICHTIG: alte Flotte(n) aus der Liste entfernen (alle mit
         // gleicher fleetId, siehe Kommentar oben), ggf. neue
@@ -6666,7 +6667,7 @@ app.post('/processFleet', async (req, res) => {
             Permission: 'Private'
         });
 
-        res.json({ success: true, returnFleetCreated: !!returnFleet });
+        res.json(Object.assign({ success: true, returnFleetCreated: !!returnFleet }, arrivalOut.colony ? { colony: arrivalOut.colony } : {}));
 
     } catch (error) {
         console.error('[Server] Fehler:', error.message);
@@ -6815,8 +6816,9 @@ function classifyFleetMission(mission) {
     if (m === 6 || m === 'stationing') return 'stationing';   // NEU 18.10.2026 (§33)
     if (m === 11 || m === 'salvage') return 'salvage';        // NEU 03.12.2026 (§67)
     if (m === 12 || m === 'siege') return 'siege';            // NEU 03.12.2026 (§68)
-    if (m === undefined || m === null || m === 0 || m === 1 || m === 2 || m === 4 ||
-        m === 'transfer' || m === 'transport' || m === 'verladen' || m === 'colonize' || m === 'colonization')
+    if (m === 4 || m === 'colonize' || m === 'colonization') return 'colonize';   // NEU 08.12.2026 (§32b, Support #6): Kolonisierung macht der Server
+    if (m === undefined || m === null || m === 0 || m === 1 || m === 2 ||
+        m === 'transfer' || m === 'transport' || m === 'verladen')
         return 'client';
     return 'unsupported';
 }
@@ -6857,7 +6859,8 @@ function mergeCommanderForTickWrite(originalJson, mine, freshJson) {
         if (same(mine[key], original[key])) continue;                 // der Tick hat dieses Feld nicht veraendert
         if (key === 'activeFleets') mergeById('activeFleets', 'fleetId');
         else if (key === 'inbox') mergeById('inbox', 'mailId');
-        else if (key === 'activeBuildOrders') mergeById('activeBuildOrders', buildOrderKey);   // NEU 02.12.2026: vom Tick abgeschlossene Bauten entfernen, neue des Clients behalten
+        else if (key === 'activeBuildOrders') mergeById('activeBuildOrders', buildOrderKey);
+        else if (key === 'colonies') mergeById('colonies', x => x);   // NEU 08.12.2026 (§32b): vom Tick neu besiedelte Kolonie nicht verlieren   // NEU 02.12.2026: vom Tick abgeschlossene Bauten entfernen, neue des Clients behalten
         else if (key === 'activeResearch') {
             // Tick hat die Forschung abgeschlossen (null). Nur leeren, wenn der Client keine andere gestartet hat.
             const fr = fresh.activeResearch, orig = original.activeResearch;
@@ -7157,6 +7160,9 @@ async function serverTickHandler(req, res) {
                         // verarbeitet - siehe classifyFleetMission.
                         const missionKind = classifyFleetMission(fleet.mission);
                         if (missionKind === 'client') continue;
+                        // NEU 08.12.2026 (§32b): Kolonisation erst nach COLONIZE_TICK_GRACE_MS - ein angemeldeter Client meldet die Ankunft sofort
+                        // ueber /processFleet (neuer Client) bzw. verarbeitet sie selbst (alter Client); der Tick holt nur Abwesende nach.
+                        if (missionKind === 'colonize' && now.getTime() - new Date(fleet.arrivalUtc).getTime() < COLONIZE_TICK_GRACE_MS) continue;
 
                         // Race-Guard: wird diese Flotte gerade zeitgleich woanders
                         // verarbeitet (z.B. Client-Request über /processFleet)?
@@ -7185,6 +7191,11 @@ async function serverTickHandler(req, res) {
                             // NEU 18.10.2026 (§33): Flotte wird beim Gastgeber stationiert (oder kehrt heim, wenn das nicht geht)
                             const homeFleet = await processStationingArrival(playFabId, commander, fleet, now);
                             if (homeFleet) returnFleets.push(homeFleet);
+                        } else if (missionKind === 'colonize') {
+                            // NEU 08.12.2026 (§32b, Support #6): Kolonisierung auch, wenn der Spieler offline ist
+                            const colHome = await processColonizeArrival(playFabId, commander, fleet, now, null);
+                            if (colHome) returnFleets.push(colHome);
+                            log.push(`Kolonisation verarbeitet: ${fleet.fleetId} -> ${fleet.destinationCoord}`);
                         } else {
                             // Mission noch nicht verfuegbar (Stationieren/Spionage/Invasion/Sprengung):
                             // Flotte mit Fracht zurueckschicken statt sie zu loeschen.
@@ -9584,7 +9595,7 @@ function applyResearch(commander, type, level) {
     if (map[type]) commander[map[type]] = level;
 }
 
-async function processFleetArrival(playFabId, commander, fleet, now) {
+async function processFleetArrival(playFabId, commander, fleet, now, out) {
     const mission = fleet.mission;
     if (mission === 3 || mission === 'Attack')
         return await resolveCombat(playFabId, commander, fleet, now, []);
@@ -9601,6 +9612,7 @@ async function processFleetArrival(playFabId, commander, fleet, now) {
     const kind = classifyFleetMission(mission);
     if (kind === 'salvage') return await processSalvageArrival(playFabId, commander, fleet, now);
     if (kind === 'siege') return await processSiegeArrival(playFabId, commander, fleet, now);
+    if (kind === 'colonize') return await processColonizeArrival(playFabId, commander, fleet, now, out || null);   // NEU 08.12.2026 (§32b)
     // FIX 04.12.2026 (gleiche Ursache wie oben): Missionen, die der Server noch nicht kennt (Invasion 8, Spionage 7, Sprengung 9 ...),
     // wurden hier stillschweigend verworfen - der Tick schickt sie mit Fracht heim und schreibt eine Mail (Zeilen ~7125). Jetzt gleich.
     if (kind === 'unsupported') {
@@ -15564,6 +15576,110 @@ function stationedBuildHomeFleet(ownerCommander, fromCoord, originCoord, fleet, 
 
 // ---- Ankunft einer Stationierungs-Flotte (Tick und /processFleet) ----
 // Rueckgabe: Rueckflug-Flotte (wenn die Stationierung nicht moeglich ist) oder null (stationiert). Aendert commander (Mail), Speichern macht der Aufrufer.
+// #####################################################################
+// §32b KOLONISIERUNG IM SERVER (NEU 08.12.2026, Support #6 "Kolonisierung startet erst beim Login")
+//      Bisher verarbeitete nur der Client die Ankunft eines Kolonisationsschiffs (FleetManager -> /planet/claim) - wer offline war,
+//      verlor Zeit bis zum Login. Jetzt ist der SERVER die einzige Abschluss-Stelle: der Client meldet die Ankunft ueber /processFleet,
+//      der Tick holt Abwesende nach (COLONIZE_TICK_GRACE_MS nach der Ankunft, damit alte Clients, die noch selbst besiedeln, zuerst dran sind).
+//      Ablauf wie /planet/claim + FleetManager.HandleColonization: Flottenstart-Pruefung (§60), Kolonisationsschiff an Bord, Regeln (§31),
+//      atomarer Eintrag im Register (wer zuerst kommt) mit Terraforming AB DER ANKUNFT (§32), neuer Planet (Schiffe/Fracht gelandet, ein
+//      Kolonisationsschiff verbraucht, Gebaeude 0), Kolonie in commander.colonies, Mail. Belegt/verboten: Mail + Rueckflug mit allem.
+//      Netz-/Datenfehler: Exception -> die Flotte bleibt liegen und wird erneut versucht (wie bei Rueckfluegen).
+//      Wiederholbar: steht der Planet schon fuer diesen Spieler im Register, aber noch nicht in seiner Kolonieliste (Abbruch mitten drin),
+//      wird mit derselben Terraforming-Zeit fertig gemacht.
+// #####################################################################
+const COLONIZE_TICK_GRACE_MS = 10 * 60 * 1000;
+const COLONY_SHIP_INDEX = 3;   // Ship03 = Kolonisationsschiff (Fleet.ships[3])
+
+function colonizeIntArray(arr, n) {
+    const out = [];
+    for (let i = 0; i < n; i++) { const v = Array.isArray(arr) ? Number(arr[i]) : 0; out.push(Number.isFinite(v) && v > 0 ? Math.floor(v) : 0); }
+    return out;
+}
+
+async function processColonizeArrival(playFabId, commander, fleet, now, out) {
+    const coord = normalizeRegistryCoord(fleet.destinationCoord);
+    const commanderId = Number(commander.commanderId);
+    const homeWith = async (subject, text) => {
+        await sendMail(commander, subject, `${text} Die Flotte kehrt nach ${fleet.originCoord} zurück.`, 0);   // LOCALIZE
+        return buildReturnFleet(fleet, now, fleet.warships || [0,0,0,0,0,0,0,0,0,0], fleet.ressources);
+    };
+
+    // §60: Flottenstart pruefen (Antrieb, Reichweite, Laderaum, Flugzeit)
+    const launchProblem = fleetLaunchProblem(fleet, commander);
+    if (launchProblem) {
+        await fleetLaunchRejected(commander, fleet, launchProblem, null);
+        return buildReturnFleet(fleet, now, fleet.warships || [0,0,0,0,0,0,0,0,0,0], fleet.ressources);
+    }
+    if (!coord || !coordInGalaxyLimits(coord) || !commanderId)
+        return await homeWith('Kolonisation fehlgeschlagen', `Kolonisation von ${fleet.destinationCoord} nicht möglich: ungültiges Ziel.`);   // LOCALIZE
+    const ships = colonizeIntArray(fleet.ships, 6);
+    if (ships[COLONY_SHIP_INDEX] < 1)
+        return await homeWith('Kolonisation fehlgeschlagen', `Kolonisation von ${coord} nicht möglich: kein Kolonisationsschiff in der Flotte.`);   // LOCALIZE
+
+    const colonies = Array.isArray(commander.colonies) ? commander.colonies : (commander.colonies = []);
+    if (colonies.includes(coord))
+        return await homeWith('Kolonisation fehlgeschlagen', `Kolonisation von ${coord} nicht nötig: der Planet gehört dir bereits.`);   // LOCALIZE
+
+    await healRegistryFromTitleData(coord);   // wirft bei Fehler -> spaeter erneut
+
+    const before = await pool.query('SELECT owner_commander_id, terraform_until FROM planet_registry WHERE coord = $1', [coord]);
+    let terraformUntilIso = '';
+    const resumed = !!(before.rows[0] && Number(before.rows[0].owner_commander_id) === commanderId);
+    if (resumed) {
+        terraformUntilIso = before.rows[0].terraform_until ? new Date(before.rows[0].terraform_until).toISOString() : '';
+    } else {
+        if (before.rows[0]) return await homeWith('Kolonisation fehlgeschlagen', `Kolonisation von ${coord} fehlgeschlagen: Planet bereits besiedelt.`);   // LOCALIZE
+        const rule = await colonizationRuleCheck({ playFabId }, commanderId, coord);
+        if (!rule.ok) {
+            if (rule.retry) throw new Error('Kolonisationsregeln gerade nicht pruefbar: ' + rule.error);
+            return await homeWith('Kolonisation nicht möglich', `Kolonisation von ${coord} nicht möglich: ${rule.error}`);   // LOCALIZE
+        }
+        const hours = rule.terraformHours || 0;
+        // Terraforming beginnt mit der ANKUNFT der Flotte (nicht erst mit der Verarbeitung)
+        let arrivalMs = new Date(fleet.arrivalUtc).getTime();
+        if (!Number.isFinite(arrivalMs) || arrivalMs > now.getTime()) arrivalMs = now.getTime();
+        terraformUntilIso = hours > 0 ? new Date(arrivalMs + hours * 3600 * 1000).toISOString() : '';
+        const prof = await verifiedProfile({ commanderId, playFabId }, commander.visibleName, null);
+        const [g, sec, sys, n] = coord.split(':').map(Number);
+        const ins = await pool.query(
+            `INSERT INTO planet_registry (coord, galaxy_id, sector_id, system_id, planet_number, owner_commander_id, kind, owner_name, planet_name, terraform_until)
+             VALUES ($1, $2, $3, $4, $5, $6, 'player', $7, '', $8) ON CONFLICT (coord) DO NOTHING RETURNING coord`,
+            [coord, g, sec, sys, n, commanderId, prof.name, terraformUntilIso || null]);
+        if (ins.rows.length === 0)
+            return await homeWith('Kolonisation fehlgeschlagen', `Kolonisation von ${coord} fehlgeschlagen: Planet bereits besiedelt.`);   // LOCALIZE
+    }
+
+    // Neuer Planet: Gebaeude 0 (Kommandozentrale + Startrohstoffe gibt es beim Abschluss des Terraformings, §32), Schiffe und Fracht gelandet
+    const colonyNumber = Math.max(1, Number(commander.nextColonyNumber) || 1);
+    const name = colonies.length === 0 ? 'Heimat' : `Kolonie ${String(colonyNumber).padStart(2, '0')}`;   // LOCALIZE (wie Commander.GenerateColonyName)
+    if (colonies.length > 0) commander.nextColonyNumber = colonyNumber + 1;
+    ships[COLONY_SHIP_INDEX] -= 1;
+    const planet = {
+        name, planetNumber: Number(coord.split(':')[3]) || 0,
+        ownerPlayerId: commanderId, ownerName: commander.visibleName || '',
+        terraformUntilUtc: terraformUntilIso, terraformAborted: false,
+        ressources: colonizeIntArray(fleet.ressources, 5),
+        buildings: new Array(20).fill(0),
+        warships: colonizeIntArray(fleet.warships, 10),
+        ships,
+        towers: [0, 0, 0],
+        lastProductionTickUtc: ''
+    };
+    if (!terraformUntilIso) planet.buildings[0] = 1;   // Startplatz-Phase ohne Terraforming (wie /planet/claim mit 0 Stunden)
+    const planetKey = terraformPlanetKey(coord);
+    await playfabServer('/Server/UpdateUserData', { PlayFabId: playFabId, Data: { [planetKey]: JSON.stringify(planet) }, Permission: 'Private' });
+
+    colonies.push(coord);
+    let body = `Das Terraforming von ${coord} hat begonnen. Der Planet gehört dir schon, ist aber erst nach Abschluss voll nutzbar.`;   // LOCALIZE
+    if (terraformUntilIso) body += ` Fertig am ${formatTimestamp(new Date(terraformUntilIso))} Uhr. Greift ein Feind an und gewinnt, bricht das Terraforming ab.`;   // LOCALIZE
+    else body = `${coord} ist jetzt deine Kolonie.`;   // LOCALIZE
+    await sendMail(commander, 'Kolonisierung', body, 3);   // 3 = MailCategory.Colony
+    console.log(`[Kolonisation §32b] ${commanderId} besiedelt ${coord}${resumed ? ' (fortgesetzt)' : ''}, Terraforming bis ${terraformUntilIso || '-'}`);
+    if (out) out.colony = { coord, planet, nextColonyNumber: Number(commander.nextColonyNumber) || 1 };
+    return null;
+}
+
 async function processStationingArrival(playFabId, commander, fleet, now) {
     // NEU 13.11.2026 (§60): Flottenstart serverseitig pruefen; Verstoss: nicht stationieren, Flotte kehrt heim
     const launchProblem = fleetLaunchProblem(fleet, commander);
