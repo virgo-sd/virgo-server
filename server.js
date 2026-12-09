@@ -9220,7 +9220,7 @@ function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
 //      NICHT geprueft (eigene Etappe "Besitz serverseitig"): ob die Schiffe auf dem Startplaneten wirklich vorhanden waren.
 //      Zahlen = Spiegel von FlightModel.cs und den Schiffs-Assets (Ship Assets/*.asset). Aenderungen immer an BEIDEN Stellen.
 // #####################################################################
-const FLIGHT_RANGE = [0, 45, 180, 1000000, 1000000];                                   // Reichweite je Antrieb 1-4 in Punkten
+const FLIGHT_RANGE = [0, 1000000, 1000000, 1000000, 1000000];                           // Reichweite je Antrieb 1-4 in Punkten. GEAENDERT 09.12.2026 (Altan): KEINE harte Reichweite mehr - die natuerliche Grenze ist der Treibstoff im Laderaum (frueher 45/180/unbegrenzt)
 const FLIGHT_WARSHIP_FUEL = [[4,0,0,0],[6,0,0,0],[8,15,0,0],[20,50,60,90],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0]];
 const FLIGHT_SHIP_FUEL    = [[1,0,0,0],[10,25,60,90],[15,40,100,150],[20,0,0,0],[20,50,0,0],[20,0,0,0]];
 const FLIGHT_WARSHIP_SLOTS = { transport: [0,0,7,20,300,1000,1500,2500,5000,20000], use: [1,2,4,0,0,0,0,0,0,0] };
