@@ -9221,9 +9221,10 @@ function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
 //      Zahlen = Spiegel von FlightModel.cs und den Schiffs-Assets (Ship Assets/*.asset). Aenderungen immer an BEIDEN Stellen.
 // #####################################################################
 const FLIGHT_RANGE = [0, 1000000, 1000000, 1000000, 1000000];                           // Reichweite je Antrieb 1-4 in Punkten. GEAENDERT 09.12.2026 (Altan): KEINE harte Reichweite mehr - die natuerliche Grenze ist der Treibstoff im Laderaum (frueher 45/180/unbegrenzt)
-const FLIGHT_WARSHIP_FUEL = [[4,0,0,0],[6,0,0,0],[8,15,0,0],[20,50,60,90],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0]];
-const FLIGHT_SHIP_FUEL    = [[1,0,0,0],[10,25,60,90],[15,40,100,150],[20,0,0,0],[20,50,0,0],[20,0,0,0]];
-const FLIGHT_WARSHIP_SLOTS = { transport: [0,0,7,20,300,1000,1500,2500,5000,20000], use: [1,2,4,0,0,0,0,0,0,0] };
+// GEAENDERT 10.12.2026 (Altan, Planung Vault "Antriebe und Reisen in der Galaxie"): neue Treibstoffwerte; Spiegel von FlightModel.cs (Engine04 gesperrt, alte Werte 90 nicht neu festgelegt)
+const FLIGHT_WARSHIP_FUEL = [[6,0,0,0],[13,0,0,0],[61,76,0,0],[215,295,355,90],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0]];
+const FLIGHT_SHIP_FUEL    = [[1,0,0,0],[50,75,100,90],[15,40,100,150],[355,555,777,0],[20,50,0,0],[20,0,0,0]];
+const FLIGHT_WARSHIP_SLOTS = { transport: [0,0,2,20,300,1000,1500,2500,5000,20000], use: [1,2,4,0,0,0,0,0,0,0] };   // Warship03 = Mini-Traeger, 2 Plaetze (vorher 7)
 const FLIGHT_SHIP_SLOTS    = { transport: [0,4,250,0,0,0], use: [1,0,0,0,100,100] };
 const FLIGHT_TIME_TOLERANCE = 0.75;                                                    // Ankunft - Abflug muss mindestens so viel der Soll-Flugzeit betragen
 const FLIGHT_MIN_FUEL_SPEED = 0.25;                                                    // kleinster erlaubter Geschwindigkeitsfaktor beim Treibstoff (Client: 100/50/25 %)
@@ -10483,7 +10484,8 @@ const V2_WARSHIPS = [
 const V2_IDEAL_RATIO = [6, 3, 2, 1];                          // Warship01 : 02 : 03 : 04
 // NEU 08.11.2026 (Nutzer): EIN Laderaum je Schiff - die Asset-Werte (Warship01-04: 1.000/1.700/2.800/4.600; Ship00-05: 50/50.000/100.000/10.000 ...) gelten fuer Transport UND Beute
 // (Kopie von TRANSPORT_CARGO_WARSHIP / TRANSPORT_CARGO_SHIP, §29 - ein Test vergleicht beide). Frueher rechnete die Beute nur mit einem Zehntel (100/170/280/460) und 1.000 je Zivilschiff.
-const V2_CARGO_WARSHIP = [1000, 1700, 2800, 4600, 77, 129, 215, 359, 599, 999];
+// GEAENDERT 10.12.2026 (Altan): Warship01-04 = 50/100/600/4.500 (vorher 1.000/1.700/2.800/4.600), Spiegel der Ship Assets
+const V2_CARGO_WARSHIP = [50, 100, 600, 4500, 77, 129, 215, 359, 599, 999];
 const V2_CARGO_SHIP    = [50, 50000, 100000, 10000, 10000, 10000];
 
 // NEU 03.12.2026 (K1): Kampfregeln (Rueckzug/Kapitulation/Verlustdeckel, §25). COMBAT_RULES = off (Standard) | shadow (rechnet mit, nur Log) | on (gilt).
@@ -14888,7 +14890,7 @@ app.post('/towers/import', async (req, res) => {
 // #####################################################################
 
 // Laderaum je Schiff (MUSS zu den Unity-Assets passen: Assets/Ship Assets/*.asset, Stand 07.10.2026)
-const TRANSPORT_CARGO_WARSHIP = [1000, 1700, 2800, 4600, 77, 129, 215, 359, 599, 999];
+const TRANSPORT_CARGO_WARSHIP = [50, 100, 600, 4500, 77, 129, 215, 359, 599, 999];   // GEAENDERT 10.12.2026 (Altan), gleich V2_CARGO_WARSHIP
 const TRANSPORT_CARGO_SHIP    = [50, 50000, 100000, 10000, 10000, 10000];
 const TRANSPORT_MISSION_TRANSPORT = 1; // FleetMission.Transport (Fleet.cs)
 
