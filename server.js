@@ -1310,6 +1310,8 @@ async function initDatabase() {
         await pool.query(`ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS reply TEXT;`);
         await pool.query(`ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS replied_at TIMESTAMPTZ;`);
         await pool.query(`UPDATE support_messages SET status = 'read' WHERE is_read = true AND status = 'new';`);
+        // NEU 11.12.2026 (Altan): Herkunft der Nachricht fuer die Symbole im Support-Eingang: 'login' (Kontaktformular Login-Seite/Impressum, ohne Anmeldung), 'chat' (Support im Chat), 'options' (Optionsmenue); alte Zeilen NULL
+        await pool.query(`ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS source TEXT;`);
         // NEU 31.10.2026 (§48): Live-Support-Gespraeche (Aufbewahrung 30 Tage, Loeschung bei Kontoloeschung)
         await pool.query(`CREATE TABLE IF NOT EXISTS support_chats (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, pfid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '',
@@ -4670,14 +4672,22 @@ app.post('/supportMessage', async (req, res) => {
         if (rateLimited('supday|' + k, 10, 86400000)) return res.status(429).json({ success: false, error: 'Du hast heute schon viele Nachrichten gesendet. Bitte versuche es morgen wieder.' });
     }
     if (rateLimited('supall', 200, 86400000)) return res.status(429).json({ success: false, error: 'Der Support ist gerade überlastet. Bitte versuche es später wieder.' });
+    // NEU 11.12.2026 (Altan): im Spiel 1.500 Zeichen fuer Spieler mit bestaetigter E-Mail, sonst 300 (Chat und Optionsmenue gleich). Ohne Login (Login-Seite) bleibt es bei 2.000.
+    if (supportCaller && !isAdminCaller(supportCaller)) {
+        let unverified = false;
+        if (EMAIL_GATE_ON) { try { unverified = !(await emailVerifiedFor(supportCaller.playFabId)); } catch (e) { unverified = false; } }   // Pruefung nicht moeglich: nicht bestrafen
+        const max = unverified ? 300 : 1500;
+        if (message.trim().length > max) return res.status(400).json({ success: false, error: 'Nachricht zu lang (höchstens ' + max + ' Zeichen' + (unverified ? ' ohne bestätigte E-Mail-Adresse' : '') + ').' });
+    }
 
     try {
         const dup = await pool.query(`SELECT 1 FROM support_messages WHERE message = $1 AND created_at > now() - interval '24 hours' LIMIT 1`, [message.trim()]);
         if (dup.rows.length > 0) return res.status(409).json({ success: false, error: 'Diese Nachricht haben wir schon erhalten. Danke!' });
         const result = await pool.query(
-            `INSERT INTO support_messages (sender_commander_id, sender_name, message)
-             VALUES ($1, $2, $3) RETURNING *`,
-            [parseInt(senderCommanderId, 10) || null, senderName ? cleanDisplayName(senderName) : null, message.trim()]
+            `INSERT INTO support_messages (sender_commander_id, sender_name, message, source)
+             VALUES ($1, $2, $3, $4) RETURNING *`,
+            [parseInt(senderCommanderId, 10) || null, senderName ? cleanDisplayName(senderName) : null, message.trim(),
+             ['login', 'chat', 'options'].includes(req.body.source) ? req.body.source : null]   // NEU 11.12.2026: nur feste Werte, sonst NULL
         );
         const row = result.rows[0];
         sendSupportEmail(`[VIRGO Support] ${row.sender_name || 'unbekannt'}${row.sender_commander_id ? ' (#' + row.sender_commander_id + ')' : ' (ohne Login)'}`, message.trim());   // §46 (d), schlaegt still fehl
@@ -5200,13 +5210,40 @@ app.get('/support/inbox', async (req, res) => {
     try {
         const live = await pool.query(`SELECT * FROM support_chats WHERE status <> 'closed' ORDER BY (status = 'waiting') DESC, created_at ASC LIMIT $1`, [INBOX_LIMIT]);
         const reps = await pool.query(`SELECT r.id, r.reporter_commander_id, r.reported_commander_id, r.reason, r.message, r.context, r.context_ref, r.created_at, COALESCE(a.commander_name, '') AS reporter_name, COALESCE(b.commander_name, '') AS reported_name FROM player_reports r LEFT JOIN commander_highscore a ON a.commander_id = r.reporter_commander_id LEFT JOIN commander_highscore b ON b.commander_id = r.reported_commander_id WHERE r.status = 'new' ORDER BY r.created_at ASC LIMIT $1`, [INBOX_LIMIT]);
-        const forms = await pool.query(`SELECT id, sender_commander_id, sender_name, message, status, created_at FROM support_messages WHERE status IN ('new', 'read') ORDER BY created_at ASC LIMIT $1`, [INBOX_LIMIT]);
+        const forms = await pool.query(`SELECT id, sender_commander_id, sender_name, message, status, source, created_at FROM support_messages WHERE status IN ('new', 'read') ORDER BY created_at ASC LIMIT $1`, [INBOX_LIMIT]);
         const items = [];
         live.rows.forEach(c => items.push({ kind: 'live', id: c.id, name: c.name, commanderId: c.commander_id, text: c.topic, status: c.status, unverified: !!c.unverified, adminCommanderId: c.admin_commander_id || 0, createdAt: c.created_at }));
         reps.rows.forEach(x => items.push({ kind: 'report', id: x.id, name: x.reported_name || ('Commander #' + x.reported_commander_id), commanderId: x.reported_commander_id, reporterId: x.reporter_commander_id, reporterName: x.reporter_name || ('Commander #' + x.reporter_commander_id), reason: x.reason, text: x.message, context: x.context || '', contextRef: x.context_ref || '', status: 'new', createdAt: x.created_at }));
-        forms.rows.forEach(f => items.push({ kind: 'form', id: f.id, name: f.sender_name || 'unbekannt', commanderId: f.sender_commander_id || 0, text: f.message, status: f.status, createdAt: f.created_at }));
+        forms.rows.forEach(f => items.push({ kind: 'form', id: f.id, name: f.sender_name || 'unbekannt', commanderId: f.sender_commander_id || 0, text: f.message, status: f.status, source: f.source || '', createdAt: f.created_at }));
         res.json({ success: true, items });
     } catch (e) { console.error('[Eingang] liste:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// NEU 11.12.2026 (Altan): Archiv = erledigte Kontaktformulare und Meldungen (nur lesen). Der Server loescht sie wie bisher nach 90 Tagen (retentionMaintain).
+app.get('/support/inbox/archive', async (req, res) => {
+    const caller = await requireCaller(req, res); if (!caller) return;
+    if (!inboxIsAdmin(caller)) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
+    try {
+        const forms = await pool.query(`SELECT id, sender_commander_id, sender_name, message, source, reply, replied_at, created_at FROM support_messages WHERE status = 'done' ORDER BY created_at DESC LIMIT 100`);
+        const reps = await pool.query(`SELECT r.id, r.reporter_commander_id, r.reported_commander_id, r.reason, r.message, r.created_at, COALESCE(a.commander_name, '') AS reporter_name, COALESCE(b.commander_name, '') AS reported_name FROM player_reports r LEFT JOIN commander_highscore a ON a.commander_id = r.reporter_commander_id LEFT JOIN commander_highscore b ON b.commander_id = r.reported_commander_id WHERE r.status = 'done' ORDER BY r.created_at DESC LIMIT 100`);
+        const items = [];
+        forms.rows.forEach(f => items.push({ kind: 'form', id: f.id, name: f.sender_name || 'unbekannt', commanderId: f.sender_commander_id || 0, text: f.message, status: 'done', source: f.source || '', reply: f.reply || '', createdAt: f.created_at }));
+        reps.rows.forEach(x => items.push({ kind: 'report', id: x.id, name: x.reported_name || ('Commander #' + x.reported_commander_id), commanderId: x.reported_commander_id, reporterId: x.reporter_commander_id, reporterName: x.reporter_name || ('Commander #' + x.reporter_commander_id), reason: x.reason, text: x.message, status: 'done', createdAt: x.created_at }));
+        items.sort((p, q) => new Date(q.createdAt) - new Date(p.createdAt));
+        res.json({ success: true, items, keepDays: RETENTION_DONE_DAYS });
+    } catch (e) { console.error('[Eingang] archiv:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+});
+
+// NEU 11.12.2026: Kontaktformular beim Oeffnen als gelesen markieren (zaehlt dann nicht mehr bei "Eingang: N", bleibt aber in der Liste bis "Erledigt")
+app.post('/support/inbox/form/:id/read', async (req, res) => {
+    const caller = await requireCaller(req, res); if (!caller) return;
+    if (!inboxIsAdmin(caller)) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
+    const id = parseInt(req.params.id, 10);
+    if (!id) return res.status(400).json({ success: false, error: 'Ungültige Nummer.' });
+    try {
+        await pool.query(`UPDATE support_messages SET status = 'read', is_read = true WHERE id = $1 AND status = 'new'`, [id]);
+        res.json({ success: true });
+    } catch (e) { console.error('[Eingang] gelesen:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
 // Meldung atomar auf "erledigt" setzen (der erste Admin gewinnt); null, wenn schon bearbeitet
@@ -5529,8 +5566,9 @@ app.post('/support/inbox/purge-done', async (req, res) => {
     const caller = await requireCaller(req, res); if (!caller) return;
     if (!isAdminCaller(caller)) return res.status(403).json({ success: false, error: 'Nur Admin-Konten.' });
     try {
-        const a = await pool.query("DELETE FROM support_messages WHERE status <> 'new'");
-        const b = await pool.query("DELETE FROM player_reports WHERE status <> 'new'");
+        // 11.12.2026 (Archiv): nur noch Erledigtes; gelesene, aber offene Formulare bleiben stehen (frueher: status <> 'new')
+        const a = await pool.query("DELETE FROM support_messages WHERE status = 'done'");
+        const b = await pool.query("DELETE FROM player_reports WHERE status = 'done'");
         res.json({ success: true, forms: a.rowCount, reports: b.rowCount });
     } catch (e) { console.error('[Eingang] Aufraeumen:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
