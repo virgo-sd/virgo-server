@@ -5836,7 +5836,7 @@ async function agiSectorsOpened(opened) {
     try {
         if (!opened || !opened.length) return;
         const ids = opened.map(x => x.id).join(' und '), idsEn = opened.map(x => x.id).join(' and ');
-        await agiPost('sectors', 'Neuland! Die Sektoren ' + ids + ' wurden geöffnet. Neue Systeme warten auf mutige Kolonisten.', 'New frontiers! Sectors ' + idsEn + ' have been opened. New systems await brave colonists.');
+        await agiPost('sectors', 'Neuland! Die Ringe ' + ids + ' wurden geöffnet. Neue Systeme warten auf mutige Kolonisten.', 'New frontiers! Rings ' + idsEn + ' have been opened. New systems await brave colonists.');
     } catch (e) { console.error('[AGI] Sektor-Meldung fehlgeschlagen:', e.message); }
 }
 
@@ -5879,8 +5879,8 @@ async function agiAnswer(word, arg, callerId) {
         const colonies = await q("SELECT COUNT(*)::int AS n FROM planet_registry WHERE kind = 'player'");
         const pirates = await q("SELECT COUNT(*)::int AS n FROM planet_registry WHERE kind = 'pirate'");
         const open = galaxyOpenSectorList().length;
-        return ['Serverstatistik: ' + players + ' Commander · ' + alliances + ' Allianzen · ' + colonies + ' Kolonien · ' + pirates + ' Piratenstützpunkte · ' + open + ' offene Sektoren.',
-            'Server statistics: ' + players + ' Commanders · ' + alliances + ' alliances · ' + colonies + ' colonies · ' + pirates + ' pirate bases · ' + open + ' open sectors.'];
+        return ['Serverstatistik: ' + players + ' Commander · ' + alliances + ' Allianzen · ' + colonies + ' Kolonien · ' + pirates + ' Piratenstützpunkte · ' + open + ' offene Ringe.',
+            'Server statistics: ' + players + ' Commanders · ' + alliances + ' alliances · ' + colonies + ' colonies · ' + pirates + ' pirate bases · ' + open + ' open rings.'];
     }
     if (word === 'playerstats') {
         let id = parseInt(String(arg).replace(/[^0-9]/g, ''), 10);
@@ -5914,7 +5914,7 @@ async function agiAnswer(word, arg, callerId) {
         let cap = { free: 0, total: 0 };
         try { cap = await galaxyStartCapacity(high); } catch (e) { /* ohne Zahl */ }
         const range = open.length ? open[0] + '-' + open[open.length - 1] : String(high);
-        return ['Offene Sektoren: ' + range + '. Im Sektor ' + high + ' sind noch ' + cap.free + ' von ' + cap.total + ' Startplätzen frei.', 'Open sectors: ' + range + '. Sector ' + high + ' still has ' + cap.free + ' of ' + cap.total + ' start slots free.'];
+        return ['Offene Ringe: ' + range + '. Im Ring ' + high + ' sind noch ' + cap.free + ' von ' + cap.total + ' Startplätzen frei.', 'Open rings: ' + range + '. Ring ' + high + ' still has ' + cap.free + ' of ' + cap.total + ' start slots free.'];
     }
     return null;
 }
@@ -7410,7 +7410,7 @@ const BUILDING_ECONOMY = {
     0: { // Kommandozentrale — feste Grundproduktion, wächst NICHT mit Stufe.
          // NEU 21.10.2026: Tagessatz = Inhalt der Kleinen Kisten (5.000/7.500/10.000/7.500/2.500), Quelle Tools/Wirtschaft/sync_wirtschaft.js.
          // Die Lagerkapazitaet kommt jetzt aus econStorageCaps (3 Tagesertraege); baseStorageCapacity wird nur noch von getStorageCapacity (ALT) gelesen.
-        productionEarly: [[0.2893519], [0.4340278], [0.5787037], [0.4340278], [0]],
+        productionEarly: [[0.2893519], [0.4340278], [0.8680556], [0.4340278], [0]],
         scalesWithLevel: false,
         tierGrowthFactors: [],
         tierStepCounts: [],
@@ -7436,7 +7436,7 @@ const BUILDING_ECONOMY = {
          // sonst deckelt der Server die Ressource bei jedem Tick auf 0
          // (siehe Bug-Fund im Chat: fehlender Eintrag hier hat Ress03/04
          // bei jedem Server-Tick auf 0 zurückgesetzt)
-        productionEarly: [[], [], [0.0917184, 0.145364, 0.230386, 0.365137, 0.578704, 0.917184, 1.45364, 2.30386, 3.65137, 5.78704, 7.8125, 10.5469, 14.2383, 19.2217, 25.9493, 35.0315, 47.2925, 63.8449, 86.1907, 116.357], [], []],
+        productionEarly: [[], [], [0.137578, 0.218046, 0.345579, 0.547706, 0.868056, 1.37578, 2.18046, 3.45579, 5.47706, 8.68056, 11.7188, 15.8203, 21.3574, 28.8325, 38.9239, 52.5473, 70.9388, 95.7674, 129.286, 174.536], [], []],
         scalesWithLevel: true,
         tierGrowthFactors: [1.535, 1.62, 1.7],
         tierStepCounts: [4, 4, 7],
@@ -7847,7 +7847,7 @@ function getCapacityMultiplier(level) {
 //   Katalog (Baukosten, HQ-Tagessatz) erzeugt Tools/Wirtschaft/sync_wirtschaft.js.
 // =====================================================================
 // WIRTSCHAFT-KATALOG-START (erzeugt von Tools/Wirtschaft/sync_wirtschaft.js - NICHT von Hand aendern)
-const ECON_HQ_DAILY = [5000,7500,10000,7500,0];      // Kommandozentrale: feste Tagesproduktion Ress01-05 (= Kleine Kisten)
+const ECON_HQ_DAILY = [5000,7500,15000,7500,0];      // Kommandozentrale: feste Tagesproduktion Ress01-05 (= Kleine Kisten)
 const ECON_STORAGE_DAYS = 3;                         // Lager = so viele Tagesertraege (Ress01-04)
 const ECON_SHIP_BUILD_MINUTES = {"warship":{"0":300,"1":360,"2":420,"3":1800},"ship":{"1":120,"3":0.25}};   // Bauzeit je Schiff in Minuten (Basis aus den Schiffs-Assets, ohne Werft-Bonus) - Grundlage des ICC-Zeitaufschlags
 const ECON_MAX_BUILDING_LEVEL = 18;
@@ -12636,6 +12636,15 @@ async function giftTransportLimits(playFabId, commander, commanderId, thisFleetI
 // Graue Ziele (eigene Flotte mindestens PIRATE_CRATE_GREY_RATIO mal so stark wie der Posten) geben keine Kiste. Alle Zahlen hier anpassbar.
 const PIRATE_CRATE_MIN_KILLS = 1, PIRATE_CRATE_DAILY_MAX = 10, PIRATE_CRATE_GREY_RATIO = 10;   // 08.12.2026 (Altan): Grau ab 10-fach (vorher 8)
 
+// NEU 12.12.2026 (Altan: Metall soll inflationaer sein, "mehr Metall in der Beute"): Welche Kleine Kiste faellt - Metalle (Index 2) mit 40 %, die anderen vier je 15 % (vorher alle 20 %).
+// Grenzen der Auswahl bei r = 0..1: 0,15 / 0,30 / 0,70 / 0,85 / 1,00 (Energie, Wasserstoff, Metalle, Werkzeuge, ICC).
+const PIRATE_CRATE_WEIGHTS = [0.15, 0.15, 0.40, 0.15, 0.15];
+function pirateCratePick(r) {
+    let acc = 0;
+    for (let i = 0; i < PIRATE_CRATE_WEIGHTS.length; i++) { acc += PIRATE_CRATE_WEIGHTS[i]; if (r < acc - 1e-9) return i; }
+    return PIRATE_CRATE_WEIGHTS.length - 1;
+}
+
 // Wuerfelt, ob (und welche) Kiste faellt. Gibt den Inventar-Schluessel der HANDELBAREN Kleinen Kiste oder null.
 // opts (alle optional): factor = Beute-Faktor des Postens 0..1 (Standard 1), attackerPower/npcPower = Kampfkraft (fuer "grau"), roll = Zufall fuer den Faktor (nur Tests).
 // rng nur fuer Tests (Auswahl der Kiste).
@@ -12652,7 +12661,7 @@ async function pirateCrateDecide(commanderId, coord, kills, rng, opts) {
         if (!(roll < factor)) return null;
     }
     const r = typeof rng === 'function' ? rng() : Math.random();
-    return 'crate_res_' + Math.min(4, Math.floor(r * 5)) + '_t';
+    return 'crate_res_' + pirateCratePick(r) + '_t';
 }
 
 // NEU 08.12.2026 (Support #11, Altan: "etwas mehr Beute muss es schon sein"): MEHRERE Kisten je Sieg, je nach Ziel.
@@ -12690,7 +12699,7 @@ async function pirateCrateDecideList(commanderId, kills, ctx, opts, rng) {
     const out = [];
     for (let i = 0; i < count && out.length < room; i++) {
         if (factor < 1 && !(rnd() < factor)) continue;
-        out.push('crate_res_' + Math.min(4, Math.floor(rnd() * 5)) + '_t');
+        out.push('crate_res_' + pirateCratePick(rnd()) + '_t');
     }
     return out;
 }
@@ -17550,14 +17559,14 @@ async function buildTreasuryAdminReport(rawQuery) {
 
 // PIRATEN-KATALOG-START (erzeugt von Tools/Piraten/sync_piraten.js aus piraten_katalog.js - NICHT von Hand aendern)
 const NPC_STAGES = [
-    {"name":"Schlupfwinkel","points":0,"ships":[4,0,0,0],"research":0,"metal":30},
-    {"name":"Lager","points":3000,"ships":[8,2,0,0],"research":0,"metal":45},
-    {"name":"Stützpunkt","points":6000,"ships":[14,5,0,0],"research":2,"metal":60},
-    {"name":"Bastion","points":12000,"ships":[24,10,2,0],"research":4,"metal":90},
-    {"name":"Festung","points":25000,"ships":[40,18,6,0],"research":6,"metal":140},
-    {"name":"Zitadelle","points":50000,"ships":[60,30,12,1],"research":8,"metal":210},
-    {"name":"Hochburg","points":100000,"ships":[90,45,20,3],"research":11,"metal":320},
-    {"name":"Machtzentrum","points":200000,"ships":[130,70,32,6],"research":14,"metal":480}
+    {"name":"Schlupfwinkel","points":0,"ships":[4,0,0,0],"research":0,"metal":45},
+    {"name":"Lager","points":3000,"ships":[8,2,0,0],"research":0,"metal":68},
+    {"name":"Stützpunkt","points":6000,"ships":[14,5,0,0],"research":2,"metal":90},
+    {"name":"Bastion","points":12000,"ships":[24,10,2,0],"research":4,"metal":135},
+    {"name":"Festung","points":25000,"ships":[40,18,6,0],"research":6,"metal":210},
+    {"name":"Zitadelle","points":50000,"ships":[60,30,12,1],"research":8,"metal":315},
+    {"name":"Hochburg","points":100000,"ships":[90,45,20,3],"research":11,"metal":480},
+    {"name":"Machtzentrum","points":200000,"ships":[130,70,32,6],"research":14,"metal":720}
 ];
 const NPC_CLANS = [
     {"sector":1,"id":"Clan01","name":"Rostklauen","motto":"Was rostet, das hält.","lore":"Schrottsammler und Wracktaucher aus den alten Frachterrouten. Sie flicken zusammen, was andere zurückgelassen haben, und fliegen Rudel kleiner, zäher Schiffe. Die ältesten Stützpunkte der Galaxie gehören ihnen.","color":"C8742E","strength":1,"mix":[1.5,1,0.5,0.5],"focus":"shield","counter":"Viele schwere Treffer: wenige, dicke Schiffe schlagen ihre Masse."},
@@ -17580,7 +17589,7 @@ function npcSectorOfOwner(ownerId) { const s = ownerId - NPC_OWNER_BASE; return 
 function npcClanDef(sector) {
     const c = NPC_CLANS.find(x => x.sector === sector);
     if (c) return c;
-    return { sector, id: 'Clan' + String(sector).padStart(2, '0'), name: 'Freibeuter von Sektor ' + sector, motto: '', lore: '',
+    return { sector, id: 'Clan' + String(sector).padStart(2, '0'), name: 'Freibeuter von Ring ' + sector, motto: '', lore: '',
         color: '9AA0A6', strength: Math.min(3, 1.75 + 0.15 * (sector - 6)), mix: [1, 1, 1, 1], focus: 'balanced',
         counter: 'Eine gemischte Flotte ist die sicherste Wahl.' };
 }
@@ -18260,10 +18269,10 @@ const NPC_ROAM = {
     planetsMax: 10,                   // Planeten 1-10 (Altan)
     preferredPlanets: [1, 2, 3, 10],  // zuerst diese (keine Startplaneten 4-9), die Startplaneten nur, wenn nichts anderes frei ist
     maxSpawnsPerTick: 60,
-    wanderer: { min: 1, max: 2, lifeMinHours: 24, lifeMaxHours: 48, respawnMinMinutes: 10, respawnMaxMinutes: 30, crateChance: 0.3, stock: [0, 150, 300, 90, 0],
+    wanderer: { min: 1, max: 2, lifeMinHours: 24, lifeMaxHours: 48, respawnMinMinutes: 10, respawnMaxMinutes: 30, crateChance: 0.3, stock: [0, 150, 450, 90, 0],
                 containerChance: 0.3, containerStockFactor: 1.6 },   // 08.12.2026: 30 % der Streuner mit Containerschiff, dann 1,6-facher Vorrat
-    camp:     { systemsPer: 2.5, respawnMinMinutes: 5, respawnMaxMinutes: 20, crateChance: 0.6, stock: [0, 600, 1200, 360, 0] },
-    boss:     { startHour: 10, endHour: 2, hpMul: 1.25, crateChance: 1, stageBonus: 2, shipFactor: 1.5, wreckShare: 0.75, stock: [0, 30000, 60000, 18000, 0] }
+    camp:     { systemsPer: 2.5, respawnMinMinutes: 5, respawnMaxMinutes: 20, crateChance: 0.6, stock: [0, 600, 1800, 360, 0] },
+    boss:     { startHour: 10, endHour: 2, hpMul: 1.25, crateChance: 1, stageBonus: 2, shipFactor: 1.5, wreckShare: 0.75, stock: [0, 30000, 90000, 18000, 0] }
 };
 const NPC_SPECIAL_ORIGINS = ['wanderer', 'camp', 'boss'];
 function npcIsSpecial(base) { return !!base && NPC_SPECIAL_ORIGINS.indexOf(base.origin) >= 0; }
