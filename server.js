@@ -901,7 +901,8 @@ async function verifiedProfile(caller, claimedName, claimedCoord) {
 
 // Postfach-Obergrenze: aelteste NICHT markierte Mails zuerst entfernen.
 const MAX_INBOX_MAILS = 500;
-// NEU 12.12.2026 (Mail-Audit M4, Entscheidung D): Mails werden nach 90 Tagen geloescht (Favoriten ausgenommen).
+// NEU 12.12.2026 (Mail-Audit M4, Entscheidung D): Mails werden nach 90 Tagen geloescht - AUCH Favoriten (Altan, 12.12. abends:
+// Favorit = nur Filter "Archiv", keine Dauer-Aufbewahrung; so ist nach einer Kontoloeschung spaetestens nach 90 Tagen alles weg).
 // Das Alter kommt aus dem Zahlenfeld ts (Epoche-ms, neue Mails) oder - bei aelteren Mails - aus dem Text "TT.MM. HH:MM:SS"
 // (ohne Jahr: es gilt das laufende Jahr, liegt das Datum in der Zukunft, das Vorjahr).
 const MAIL_MAX_AGE_DAYS = 90;
@@ -918,7 +919,7 @@ function pruneOldMails(commander) {
     if (!commander || !Array.isArray(commander.inbox)) return 0;
     const now = Date.now(), maxAge = MAIL_MAX_AGE_DAYS * 86400000;
     const before = commander.inbox.length;
-    commander.inbox = commander.inbox.filter(m => !m || m.isFavorite || mailAgeMs(m, now) <= maxAge);
+    commander.inbox = commander.inbox.filter(m => !m || mailAgeMs(m, now) <= maxAge);
     return before - commander.inbox.length;
 }
 function pushInbox(commander, mail) {
