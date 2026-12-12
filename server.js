@@ -18298,12 +18298,12 @@ app.get('/npc/clans', async (req, res) => {
 
 app.get('/npc/clan/:sector', async (req, res) => {
     const sector = parseInt(req.params.sector, 10);
-    if (!Number.isInteger(sector) || sector < 1 || sector > 99999) return res.status(400).json({ success: false, error: 'Ungültiger Sektor.' });
+    if (!Number.isInteger(sector) || sector < 1 || sector > 99999) return res.status(400).json({ success: false, error: 'Ungültiger Ring.' });
     try {
         let viewer = 0;
         try { const who = await marketIdentity(req); viewer = who ? who.commanderId : 0; } catch (e) { viewer = 0; }
         const profile = await npcClanProfile(sector, new Date(), viewer);
-        if (!profile) return res.status(404).json({ success: false, error: 'In diesem Sektor gibt es keine Piraten.' });
+        if (!profile) return res.status(404).json({ success: false, error: 'In diesem Ring gibt es keine Piraten.' });
         res.json({ success: true, clan: profile });
     } catch (error) {
         console.error('[Piraten] /npc/clan:', error.message);
