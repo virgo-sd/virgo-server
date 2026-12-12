@@ -5215,6 +5215,13 @@ app.get('/support/inbox', async (req, res) => {
         live.rows.forEach(c => items.push({ kind: 'live', id: c.id, name: c.name, commanderId: c.commander_id, text: c.topic, status: c.status, unverified: !!c.unverified, adminCommanderId: c.admin_commander_id || 0, createdAt: c.created_at }));
         reps.rows.forEach(x => items.push({ kind: 'report', id: x.id, name: x.reported_name || ('Commander #' + x.reported_commander_id), commanderId: x.reported_commander_id, reporterId: x.reporter_commander_id, reporterName: x.reporter_name || ('Commander #' + x.reporter_commander_id), reason: x.reason, text: x.message, context: x.context || '', contextRef: x.context_ref || '', status: 'new', createdAt: x.created_at }));
         forms.rows.forEach(f => items.push({ kind: 'form', id: f.id, name: f.sender_name || 'unbekannt', commanderId: f.sender_commander_id || 0, text: f.message, status: f.status, source: f.source || '', createdAt: f.created_at }));
+        // NEU 12.12.2026 (Altan): Neuestes ganz oben, Aelteres faellt tiefer (die Ansicht beginnt oben). Wartende Live-Anfragen bleiben vorn (Echtzeit, ein Mensch wartet).
+        const tsOf = (x) => { const t = new Date(x.createdAt).getTime(); return isNaN(t) ? 0 : t; };
+        items.sort((p, q) => {
+            const pw = p.kind === 'live' && p.status === 'waiting' ? 1 : 0, qw = q.kind === 'live' && q.status === 'waiting' ? 1 : 0;
+            if (pw !== qw) return qw - pw;
+            return tsOf(q) - tsOf(p);
+        });
         res.json({ success: true, items });
     } catch (e) { console.error('[Eingang] liste:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
