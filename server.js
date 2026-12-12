@@ -9650,7 +9650,7 @@ function calculateFlightTime(from, to, engineLevel = 1, fuelFactor = 1) {
     const sectorDist = Math.min(Math.abs(f[1]-t[1]), nSectors-Math.abs(f[1]-t[1]));
     const systemDist = Math.min(Math.abs(f[2]-t[2]), nSystems-Math.abs(f[2]-t[2]));
     const planetDist = Math.abs(f[3]-t[3]);
-    let total = sectorDist * 45 + systemDist * 30 + planetDist * 10;
+    let total = sectorDist * 60 + systemDist * 30 + planetDist * 10;
     if (total <= 0) total = 10;
     total = Math.max(total - (engineLevel - 1), 10);
     if (fuelFactor < 1 && fuelFactor > 0) total = total / fuelFactor;
@@ -12115,10 +12115,14 @@ app.get('/market/mine', async (req, res) => {
             }
         }
 
+        // NEU 12.12.2026 (Altan): Steuertext je nach Allianz - Mitglied: "an die Allianzkasse", sonst "an das Virgo Dominion" (verschwindet)
+        let taxAllianceTag = '';
+        try { if (typeof treasuryAllianceOf === 'function') { const al = await treasuryAllianceOf(who.commanderId); if (al && al.tag) taxAllianceTag = String(al.tag); } } catch (e) { /* nur Anzeige */ }
         res.json({
             success: true,
             maxActive: MARKET_MAX_ACTIVE_OFFERS,
             taxPercent: MARKET_TAX_PERCENT,
+            taxAllianceTag,
             bandMinPercent: MARKET_BAND_MIN_PERCENT,
             bandMaxPercent: MARKET_BAND_MAX_PERCENT,
             weights: MARKET_VALUE_WEIGHT,
@@ -12644,7 +12648,7 @@ async function giftTransportLimits(playFabId, commander, commanderId, thisFleetI
 // GEAENDERT 02.12.2026 (T1): Kiste bei JEDEM Sieg mit mindestens 1 zerstoertem Schiff (vorher 10). Deckel 10 je 24 h (vorher 2).
 // Abschlag je Stuetzpunkt: die Fall-Wahrscheinlichkeit ist der Beute-Faktor des Postens (1. Angriff 100 %, 2. 50 %, 3. 25 %, danach 10 % je 24 h; npcCtx.lootFactor).
 // Graue Ziele (eigene Flotte mindestens PIRATE_CRATE_GREY_RATIO mal so stark wie der Posten) geben keine Kiste. Alle Zahlen hier anpassbar.
-const PIRATE_CRATE_MIN_KILLS = 1, PIRATE_CRATE_DAILY_MAX = 10, PIRATE_CRATE_GREY_RATIO = 10;   // 08.12.2026 (Altan): Grau ab 10-fach (vorher 8)
+const PIRATE_CRATE_MIN_KILLS = 1, PIRATE_CRATE_DAILY_MAX = 20, PIRATE_CRATE_GREY_RATIO = 10;   // 08.12.2026 (Altan): Grau ab 10-fach (vorher 8)
 
 // NEU 12.12.2026 (Altan: Metall soll inflationaer sein, "mehr Metall in der Beute"): Welche Kleine Kiste faellt - Metalle (Index 2) mit 40 %, die anderen vier je 15 % (vorher alle 20 %).
 // Grenzen der Auswahl bei r = 0..1: 0,15 / 0,30 / 0,70 / 0,85 / 1,00 (Energie, Wasserstoff, Metalle, Werkzeuge, ICC).
@@ -14398,7 +14402,9 @@ app.post('/plunder/sell', async (req, res) => {
                 for (const id of ids) await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price) VALUES ($1, $2, $3, $4)', [who.commanderId, id, sell[id], sell[id] * PLUNDER_ITEMS[id].value]);
                 await pool.query("DELETE FROM plunder_buyback WHERE sold_at < now() - interval '1 day'");
             } catch (e) { console.error('[Plunder] Rueckkauf-Liste:', e.message); }
-            await scrapRankAdd(who.commanderId, ids.reduce((n, id) => n + sell[id], 0));   // NEU 12.12.2026 (§73): Ruf
+            const soldPieces = ids.reduce((n, id) => n + sell[id], 0);
+            await scrapRankAdd(who.commanderId, soldPieces);   // NEU 12.12.2026 (§73): Ruf
+            { const nowD = new Date(); for (let i = 0; i < Math.min(soldPieces, 50); i++) await dailyRecord(who.commanderId, 'plunder_sold', 's' + nowD.getTime() + '-' + i, nowD); }   // NEU 12.12.2026: Tagesaufgabe "Plunder verkaufen" (ein Ereignis je Stueck, hoechstens 50)
             console.log(`[Plunder] Commander ${who.commanderId} verkauft ${ids.map(id => sell[id] + 'x ' + id).join(', ')} fuer ${total} ICC auf ${target}`);
             return { status: 200, body: { success: true, total, sold: ids.map(id => ({ itemId: id, qty: sell[id], price: sell[id] * PLUNDER_ITEMS[id].value })),
                 effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: total } } };
@@ -14447,6 +14453,7 @@ app.post('/plunder/buyback', async (req, res) => {
                 throw grantError;
             }
             await scrapRankAdd(who.commanderId, -qty);   // NEU 12.12.2026 (§73): zurueckgekaufte Stuecke zaehlen nicht
+            try { await pool.query(`DELETE FROM daily_events WHERE ctid IN (SELECT ctid FROM daily_events WHERE commander_id = $1 AND day_key = $2 AND kind = 'plunder_sold' LIMIT $3)`, [who.commanderId, npcBerlinDayKey(new Date()), Math.max(0, qty)]); } catch (e) { console.error('[Daily] Rueckkauf-Abzug:', e.message); }   // Rueckkauf nimmt die Tagesaufgaben-Zaehlung zurueck (kein Verkaufen/Zurueckkaufen-Kreis)
             console.log(`[Plunder] Commander ${who.commanderId} kauft ${qty}x ${b.item_id} fuer ${price} ICC zurueck`);
             return { status: 200, body: { success: true, itemId: b.item_id, qty, price, effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -price } } };
         });
@@ -14605,6 +14612,7 @@ app.post('/plunder/shop/buy', async (req, res) => {
                 try { marketAdd(planet, 'resource', 4, total); await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet }); } catch (refundError) { console.error('[Schrotthaendler] ICC-RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + total + ' ICC):', refundError.message); }
                 throw grantError;
             }
+            await dailyRecord(who.commanderId, 'scrap_buy', 'b' + Date.now(), new Date());   // NEU 12.12.2026: Tagesaufgabe "Beim Schrotthaendler einkaufen"
             console.log(`[Schrotthaendler] Commander ${who.commanderId} kauft ${count}x ${offer.id} (${offer.qty * count}x ${offer.itemId}) fuer ${total} ICC auf ${target}`);
             return { status: 200, body: { success: true, offerId: offer.id, name: offer.name, count, price: total, itemId: offer.itemId, crates: offer.qty * count,
                 effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -total } } };
@@ -16025,9 +16033,10 @@ async function processColonizeArrivalInner(playFabId, commander, fleet, now, out
     }
 
     // Neuer Planet: Gebaeude 0 (Kommandozentrale + Startrohstoffe gibt es beim Abschluss des Terraformings, §32), Schiffe und Fracht gelandet
-    const colonyNumber = Math.max(1, Number(commander.nextColonyNumber) || 1);
-    const name = colonies.length === 0 ? 'Heimat' : `Kolonie ${String(colonyNumber).padStart(2, '0')}`;   // LOCALIZE (wie Commander.GenerateColonyName)
-    if (colonies.length > 0) commander.nextColonyNumber = colonyNumber + 1;
+    // GEAENDERT 12.12.2026 (Altan): alle Planeten heissen "Kolonie N" (Heimat = 1, zweiter Startplanet = 2, dann 3, 4 ...); Nummer folgt der Planetenzahl (wie Commander.GenerateColonyName)
+    const colonyNumber = Math.max(1, Number(commander.nextColonyNumber) || 1, colonies.length + 1);
+    const name = `Kolonie ${colonyNumber}`;   // LOCALIZE
+    commander.nextColonyNumber = colonyNumber + 1;
     ships[COLONY_SHIP_INDEX] -= 1;
     const planet = {
         name, planetNumber: Number(coord.split(':')[3]) || 0,
@@ -16879,18 +16888,17 @@ const ACHV_CATALOG = [
     {"id":"tech_s3_18","cat":"technologie","cond":{"t":"research","f":"shield03","l":18},"reward":{"items":[{"i":"crate_res_4","q":10},{"i":"crate_warship_2","q":1}]},"pts":55},
     {"id":"tutorial_done","cat":"expansion","cond":{"t":"tutorial"},"reward":{"items":[{"i":"crate_res_4","q":2},{"i":"crate_warship_0","q":1}]},"pts":2},
     {"id":"exp_email","cat":"expansion","cond":{"t":"emailVerified"},"reward":{"items":[{"i":"crate_res_4","q":1}]},"pts":1},
-    {"id":"exp_colony_2","cat":"expansion","cond":{"t":"count","s":"colonies","n":2},"reward":{"items":[{"i":"crate_res_4","q":2}]},"pts":2},
     {"id":"exp_colony_3","cat":"expansion","cond":{"t":"count","s":"colonies","n":3},"reward":{"items":[{"i":"crate_res_4","q":2}]},"pts":2},
-    {"id":"exp_colony_5","cat":"expansion","cond":{"t":"count","s":"colonies","n":5},"reward":{"items":[{"i":"crate_res_4","q":3}]},"pts":3},
+    {"id":"exp_colony_5","cat":"expansion","cond":{"t":"count","s":"colonies","n":5},"reward":{"items":[{"i":"crate_res_4","q":2}]},"pts":2},
     {"id":"exp_colony_7","cat":"expansion","cond":{"t":"count","s":"colonies","n":7},"reward":{"items":[{"i":"crate_res_4","q":3},{"i":"crate_ship_3","q":1}]},"pts":3},
     {"id":"exp_colony_11","cat":"expansion","cond":{"t":"count","s":"colonies","n":11},"reward":{"items":[{"i":"crate_res_4","q":3}]},"pts":3},
-    {"id":"exp_colony_13","cat":"expansion","cond":{"t":"count","s":"colonies","n":13},"reward":{"items":[{"i":"crate_res_4","q":4}]},"pts":5},
+    {"id":"exp_colony_13","cat":"expansion","cond":{"t":"count","s":"colonies","n":13},"reward":{"items":[{"i":"crate_res_4","q":3}]},"pts":3},
     {"id":"exp_colony_17","cat":"expansion","cond":{"t":"count","s":"colonies","n":17},"reward":{"items":[{"i":"crate_res_4","q":4}]},"pts":5},
     {"id":"exp_colony_19","cat":"expansion","cond":{"t":"count","s":"colonies","n":19},"reward":{"items":[{"i":"crate_res_4","q":4}]},"pts":5},
-    {"id":"exp_colony_23","cat":"expansion","cond":{"t":"count","s":"colonies","n":23},"reward":{"items":[{"i":"crate_res_4","q":5},{"i":"crate_ship_3","q":1}]},"pts":8},
+    {"id":"exp_colony_23","cat":"expansion","cond":{"t":"count","s":"colonies","n":23},"reward":{"items":[{"i":"crate_res_4","q":4},{"i":"crate_ship_3","q":1}]},"pts":5},
     {"id":"exp_colony_29","cat":"expansion","cond":{"t":"count","s":"colonies","n":29},"reward":{"items":[{"i":"crate_res_4","q":5}]},"pts":8},
     {"id":"exp_colony_31","cat":"expansion","cond":{"t":"count","s":"colonies","n":31},"reward":{"items":[{"i":"crate_res_4","q":5}]},"pts":8},
-    {"id":"exp_colony_37","cat":"expansion","cond":{"t":"count","s":"colonies","n":37},"reward":{"items":[{"i":"crate_res_4","q":6}]},"pts":12},
+    {"id":"exp_colony_37","cat":"expansion","cond":{"t":"count","s":"colonies","n":37},"reward":{"items":[{"i":"crate_res_4","q":5}]},"pts":8},
     {"id":"exp_colony_41","cat":"expansion","cond":{"t":"count","s":"colonies","n":41},"reward":{"items":[{"i":"crate_res_4","q":6},{"i":"crate_ship_3","q":2}]},"pts":12},
     {"id":"exp_colony_43","cat":"expansion","cond":{"t":"count","s":"colonies","n":43},"reward":{"items":[{"i":"crate_res_4","q":6}]},"pts":12},
     {"id":"exp_colony_47","cat":"expansion","cond":{"t":"count","s":"colonies","n":47},"reward":{"items":[{"i":"crate_res_4","q":6}]},"pts":12},
@@ -17861,8 +17869,8 @@ function npcPowerOf(ships) {
 // ratio = Kampfkraft der Flotte / Kampfkraft des Postens. Grenzen VORLAEUFIG, werden mit dem Kampfsimulator an echten Verlusten kalibriert.
 // Muss mit dem Client (EnemyAssessment.cs) uebereinstimmen. Gegen echte Spieler gibt es KEINE Einschaetzung (bleibt verborgen).
 // GEAENDERT 08.12.2026 (Altan): Grau > 10-fach, Gruen 5-10, Gelb 2-5, Orange 1-2 (fast gleich), Rot = Gegner staerker (Niederlage, Schiffe ziehen sich zurueck),
-// Totenkopf = Kriegsverhaeltnisse (Komplettverlust moeglich). Grenze Rot/Totenkopf bleibt 0,6 (vorher 8 / 3 / 1,8 / 1,3 / 0,6).
-const NPC_ASSESS = [ { tier: 'grey', min: 10 }, { tier: 'green', min: 5 }, { tier: 'yellow', min: 2 }, { tier: 'orange', min: 1 }, { tier: 'red', min: 0.6 }, { tier: 'skull', min: 0 } ];
+// Totenkopf = Kriegsverhaeltnisse (Komplettverlust moeglich). GEAENDERT 12.12.2026 (Altan, wie WoW): Totenkopf NUR, wenn klar ist, dass man allein keine Chance hat -> Rot 0,25..1, Totenkopf unter 0,25 (Gegner mehr als 4-mal so stark); Teamkameraden holen.
+const NPC_ASSESS = [ { tier: 'grey', min: 10 }, { tier: 'green', min: 5 }, { tier: 'yellow', min: 2 }, { tier: 'orange', min: 1 }, { tier: 'red', min: 0.25 }, { tier: 'skull', min: 0 } ];
 const NPC_GREY_LOOT_FACTOR = 0.25;   // graue Posten: ein Viertel der Beute (und nie eine Kiste, siehe PIRATE_CRATE_GREY_RATIO)
 function npcAssessOf(attackerPower, npcPower) {
     const a = Number(attackerPower) || 0, n = Number(npcPower) || 0;
@@ -18836,6 +18844,20 @@ const DAILY_CATALOG = [
     {"id":"Daily_So_Bau1","day":6,"cat":"bau","cond":{"kind":"build_start","target":1},"reward":{"random":1}},
     {"id":"Daily_So_Bau2","day":6,"cat":"bau","cond":{"kind":"research_start","target":1},"reward":{"random":1}},
     {"id":"Daily_So_Soz","day":6,"cat":"soz","cond":{"kind":"transport_friend","target":1},"reward":{"random":2},"needs":"friend","alt":"Daily_Alt_Transport"},
+    {"id":"Daily_Mo_Plu1","day":0,"cat":"plu","cond":{"kind":"plunder_sold","target":1},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_Di_Plu1","day":1,"cat":"plu","cond":{"kind":"plunder_sold","target":3},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_Mi_Plu1","day":2,"cat":"plu","cond":{"kind":"plunder_sold","target":2},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_Do_Plu1","day":3,"cat":"plu","cond":{"kind":"plunder_sold","target":5},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_Fr_Plu1","day":4,"cat":"plu","cond":{"kind":"plunder_sold","target":10},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_Sa_Plu1","day":5,"cat":"plu","cond":{"kind":"plunder_sold","target":6},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_So_Plu1","day":6,"cat":"plu","cond":{"kind":"plunder_sold","target":2},"reward":{"items":[{"i":"crate_res_4","q":1}]}},
+    {"id":"Daily_Mo_Han1","day":0,"cat":"han","cond":{"kind":"market_offer","target":1},"reward":{"random":1}},
+    {"id":"Daily_Di_Han1","day":1,"cat":"han","cond":{"kind":"market_buy","target":1},"reward":{"random":1}},
+    {"id":"Daily_Mi_Han1","day":2,"cat":"han","cond":{"kind":"scrap_buy","target":1},"reward":{"random":1}},
+    {"id":"Daily_Do_Han1","day":3,"cat":"han","cond":{"kind":"market_sold","target":1},"reward":{"random":1}},
+    {"id":"Daily_Fr_Han1","day":4,"cat":"han","cond":{"kind":"market_offer","target":2},"reward":{"random":1}},
+    {"id":"Daily_Sa_Han1","day":5,"cat":"han","cond":{"kind":"scrap_buy","target":1},"reward":{"random":1}},
+    {"id":"Daily_So_Han1","day":6,"cat":"han","cond":{"kind":"market_buy","target":1},"reward":{"random":1}},
     {"id":"Daily_Alt_Transport","day":-1,"cat":"soz","cond":{"kind":"transport_foreign","target":1},"reward":{"random":2}},
     {"id":"Daily_Alt_Markt","day":-1,"cat":"civ","cond":{"kind":"market_offer","target":1},"reward":{"items":[{"i":"crate_ship_1","q":1}]}},
     {"id":"Daily_Alt_Kauf","day":-1,"cat":"civ","cond":{"kind":"market_buy","target":1},"reward":{"items":[{"i":"crate_ship_1","q":1}]}},
@@ -18882,7 +18904,7 @@ async function dailyProgress(def, commanderId, dayKey) {
                                               AND ${DAILY_PARTNER_SQL('t.sender_commander_id', 't.recipient_commander_id')}`, [id, dayKey]);
         case 'treasury_deposit':  return one(`SELECT COUNT(*)::int AS n FROM alliance_treasury_log WHERE commander_id = $1 AND kind = 'deposit' AND ${dailyDaySql('created_at')} = $2`, [id, dayKey]);
         case 'stationed_other':   return one(`SELECT COUNT(*)::int AS n FROM stationed_fleets WHERE owner_commander_id = $1 AND host_commander_id <> $1 AND ${dailyDaySql('stationed_at')} = $2`, [id, dayKey]);
-        case 'friend_request': case 'build_start': case 'research_start': case 'own_transport': case 'own_transfer': {
+        case 'friend_request': case 'build_start': case 'research_start': case 'own_transport': case 'own_transfer': case 'plunder_sold': case 'scrap_buy': {
             if (c.i !== undefined && c.kind === 'build_start')
                 return one('SELECT COUNT(*)::int AS n FROM daily_events WHERE commander_id = $1 AND day_key = $2 AND kind = $3 AND ref LIKE $4', [id, dayKey, c.kind, c.i + '|%']);
             return one('SELECT COUNT(*)::int AS n FROM daily_events WHERE commander_id = $1 AND day_key = $2 AND kind = $3', [id, dayKey, c.kind]);
