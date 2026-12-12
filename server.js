@@ -901,8 +901,30 @@ async function verifiedProfile(caller, claimedName, claimedCoord) {
 
 // Postfach-Obergrenze: aelteste NICHT markierte Mails zuerst entfernen.
 const MAX_INBOX_MAILS = 500;
+// NEU 12.12.2026 (Mail-Audit M4, Entscheidung D): Mails werden nach 90 Tagen geloescht (Favoriten ausgenommen).
+// Das Alter kommt aus dem Zahlenfeld ts (Epoche-ms, neue Mails) oder - bei aelteren Mails - aus dem Text "TT.MM. HH:MM:SS"
+// (ohne Jahr: es gilt das laufende Jahr, liegt das Datum in der Zukunft, das Vorjahr).
+const MAIL_MAX_AGE_DAYS = 90;
+function mailAgeMs(m, now) {
+    if (m && typeof m.ts === 'number' && m.ts > 0) return now - m.ts;
+    const mt = m && typeof m.timestamp === 'string' ? /^(\d{1,2})\.(\d{1,2})\.\s/.exec(m.timestamp.trim()) : null;
+    if (!mt) return 0;   // nicht lesbar: nicht loeschen
+    const d = new Date(now);
+    let t = new Date(d.getFullYear(), Number(mt[2]) - 1, Number(mt[1])).getTime();
+    if (t > now + 86400000) t = new Date(d.getFullYear() - 1, Number(mt[2]) - 1, Number(mt[1])).getTime();
+    return now - t;
+}
+function pruneOldMails(commander) {
+    if (!commander || !Array.isArray(commander.inbox)) return 0;
+    const now = Date.now(), maxAge = MAIL_MAX_AGE_DAYS * 86400000;
+    const before = commander.inbox.length;
+    commander.inbox = commander.inbox.filter(m => !m || m.isFavorite || mailAgeMs(m, now) <= maxAge);
+    return before - commander.inbox.length;
+}
 function pushInbox(commander, mail) {
     if (!Array.isArray(commander.inbox)) commander.inbox = [];
+    if (mail && typeof mail === 'object' && mail.ts == null) mail.ts = Date.now();
+    pruneOldMails(commander);
     commander.inbox.push(mail);
     while (commander.inbox.length > MAX_INBOX_MAILS) {
         let idx = commander.inbox.findIndex(m => !m || !m.isFavorite);
