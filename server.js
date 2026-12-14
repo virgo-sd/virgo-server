@@ -175,6 +175,7 @@ const AUTH_POLICY = [
     ['GET',  /^\/admin\/db-export$/,           'keyed'],    // eigener ADMIN_KEY (+ DB_EXPORT_ENABLED)
     ['POST', /^\/admin\/db-import$/,           'keyed'],    // eigener ADMIN_KEY (+ DB_IMPORT_ENABLED)
     ['POST', /^\/admin\/giveAccountResource$/, 'admin'],
+    ['POST', /^\/admin\/givePlanetResource$/,  'admin'],   // NEU 14.12.2026 (§74): Admin-Panel +Ress01-05 ueber den Server statt ueber das stillgelegte CloudScript
     ['POST', /^\/admin\/inspectPlayer$/,       'admin'],
     ['POST', /^\/admin\/inventory\/grant$/,    'admin'],
     ['*',    /^\/admin\/galaxy\/.+/,          'admin'],    // NEU 18.10.2026 (§30)
@@ -573,6 +574,7 @@ const RATE_RULES = [
     ['POST', /^\/inventory\/use$/,                     'inv',      60,    60000],
     ['POST', /^\/plunder\/(sell|buyback)$/,            'plunder',  60,    60000],   // NEU 05.12.2026 (§71)
     ['POST', /^\/plunder\/shop\/buy$/,              'plunder',  60,    60000],   // NEU 12.12.2026 (§73): Schrotthaendler-Laden
+    ['POST', /^\/scrap\/ships\/sell$/,              'scrapship',60,    60000],   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe
     ['*',    /^\/(devtodos|admin\/reports|admin\/db-export|admin\/db-import)/, 'adminkey', 300, 3600000]
 ];
 app.use((req, res, next) => {
@@ -1367,6 +1369,8 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS plunder_buyback (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, item_id TEXT NOT NULL, qty INTEGER NOT NULL, price BIGINT NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now(), taken BOOLEAN NOT NULL DEFAULT false);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_buyback_commander ON plunder_buyback (commander_id, sold_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank (commander_id INTEGER PRIMARY KEY, sold INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 12.12.2026 (§73): Ruf beim Schrotthaendler = verkaufte Stuecke
+        await pool.query(`CREATE TABLE IF NOT EXISTS scrap_ship_sales (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, paid JSONB NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe (Tagesgrenze + Spur)
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_scrap_ship_sales_commander ON scrap_ship_sales (commander_id, sold_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS account_language (commander_id INTEGER PRIMARY KEY, lang TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         // NEU 07.11.2026 (§53/§54): Privatnachrichten, Lesemarken, AGI-Aitan-Nachrichten
         await pool.query(`CREATE TABLE IF NOT EXISTS dm_messages (id BIGSERIAL PRIMARY KEY, sender_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'msg', unverified BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
@@ -14644,6 +14648,121 @@ app.post('/plunder/shop/buy', async (req, res) => {
     } catch (error) {
         console.error('[Schrotthaendler] buy Fehler:', error.message);
         marketFail(res, 500, 'Der Kauf hat nicht geklappt.');
+    }
+});
+
+// #####################################################################
+// §74  SCHROTTHAENDLER-GILDE: SCHIFFSANKAUF + ADMIN-PLANETENRESSOURCEN (NEU 14.12.2026)
+//      Altan: Die Schrotthaendler bekommen einen festen Platz (eigener Reiter) im Handelsfenster; spaeter Gilde mit Auftraegen/Events/Waffen.
+//      Hier: der Haendler kauft EIGENE, funktionierende Schiffe (zuerst nur Warship01) fuer 50 % der Baukosten (nur Ress01-04, nie ICC), je 24 h hoechstens
+//      dailyMax Stueck je Spieler. Rechnen/Pruefen macht allein der Server; der Client schickt "verkaufe n Stueck" und rechnet die Antwort als Differenz ein.
+//      Routen: GET /scrap/ships (Preise, heutiger Verbrauch), POST /scrap/ships/sell { targetCoord, shipIndex, qty }.
+//      Schalter: SCRAP_SHIPS (Standard on, 'off' schliesst den Ankauf). Spur: Tabelle scrap_ship_sales.
+//      Dazu: POST /admin/givePlanetResource (Admin-Panel +Ress01-05; Hauptplanet des Ziels).
+// #####################################################################
+const SCRAP_SHIP_BUY = { 0: { percent: 50, dailyMax: 100 } };   // Schluessel = Warship-Index (0 = Warship01)
+function scrapShipEnabled() { return String(process.env.SCRAP_SHIPS || 'on').toLowerCase() !== 'off'; }
+
+// Auszahlung fuer qty Schiffe: je Ress01-04 der abgerundete Anteil der Baukosten; ICC (Index 4) wird NIE gezahlt. null = Sorte wird nicht angekauft.
+function scrapShipPay(index, qty) {
+    const cfg = SCRAP_SHIP_BUY[index], costs = MARKET_SHIP_COSTS.warship[index];
+    if (!cfg || !costs) return null;
+    const pay = [0, 0, 0, 0, 0];
+    for (let i = 0; i < 4; i++) pay[i] = Math.floor(costs[i] * cfg.percent / 100) * qty;
+    return pay;
+}
+
+async function scrapShipSoldRecently(commanderId, index) {
+    const r = await pool.query("SELECT COALESCE(SUM(qty), 0)::int AS n FROM scrap_ship_sales WHERE commander_id = $1 AND ship_index = $2 AND sold_at > now() - interval '24 hours'", [Number(commanderId), Number(index)]);
+    return r.rows[0].n;
+}
+
+app.get('/scrap/ships', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!scrapShipEnabled()) return res.json({ success: true, enabled: false, offers: [] });
+    try {
+        const offers = [];
+        for (const key of Object.keys(SCRAP_SHIP_BUY)) {
+            const index = Number(key);
+            offers.push({ index, name: MARKET_SHIP_NAMES.warship[index], percent: SCRAP_SHIP_BUY[index].percent, dailyMax: SCRAP_SHIP_BUY[index].dailyMax,
+                soldToday: await scrapShipSoldRecently(who.commanderId, index), payEach: scrapShipPay(index, 1) });
+        }
+        res.json({ success: true, enabled: true, offers });
+    } catch (error) {
+        console.error('[Schrotthaendler] ships:', error.message);
+        marketFail(res, 500, 'Der Schrotthändler ist gerade nicht erreichbar.');   // LOCALIZE
+    }
+});
+
+app.post('/scrap/ships/sell', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!scrapShipEnabled()) return marketFail(res, 400, 'Der Schrotthändler kauft gerade keine Schiffe.');   // LOCALIZE
+    const target = normalizeRegistryCoord(req.body && req.body.targetCoord);
+    const index = marketStrictInt(req.body && req.body.shipIndex);
+    const qty = marketStrictInt(req.body && req.body.qty);
+    if (!target || !Number.isInteger(index) || !SCRAP_SHIP_BUY[index] || !Number.isInteger(qty) || qty < 1 || qty > SCRAP_SHIP_BUY[index].dailyMax) return marketFail(res, 400, 'Ungültige Angabe.');   // LOCALIZE
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const soldToday = await scrapShipSoldRecently(who.commanderId, index);
+            const room = SCRAP_SHIP_BUY[index].dailyMax - soldToday;
+            if (qty > room) return { status: 400, body: { success: false, error: room > 0 ? `Heute nimmt der Händler nur noch ${room} Stück dieser Sorte.` : 'Für diese Sorte hat der Händler heute genug. Komm später wieder.' } };   // LOCALIZE
+            const player = await marketLoadPlayer(who.playFabId, [target]);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            if (!player.commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
+            const planet = player.planets[target];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            const have = marketHave(planet, 'warship', index);
+            if (have < qty) return { status: 400, body: { success: false, error: `Auf diesem Planeten stehen nur ${have} Stück bereit.` } };   // LOCALIZE
+            const pay = scrapShipPay(index, qty);
+            for (let i = 0; i < 4; i++) if ((Number(planet.ressources[i]) || 0) + pay[i] > MARKET_RESOURCE_CAP) return { status: 400, body: { success: false, error: 'Auf diesem Planeten ist kein Platz für so viele Rohstoffe mehr.' } };   // LOCALIZE
+
+            marketRemove(planet, 'warship', index, qty);
+            for (let i = 0; i < 4; i++) if (pay[i] > 0) marketAdd(planet, 'resource', i, pay[i]);
+            await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+            try { await pool.query('INSERT INTO scrap_ship_sales (commander_id, ship_index, qty, coord, paid) VALUES ($1, $2, $3, $4, $5::jsonb)', [who.commanderId, index, qty, target, JSON.stringify(pay)]); }
+            catch (e) { console.error('[Schrotthaendler] Schiffsankauf: Spur nicht geschrieben (Tagesgrenze greift dann nicht):', e.message); }
+            console.log(`[Schrotthaendler] Commander ${who.commanderId} verkauft ${qty}x Warship0${index + 1} auf ${target}, Auszahlung ${pay.slice(0, 4).join('/')}`);
+            const effects = [{ type: 'planet', coord: target, kind: 'warship', itemIndex: index, accountIndex: -1, amount: -qty }];
+            for (let i = 0; i < 4; i++) if (pay[i] > 0) effects.push({ type: 'planet', coord: target, kind: 'resource', itemIndex: i, accountIndex: -1, amount: pay[i] });
+            return { status: 200, body: { success: true, shipIndex: index, qty, name: MARKET_SHIP_NAMES.warship[index], pay, effects, soldToday: soldToday + qty, dailyMax: SCRAP_SHIP_BUY[index].dailyMax } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Schrotthaendler] Schiffsankauf Fehler:', error.message);
+        marketFail(res, 500, 'Der Verkauf hat nicht geklappt.');   // LOCALIZE
+    }
+});
+
+// ADMIN (Admin-Panel +Ress01-05): Planetenressource auf den HAUPTPLANETEN eines Spielers buchen (Menge darf negativ sein = abziehen). Ersetzt das stillgelegte CloudScript AdminGiveResources.
+app.post('/admin/givePlanetResource', async (req, res) => {
+    const body = req.body || {};
+    if (!(await requireAdminCaller(req, res, body.requesterCommanderId))) return;
+    const targetId = marketStrictInt(body.targetCommanderId), idx = marketStrictInt(body.ressIndex), amount = marketStrictInt(body.amount);
+    if (!Number.isInteger(targetId) || targetId < 1 || !Number.isInteger(idx) || idx < 0 || idx > 4 || !Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 1000000000)
+        return marketFail(res, 400, 'Fehlende oder ungültige Parameter (ressIndex 0-4 = Ress01-Ress05).');
+    try {
+        const pf = await pool.query('SELECT playfab_id FROM commander_highscore WHERE commander_id = $1', [targetId]);
+        if (pf.rows.length === 0 || !pf.rows[0].playfab_id) return marketFail(res, 404, `Kein Account für Commander ${targetId} gefunden`);
+        const targetPlayFabId = pf.rows[0].playfab_id;
+        const outcome = await withMarketLock(targetPlayFabId, async () => {
+            const player = await marketLoadPlayer(targetPlayFabId, []);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander-Daten nicht gefunden' } };
+            const coord = marketReturnCoord(player.commander, player.commander.mainPlanetCoord);
+            if (!coord) return { status: 404, body: { success: false, error: 'Der Spieler hat keinen Planeten.' } };
+            const planets = await marketLoadPlanets(targetPlayFabId, [coord]);
+            const planet = planets[coord];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            planet.ressources[idx] = Math.max(0, Math.min(MARKET_RESOURCE_CAP, (Number(planet.ressources[idx]) || 0) + amount));
+            await marketSaveEntries(targetPlayFabId, { [marketPlanetKey(coord)]: planet });
+            console.log(`[Admin] Planetenressource: Commander ${targetId} ${coord} Ress0${idx + 1} ${amount > 0 ? '+' : ''}${amount} (neu ${planet.ressources[idx]})`);
+            return { status: 200, body: { success: true, coord, newBalance: planet.ressources[idx] } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Server] admin/givePlanetResource Fehler:', error.message);
+        marketFail(res, 500, 'Interner Serverfehler.');
     }
 });
 
