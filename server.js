@@ -6981,6 +6981,7 @@ function mergeCommanderForTickWrite(originalJson, mine, freshJson) {
 // -------------------------------------------------------
 const BUILD_ORDER_MAX_LEVEL = 18;     // = ECON_MAX_BUILDING_LEVEL = BuildingManager.MAX_BUILDING_LEVEL_ALPHA
 const BUILD_ORDER_MAX_INDEX = 19;     // Gebaeude-Indizes 0-19 (BuildingOrder.cs)
+const BUILD_GUARD_LAB_INDEX = 6;      // Forschungslabor (BuildingRules.Lab) - einziges Gebaeude mit Rueckbau
 function buildOrderKey(o) { return o ? [o.planetCoord, o.buildingIndex, o.targetLevel, o.startTimeUtc].join('|') : ''; }
 
 function finishedBuildOrdersFor(commander, coord, now) {
@@ -6994,6 +6995,16 @@ function finishedBuildOrdersFor(commander, coord, now) {
 function applyBuildOrderToPlanet(planet, order) {
     const idx = Number(order.buildingIndex), target = Number(order.targetLevel);
     if (!Number.isInteger(idx) || idx < 0 || idx > BUILD_ORDER_MAX_INDEX) return false;
+    // NEU 15.12.2026 (Support #20, Rueckbau): ein Auftrag mit dismantle=true SENKT die Stufe (nur Forschungslabor, Index 6) auf targetLevel.
+    // Die Rueckerstattung (Haelfte der Kosten) hat der Client beim Start gutgeschrieben. Nie anheben, nie ueber dem Labor hinaus.
+    if (order.dismantle === true) {
+        if (idx !== BUILD_GUARD_LAB_INDEX) return false;
+        if (!Number.isInteger(target) || target < 0 || target >= BUILD_ORDER_MAX_LEVEL) return false;
+        if (!planet || !Array.isArray(planet.buildings) || planet.buildings.length <= idx) return false;
+        if ((planet.buildings[idx] || 0) <= target) return false;
+        planet.buildings[idx] = target;
+        return true;
+    }
     if (!Number.isInteger(target) || target < 1 || target > BUILD_ORDER_MAX_LEVEL) return false;
     if (!planet || !Array.isArray(planet.buildings)) return false;
     while (planet.buildings.length <= idx) planet.buildings.push(0);
@@ -7040,6 +7051,7 @@ function buildGuardCompare(oldLv, newLv) {
     for (let i = 0; i < len; i++) {
         const from = at(o, i), to = at(n, i);
         if (to > BUILD_GUARD.maxLevel) out.push({ kind: 'above_max', idx: i, from, to, text: 'Stufe ' + to + ' liegt ueber dem Maximum ' + BUILD_GUARD.maxLevel });
+        if (to < from && i === BUILD_GUARD.lab) continue;   // 15.12.2026: Labor-Rueckbau ist erlaubt (kein Befund)
         if (to < from) { out.push({ kind: 'level_down', idx: i, from, to, text: 'Stufe gesunken von ' + from + ' auf ' + to }); continue; }
         if (to === from) continue;
         totalUp += to - from;
