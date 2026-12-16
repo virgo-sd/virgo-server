@@ -11378,7 +11378,13 @@ app.get('/galaxy/registry', async (req, res) => {
                 if (Math.random() < 0.02) await pool.query("DELETE FROM planet_freed WHERE freed_at < now() - interval '3 days'");
             } catch (e) { console.error('[Server] planet_freed Abfrage:', e.message); }
         }
-        res.json({ success: true, serverTime: new Date(serverTime).toISOString(), freed, planets: r.rows.map(x => ({
+        // NEU 16.12.2026 (Altan): Sektor-Bosse fuer die Sternenkarte (nur sie bekommen dort noch einen roten Punkt)
+        let bosses = [];
+        try {
+            bosses = (await pool.query("SELECT coord FROM npc_bases WHERE origin = 'boss' AND (expires_at IS NULL OR expires_at > now()) AND coord LIKE $1", [g + ':%']))
+                .rows.map(x => x.coord);
+        } catch (e) { console.error('[Server] Boss-Abfrage:', e.message); }
+        res.json({ success: true, serverTime: new Date(serverTime).toISOString(), freed, bosses, planets: r.rows.map(x => ({
             c: x.coord, owner: x.owner_commander_id, kind: x.kind, name: x.owner_name, pname: x.planet_name,
             t: x.terraform_until ? new Date(x.terraform_until).toISOString() : '' })) });
     } catch (error) {
