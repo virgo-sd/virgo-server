@@ -6599,7 +6599,8 @@ app.post('/admin/db-import', async (req, res) => {
     const result = {};
     // NEU 31.10.2026: &replace=planet_registry,npc_clans,npc_bases ueberschreibt Zeilen mit gleichem Schluessel (vorher geloescht), statt sie zu uebergehen.
     // Noetig, weil der Serverstart diese Tabellen vor dem Import mit Standardwerten befuellt (Piraten-Staerke/Uebernahmen, Piraten-Aussenposten im Register).
-    const REPLACE_KEYS = { planet_registry: 'coord', npc_clans: 'sector_id', npc_bases: 'coord' };
+    // NEU 16.12.2026: achievement_state dazu - der laufende Server legt nach dem Umschalten sofort frische Zeilen an, dadurch waere "abgeholt" verloren.
+    const REPLACE_KEYS = { planet_registry: ['coord'], npc_clans: ['sector_id'], npc_bases: ['coord'], achievement_state: ['commander_id', 'achievement_id'] };
     const replaceTables = typeof req.query.replace === 'string' ? req.query.replace.split(',').filter(t => REPLACE_KEYS[t]) : [];
     try {
         for (const name of DB_EXPORT_TABLES) {            // feste Reihenfolge = Fremdschluessel-Reihenfolge
@@ -6610,8 +6611,8 @@ app.post('/admin/db-import', async (req, res) => {
                 const cols = Object.keys(row);
                 if (cols.length === 0 || !cols.every(c => /^[a-z_][a-z0-9_]*$/.test(c))) { failed++; continue; }
                 const values = cols.map(c => (row[c] !== null && typeof row[c] === 'object') ? JSON.stringify(row[c]) : row[c]);
-                if (replaceTables.includes(name) && row[REPLACE_KEYS[name]] !== undefined) {
-                    try { await pool.query('DELETE FROM ' + name + ' WHERE ' + REPLACE_KEYS[name] + ' = $1', [row[REPLACE_KEYS[name]]]); }
+                if (replaceTables.includes(name) && REPLACE_KEYS[name].every(k => row[k] !== undefined)) {
+                    try { await pool.query('DELETE FROM ' + name + ' WHERE ' + REPLACE_KEYS[name].map((k, i) => k + ' = $' + (i + 1)).join(' AND '), REPLACE_KEYS[name].map(k => row[k])); }
                     catch (e) { failed++; console.error('[Import] replace ' + name + ':', e.message); continue; }
                 }
                 try {
