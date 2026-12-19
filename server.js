@@ -1369,6 +1369,7 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS plunder_buyback (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, item_id TEXT NOT NULL, qty INTEGER NOT NULL, price BIGINT NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now(), taken BOOLEAN NOT NULL DEFAULT false);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_buyback_commander ON plunder_buyback (commander_id, sold_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank (commander_id INTEGER PRIMARY KEY, sold INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 12.12.2026 (§73): Ruf beim Schrotthaendler = verkaufte Stuecke
+        await pool.query(`CREATE TABLE IF NOT EXISTS scrap_shop_buys (commander_id INTEGER NOT NULL, day_key TEXT NOT NULL, offer_id TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (commander_id, day_key, offer_id));`);   // NEU 19.12.2026: Tagesgrenze je Tagesangebot
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_ship_sales (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, paid JSONB NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe (Tagesgrenze + Spur)
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_scrap_ship_sales_commander ON scrap_ship_sales (commander_id, sold_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS account_language (commander_id INTEGER PRIMARY KEY, lang TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
@@ -6555,7 +6556,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
     'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log',
-    'plunder_loot', 'plunder_buyback', 'scrap_rank', 'scrap_ship_sales', 'tower_yards'];   // NEU 16.12.2026: waeren beim Umzug verloren gegangen (Plunder, Schrotthaendler, Turm-Werften)
+    'plunder_loot', 'plunder_buyback', 'scrap_rank', 'scrap_ship_sales', 'tower_yards', 'scrap_shop_buys'];   // NEU 16.12.2026: waeren beim Umzug verloren gegangen (Plunder, Schrotthaendler, Turm-Werften)
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -9976,6 +9977,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM plunder_loot WHERE commander_id = $1', [commanderId]);      // NEU 05.12.2026 (§71)
             await client.query('DELETE FROM plunder_buyback WHERE commander_id = $1', [commanderId]);   // NEU 05.12.2026 (§71)
             await client.query('DELETE FROM scrap_rank WHERE commander_id = $1', [commanderId]);   // NEU 12.12.2026 (§73)
+            await client.query('DELETE FROM scrap_shop_buys WHERE commander_id = $1', [commanderId]);   // NEU 19.12.2026
             await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
@@ -14531,21 +14533,52 @@ app.post('/plunder/buyback', async (req, res) => {
 // -------------------------------------------------------
 const SCRAP_SHOP_MARKUP = 1.20;
 const SCRAP_DAILY_BUNDLE_FACTOR = 0.95;
+const SCRAP_RANK_BUNDLE_FACTOR = 0.97;
+const SCRAP_DAILY_PER_DAY = 3;   // Tagesangebote je Tag
+const SCRAP_DAILY_LIMIT = 3;     // NEU 19.12.2026 (Altan): jedes Tagesangebot je Spieler und Tag hoechstens 3-mal
+
+// NEU 19.12.2026 (Altan): 12 Ruf-Stufen, beliebig verlaengerbar (eine Zeile je Stufe). from = verkaufte Plunder-Stuecke, discount = % Rabatt auf alles im Laden,
+// unlock = neue Dauerware ab dieser Stufe (Inhalt: [Ress-Index, Anzahl Kleiner Kisten]). Kennungen (id) nie umbenennen.
 const SCRAP_RANKS = [
-    { name: 'Bronze', from: 0, discount: 0 },
-    { name: 'Silber', from: 25, discount: 5 },
-    { name: 'Gold', from: 100, discount: 10 },
-    { name: 'Platin', from: 300, discount: 15 }
+    { name: 'Bronze',    from: 0,    discount: 0 },
+    { name: 'Silber',    from: 25,   discount: 1,  unlock: { id: 'scrap_r02', name: 'Frachterpaket',        items: [[0, 1], [1, 1], [2, 1], [3, 1]] } },
+    { name: 'Gold',      from: 60,   discount: 2,  unlock: { id: 'scrap_r03', name: 'Reaktorvorrat',        items: [[0, 5]] } },
+    { name: 'Platin',    from: 120,  discount: 3,  unlock: { id: 'scrap_r04', name: 'Tanklager',            items: [[1, 5]] } },
+    { name: 'Smaragd',   from: 200,  discount: 4,  unlock: { id: 'scrap_r05', name: 'Rumpfplatten-Stapel',  items: [[2, 5]] } },
+    { name: 'Saphir',    from: 320,  discount: 5,  unlock: { id: 'scrap_r06', name: 'Ingenieursspind',      items: [[3, 5]] } },
+    { name: 'Rubin',     from: 480,  discount: 6,  unlock: { id: 'scrap_r07', name: 'Großes Frachterpaket', items: [[0, 3], [1, 3], [2, 3], [3, 3]] } },
+    { name: 'Diamant',   from: 700,  discount: 7,  unlock: { id: 'scrap_r08', name: 'Reaktorhalle',         items: [[0, 10]] } },
+    { name: 'Obsidian',  from: 1000, discount: 8,  unlock: { id: 'scrap_r09', name: 'Werftvorrat',          items: [[2, 10], [3, 10]] } },
+    { name: 'Meteorit',  from: 1400, discount: 9,  unlock: { id: 'scrap_r10', name: 'Expeditionsvorrat',    items: [[0, 10], [1, 10]] } },
+    { name: 'Komet',     from: 1900, discount: 10, unlock: { id: 'scrap_r11', name: 'Gildencontainer',      items: [[0, 10], [1, 10], [2, 10], [3, 10]] } },
+    { name: 'Supernova', from: 2500, discount: 11, unlock: { id: 'scrap_r12', name: 'Gildendepot',          items: [[0, 25], [1, 25], [2, 25], [3, 25]] } }
 ];
-// Dauerwaren: [Anzeigename, Beschreibung, Ressourcen-Index]
+// Dauerwaren von Anfang an
 const SCRAP_BASE_OFFERS = [
     { id: 'scrap_energy', name: 'Energiezellen-Bündel', res: 0 },
     { id: 'scrap_h2', name: 'Kühlmittel-Fass', res: 1 },
     { id: 'scrap_metal', name: 'Altmetall-Palette', res: 2 },
     { id: 'scrap_tools', name: 'Werkzeugkasten (gebraucht)', res: 3 }
 ];
-const SCRAP_DAILY_NAMES = { 0: 'Energiezellen-Doppelbündel', 1: 'Kühlmittel-Doppelfass', 2: 'Altmetall-Doppelpalette', 3: 'Werkzeug-Doppelkasten' };
-const SCRAP_DAILY_PER_DAY = 3;
+// Vorrat der Tagesangebote: [Name, Inhalt]. 42 Stueck = 14 Tage, bis sich eines wiederholt. Kennung = scrap_day_<Platz in der Liste> (nur hinten anhaengen).
+const SCRAP_DAILY_POOL = [
+    ['Energiezellen-Stapel', [[0, 2]]], ['Reaktorreste', [[0, 4]]], ['Akkuturm', [[0, 8]]],
+    ['Kühlmittel-Doppelfass', [[1, 2]]], ['Tankfass-Reihe', [[1, 4]]], ['Treibstoffkeller', [[1, 8]]],
+    ['Altmetall-Doppelpalette', [[2, 2]]], ['Pressballen aus Schrott', [[2, 4]]], ['Metallberg', [[2, 8]]],
+    ['Werkzeug-Doppelkasten', [[3, 2]]], ['Werkbank-Nachlass', [[3, 4]]], ['Werkstatt-Auflösung', [[3, 8]]],
+    ['Pilotenproviant', [[0, 1], [1, 1]]], ['Triebwerks-Beutel', [[0, 2], [1, 2]]], ['Antriebsvorrat', [[0, 4], [1, 4]]],
+    ['Schweißer-Set', [[0, 1], [2, 1]]], ['Rumpfflicken-Paket', [[0, 2], [2, 2]]], ['Panzerschmiede-Lieferung', [[0, 4], [2, 4]]],
+    ['Bastlerkiste', [[0, 1], [3, 1]]], ['Mechaniker-Nachschub', [[0, 2], [3, 2]]], ['Montagehallen-Posten', [[0, 4], [3, 4]]],
+    ['Frachterbeifang', [[1, 1], [2, 1]]], ['Dockarbeiter-Bündel', [[1, 2], [2, 2]]], ['Hafenlager-Posten', [[1, 4], [2, 4]]],
+    ['Wartungsset', [[1, 1], [3, 1]]], ['Tankwart-Paket', [[1, 2], [3, 2]]], ['Boxencrew-Vorrat', [[1, 4], [3, 4]]],
+    ['Schmiede-Grundstock', [[2, 1], [3, 1]]], ['Werfthelfer-Paket', [[2, 2], [3, 2]]], ['Baumeister-Ladung', [[2, 4], [3, 4]]],
+    ['Notfall-Trio', [[0, 1], [1, 1], [2, 1]]], ['Konvoi-Reste', [[0, 3], [1, 3], [2, 3]]],
+    ['Außenposten-Paket', [[0, 1], [1, 1], [3, 1]]], ['Siedler-Ausrüstung', [[0, 3], [1, 3], [3, 3]]],
+    ['Schürfer-Paket', [[0, 1], [2, 1], [3, 1]]], ['Kolonie-Starthilfe', [[0, 3], [2, 3], [3, 3]]],
+    ['Karawanen-Nachlass', [[1, 1], [2, 1], [3, 1]]], ['Stationsräumung', [[1, 3], [2, 3], [3, 3]]],
+    ['Wundertüte des Händlers', [[0, 1], [1, 1], [2, 1], [3, 1]]], ['Kapitänsnachlass', [[0, 2], [1, 2], [2, 2], [3, 2]]],
+    ['Gestrandete Ladung', [[0, 3], [1, 3], [2, 3], [3, 3]]], ['Jackpot vom Wrackfeld', [[0, 5], [1, 5], [2, 5], [3, 5]]]
+];
 function scrapShopEnabled() { return plunderEnabled() && String(process.env.SCRAP_SHOP || 'on').toLowerCase() !== 'off'; }
 
 // Marktwert einer Kiste in ICC (Wertgewicht des Inhalts / Wertgewicht von ICC) - die Untergrenze jedes Preises
@@ -14560,27 +14593,39 @@ function scrapRankFor(sold) {
 function scrapPrice(basePrice, floorValue, discountPercent) {
     return Math.max(floorValue, Math.ceil(basePrice * (100 - discountPercent) / 100));
 }
-// Zufallsreihenfolge je Tag (deterministisch aus dem Tagesschluessel, fuer alle gleich)
-function scrapDailyResIndexes(dayKey) {
-    let h = 2166136261;
-    for (let i = 0; i < dayKey.length; i++) { h ^= dayKey.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
-    const rnd = () => { h = (Math.imul(h, 1664525) + 1013904223) >>> 0; return h / 4294967296; };
-    const pool = [0, 1, 2, 3];
-    for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
-    return pool.slice(0, SCRAP_DAILY_PER_DAY).sort((a, b) => a - b);
+function scrapContent(items) { return items.map(([res, crates]) => ({ res, crates, amount: crates * INVENTORY_CRATE_AMOUNTS[res] })); }
+// Ein Angebot aus seinem Inhalt: Grundpreis (mit Paketnachlass), Preis nach Rang, nie unter Marktwert
+function scrapOffer(id, name, items, factor, disc, daily) {
+    const base = Math.ceil(items.reduce((sum, [res, crates]) => sum + crates * scrapBasePrice(res), 0) * factor / 10) * 10;
+    const floor = items.reduce((sum, [res, crates]) => sum + crates * scrapCrateValueIcc(res), 0);
+    const content = scrapContent(items);
+    return { id, name, daily, items: content, itemId: 'crate_res_' + content[0].res + '_t', res: content[0].res, amount: content[0].amount,
+             qty: content.reduce((sum, c) => sum + c.crates, 0), basePrice: base, price: scrapPrice(base, floor, disc) };
 }
-// Alle Angebote von heute (Dauerwaren + Tagesangebote) mit Preis nach Rang
+// Die 3 Angebote eines Tages: der Vorrat wird EINMAL fest gemischt und reihum ausgegeben - jedes Angebot kommt genau alle 14 Tage wieder
+const SCRAP_DAILY_ORDER = (() => {
+    let h = 20261219;
+    const rnd = () => { h = (Math.imul(h ^ (h >>> 15), 2246822519) + 1013904223) >>> 0; return h / 4294967296; };
+    const order = SCRAP_DAILY_POOL.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
+    return order;
+})();
+function scrapDailyPicks(dayKey) {
+    const dayNo = Math.floor(Date.parse(dayKey + 'T00:00:00Z') / 86400000);
+    const slot = dayNo % Math.floor(SCRAP_DAILY_ORDER.length / SCRAP_DAILY_PER_DAY);
+    return SCRAP_DAILY_ORDER.slice(slot * SCRAP_DAILY_PER_DAY, (slot + 1) * SCRAP_DAILY_PER_DAY);
+}
+// Alle Angebote fuer diesen Spieler: Tagesangebote, Dauerwaren und die durch den Ruf freigeschalteten Dauerwaren
 function scrapOffers(sold, now) {
     const rankIdx = scrapRankFor(sold), disc = SCRAP_RANKS[rankIdx].discount;
     const dayKey = giftBoxGoldenDayKey(now || new Date());
     const offers = [];
-    for (const b of SCRAP_BASE_OFFERS) {
-        const base = scrapBasePrice(b.res), floor = scrapCrateValueIcc(b.res);
-        offers.push({ id: b.id, name: b.name, itemId: 'crate_res_' + b.res + '_t', qty: 1, res: b.res, amount: INVENTORY_CRATE_AMOUNTS[b.res], basePrice: base, price: scrapPrice(base, floor, disc), daily: false });
-    }
-    for (const res of scrapDailyResIndexes(dayKey)) {
-        const base = Math.ceil(2 * scrapBasePrice(res) * SCRAP_DAILY_BUNDLE_FACTOR / 10) * 10, floor = 2 * scrapCrateValueIcc(res);
-        offers.push({ id: 'scrap_daily_' + res, name: SCRAP_DAILY_NAMES[res], itemId: 'crate_res_' + res + '_t', qty: 2, res, amount: 2 * INVENTORY_CRATE_AMOUNTS[res], basePrice: base, price: scrapPrice(base, floor, disc), daily: true });
+    for (const i of scrapDailyPicks(dayKey))
+        offers.push(scrapOffer('scrap_day_' + i, SCRAP_DAILY_POOL[i][0], SCRAP_DAILY_POOL[i][1], SCRAP_DAILY_BUNDLE_FACTOR, disc, true));
+    for (const b of SCRAP_BASE_OFFERS) offers.push(scrapOffer(b.id, b.name, [[b.res, 1]], 1, disc, false));
+    for (let r = 1; r <= rankIdx; r++) {
+        const u = SCRAP_RANKS[r].unlock;
+        if (u) offers.push(scrapOffer(u.id, u.name, u.items, SCRAP_RANK_BUNDLE_FACTOR, disc, false));
     }
     return { offers, rankIdx, dayKey };
 }
@@ -14594,6 +14639,16 @@ function scrapSecondsToReset(now) {
         if (giftBoxGoldenDayKey(probe) !== key) return Math.max(0, Math.round((probe.getTime() - t.getTime()) / 1000));
     }
     return 3600;
+}
+// Wie oft hat der Spieler heute jedes Tagesangebot gekauft?
+async function scrapDailyBought(commanderId, dayKey) {
+    const r = await pool.query('SELECT offer_id, qty FROM scrap_shop_buys WHERE commander_id = $1 AND day_key = $2', [Number(commanderId), dayKey]);
+    const out = {};
+    r.rows.forEach(x => { out[x.offer_id] = Number(x.qty) || 0; });
+    return out;
+}
+async function scrapDailyCount(commanderId, dayKey, offerId, delta) {
+    await pool.query('INSERT INTO scrap_shop_buys (commander_id, day_key, offer_id, qty) VALUES ($1, $2, $3, GREATEST(0, $4)) ON CONFLICT (commander_id, day_key, offer_id) DO UPDATE SET qty = GREATEST(0, scrap_shop_buys.qty + $4)', [Number(commanderId), dayKey, offerId, delta]);
 }
 async function scrapRankSold(commanderId) {
     try {
@@ -14617,11 +14672,13 @@ app.get('/plunder/shop', async (req, res) => {
     try {
         const sold = await scrapRankSold(who.commanderId);
         const now = new Date();
-        const { offers, rankIdx } = scrapOffers(sold, now);
+        const { offers, rankIdx, dayKey } = scrapOffers(sold, now);
+        const bought = await scrapDailyBought(who.commanderId, dayKey);
         const next = SCRAP_RANKS[rankIdx + 1] || null;
         res.json({ success: true, enabled: true,
             rank: { index: rankIdx, name: SCRAP_RANKS[rankIdx].name, sold, from: SCRAP_RANKS[rankIdx].from, discountPercent: SCRAP_RANKS[rankIdx].discount, nextName: next ? next.name : '', nextFrom: next ? next.from : 0 },
-            offers: offers.map(o => ({ id: o.id, name: o.name, itemId: o.itemId, qty: o.qty, res: o.res, amount: o.amount, basePrice: o.basePrice, price: o.price, daily: o.daily })),
+            offers: offers.map(o => Object.assign({}, o, o.daily ? { max: SCRAP_DAILY_LIMIT, left: Math.max(0, SCRAP_DAILY_LIMIT - (bought[o.id] || 0)) } : { max: 0, left: 0 })),
+            ranks: SCRAP_RANKS.map(r => ({ name: r.name, from: r.from, discountPercent: r.discount, unlockName: r.unlock ? r.unlock.name : '', unlock: r.unlock ? scrapContent(r.unlock.items) : [] })),
             dailySecondsLeft: scrapSecondsToReset(now) });
     } catch (error) {
         console.error('[Schrotthaendler] shop:', error.message);
@@ -14641,7 +14698,8 @@ app.post('/plunder/shop/buy', async (req, res) => {
     try {
         const outcome = await withMarketLock(who.playFabId, async () => {
             const sold = await scrapRankSold(who.commanderId);
-            const offer = scrapOffers(sold, new Date()).offers.find(o => o.id === offerId);
+            const today = scrapOffers(sold, new Date());
+            const offer = today.offers.find(o => o.id === offerId);
             if (!offer) return { status: 404, body: { success: false, error: 'Dieses Angebot gibt es heute nicht.' } };   // LOCALIZE
             const total = offer.price * count;
             const player = await marketLoadPlayer(who.playFabId, [target]);
@@ -14651,24 +14709,35 @@ app.post('/plunder/shop/buy', async (req, res) => {
             if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
             if ((Number(planet.ressources[4]) || 0) < total) return { status: 400, body: { success: false, error: 'Dafür fehlt dir ICC auf diesem Planeten.' } };   // LOCALIZE
             const invCheck = await inventoryLoad(who.playFabId);
-            const have = invCheck.items && invCheck.items[offer.itemId] ? Number(invCheck.items[offer.itemId]) : 0;
-            if (have + offer.qty * count > INVENTORY_MAX_STACK) return { status: 400, body: { success: false, error: 'Dein Inventar ist für diese Kisten voll.' } };   // LOCALIZE
+            const full = offer.items.some(c => (Number(invCheck.items && invCheck.items['crate_res_' + c.res + '_t']) || 0) + c.crates * count > INVENTORY_MAX_STACK);
+            if (full) return { status: 400, body: { success: false, error: 'Dein Inventar ist für diese Kisten voll.' } };   // LOCALIZE
+            if (offer.daily) {
+                const bought = await scrapDailyBought(who.commanderId, today.dayKey);
+                if ((bought[offer.id] || 0) + count > SCRAP_DAILY_LIMIT) return { status: 400, body: { success: false, error: 'Dieses Tagesangebot ist für heute ausverkauft.' } };   // LOCALIZE
+                await scrapDailyCount(who.commanderId, today.dayKey, offer.id, count);   // erst zaehlen, bei Fehler unten wieder zuruecknehmen
+            }
 
-            marketRemove(planet, 'resource', 4, total);
-            await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+            try {
+                marketRemove(planet, 'resource', 4, total);
+                await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+            } catch (payError) {
+                if (offer.daily) await scrapDailyCount(who.commanderId, today.dayKey, offer.id, -count).catch(() => {});
+                throw payError;
+            }
             try {
                 const inv = await inventoryLoad(who.playFabId);
                 if (!inv.items || typeof inv.items !== 'object') inv.items = {};
                 crateNormalize(inv);
-                crateAddAt(inv, offer.itemId, undefined, offer.qty * count);
+                for (const c of offer.items) crateAddAt(inv, 'crate_res_' + c.res + '_t', undefined, c.crates * count);
                 await inventorySave(who.playFabId, inv);
             } catch (grantError) {
+                if (offer.daily) await scrapDailyCount(who.commanderId, today.dayKey, offer.id, -count).catch(() => {});
                 console.error('[Schrotthaendler] Kauf: Gutschrift fehlgeschlagen, buche ICC zurueck:', grantError.message);
                 try { marketAdd(planet, 'resource', 4, total); await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet }); } catch (refundError) { console.error('[Schrotthaendler] ICC-RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + total + ' ICC):', refundError.message); }
                 throw grantError;
             }
             await dailyRecord(who.commanderId, 'scrap_buy', 'b' + Date.now(), new Date());   // NEU 12.12.2026: Tagesaufgabe "Beim Schrotthaendler einkaufen"
-            console.log(`[Schrotthaendler] Commander ${who.commanderId} kauft ${count}x ${offer.id} (${offer.qty * count}x ${offer.itemId}) fuer ${total} ICC auf ${target}`);
+            console.log(`[Schrotthaendler] Commander ${who.commanderId} kauft ${count}x ${offer.id} (${offer.qty * count} Kisten) fuer ${total} ICC auf ${target}`);
             return { status: 200, body: { success: true, offerId: offer.id, name: offer.name, count, price: total, itemId: offer.itemId, crates: offer.qty * count,
                 effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -total } } };
         });
@@ -19157,7 +19226,13 @@ app.get('/daily', async (req, res) => {
         }
         const lock = await achvActiveLock(caller.commanderId);
         const dayInfo = DAILY_DAYS[wd] || { name: '', motto: '' };
-        res.json({ success: true, day: dayKey, weekday: wd, dayName: dayInfo.name, motto: dayInfo.motto, resetInSeconds: dailySecondsToReset(now), locked: !!lock, quests });
+        // NEU 19.12.2026 (Altan): die Auftraege, die man beim Schrotthaendler erledigt (Plunder verkaufen, im Laden kaufen) - heute und die naechsten 3 Tage
+        const dealer = [0, 1, 2, 3].map(n => {
+            const d = (wd + n) % 7, info = DAILY_DAYS[d] || { name: '', motto: '' };
+            return { weekday: d, dayName: info.name, motto: info.motto,
+                     quests: DAILY_CATALOG.filter(q => q.day === d && (q.cond.kind === 'plunder_sold' || q.cond.kind === 'scrap_buy')).map(q => ({ id: q.id, cat: q.cat, target: q.cond.target, reward: achvRewardText(q.reward) })) };
+        });
+        res.json({ success: true, day: dayKey, weekday: wd, dayName: dayInfo.name, motto: dayInfo.motto, resetInSeconds: dailySecondsToReset(now), locked: !!lock, quests, dealer });
     } catch (error) {
         console.error('[Daily] Abfrage:', error.message);
         res.status(500).json({ success: false, error: 'Abfrage fehlgeschlagen.' });
