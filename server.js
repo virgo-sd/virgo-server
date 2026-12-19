@@ -9397,7 +9397,13 @@ function fleetLaunchProblem(fleet, commander) {
         for (let i = 0; i < 10; i++) { if (!w[i]) continue; if (flightCanFly(FLIGHT_WARSHIP_FUEL, i, engine)) { flyers += w[i]; capacity += w[i] * FLIGHT_WARSHIP_SLOTS.transport[i]; } else need += w[i] * FLIGHT_WARSHIP_SLOTS.use[i]; }
         for (let i = 0; i < 6; i++)  { if (!s[i]) continue; if (flightCanFly(FLIGHT_SHIP_FUEL, i, engine))    { flyers += s[i]; capacity += s[i] * FLIGHT_SHIP_SLOTS.transport[i]; }    else need += s[i] * FLIGHT_SHIP_SLOTS.use[i]; }
         if (flyers === 0) return { code: 'noflyer', text: 'kein Schiff der Flotte fliegt diesen Antrieb' };
-        if (need > capacity) return { code: 'slots', text: 'zu wenig Träger-Plätze für die mitfliegenden Schiffe' };
+        if (need > capacity) return { code: 'slots', text: 'zu wenig Dockplätze für die mitfliegenden Schiffe' };
+        // NEU 19.12.2026 (Altan, Dockplatz-Regel, Spiegel von FlightModel.CarrierSpaceOk): getragene Kosmosjaeger (Index 2) passen nur in Traegerschiffe (Index >= 3)
+        if (w[2] && !flightCanFly(FLIGHT_WARSHIP_FUEL, 2, engine)) {
+            let room = 0;
+            for (let i = 3; i < 10; i++) if (w[i] && flightCanFly(FLIGHT_WARSHIP_FUEL, i, engine)) room += w[i] * FLIGHT_WARSHIP_SLOTS.transport[i];
+            if (w[2] * FLIGHT_WARSHIP_SLOTS.use[2] > room) return { code: 'slots', text: 'zu wenig Dockplätze für die mitfliegenden Schiffe' };
+        }
         // 4) Treibstoff + Ladung im Laderaum
         const fuel = fleetFuelNeed(w, s, engine, points, fleet.fuelFactor);
         const cargo = v2CargoCapacity(w, s);
