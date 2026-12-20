@@ -1907,6 +1907,7 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS wreck_ops (
             fleet_id TEXT PRIMARY KEY, coord TEXT NOT NULL, commander_id INTEGER NOT NULL, commander_name TEXT NOT NULL DEFAULT '', ships INTEGER NOT NULL, started_at TIMESTAMPTZ NOT NULL, ends_at TIMESTAMPTZ NOT NULL);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_wreck_ops_coord ON wreck_ops (coord);`);
+        await pool.query(`ALTER TABLE wreck_ops ADD COLUMN IF NOT EXISTS origin_coord TEXT NOT NULL DEFAULT '';`);   // NEU 20.12.2026: "wer birgt von wo" in der Galaxie
         // NEU 03.12.2026 (§68 Belagerung, K5): feindliche Flotten, die einen Planeten im Krieg belagern (Mission 12). Der Server fuehrt Zeit und Flotten, nicht der Client.
         await pool.query(`CREATE TABLE IF NOT EXISTS sieges (
             coord TEXT PRIMARY KEY, besieged_commander_id INTEGER NOT NULL, besieged_name TEXT NOT NULL DEFAULT '', started_at TIMESTAMPTZ NOT NULL DEFAULT now(), expires_at TIMESTAMPTZ NOT NULL);`);
@@ -13883,8 +13884,8 @@ async function wreckSalvageArrival(playFabId, commander, fleet, now) {
     rf.arrivalUtc = new Date(Date.parse(rf.arrivalUtc) + workMs).toISOString();   // die Arbeit am Feld verlaengert die Reise (siehe wreck_ops fuer die Anzeige am Feld)
     rf.workUntilUtc = new Date(now.getTime() + workMs).toISOString();   // NEU 08.12.2026 (Support #8): bis hier "Bergungsarbeiten" anzeigen, danach "Rueckkehr"
     try {
-        await pool.query('INSERT INTO wreck_ops (fleet_id, coord, commander_id, commander_name, ships, started_at, ends_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (fleet_id) DO NOTHING',
-            [fleet.fleetId, coord, Number(commander.commanderId), String(commander.visibleName || commander.commanderName || ''), workShips, now, new Date(now.getTime() + workMs)]);
+        await pool.query('INSERT INTO wreck_ops (fleet_id, coord, commander_id, commander_name, ships, started_at, ends_at, origin_coord) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (fleet_id) DO NOTHING',
+            [fleet.fleetId, coord, Number(commander.commanderId), String(commander.visibleName || commander.commanderName || ''), workShips, now, new Date(now.getTime() + workMs), String(fleet.originCoord || '')]);
     } catch (e) { console.error('[Wrackteile] Bergungs-Anzeige nicht gespeichert:', e.message); }
     await wreckShipmentAdd(rf.fleetId, commander.commanderId, fleet.originCoord, fit.take, new Date(rf.arrivalUtc));
     await sendMail(commander, 'Wrackteile geborgen', `Flotte ${fleet.fleetId} birgt bei ${coord} mit ${workShips} Containerschiff(en) in ${workShips * WRECK.minutesPerShip} Minuten: ${wreckText(fit.take)}. Die Teile kommen mit der Rückflug-Flotte nach ${fleet.originCoord}.`, 1);   // LOCALIZE
@@ -13902,8 +13903,8 @@ app.get('/wreck/list', async (req, res) => {
         const stock = {};
         for (const x of st.rows) { if (!stock[x.coord]) stock[x.coord] = wreckZero(); const i = Number(x.part_index); if (i >= 0 && i < 5) stock[x.coord][i] = Number(x.count); }
         const f = await pool.query('SELECT coord, p0, p1, p2, p3, p4, expires_at FROM wreck_fields WHERE expires_at > now() AND (p0 + p1 + p2 + p3 + p4) > 0 ORDER BY expires_at LIMIT $1', [WRECK.maxList * 4]);
-        const o = await pool.query('SELECT coord, commander_id, commander_name, ships, ends_at FROM wreck_ops WHERE ends_at > now() ORDER BY ends_at LIMIT 500');
-        const ops = o.rows.filter(x => inSector(x.coord)).map(x => ({ coord: x.coord, name: x.commander_name, ships: Number(x.ships), endsAt: new Date(x.ends_at).toISOString(), mine: Number(x.commander_id) === who.commanderId }));
+        const o = await pool.query('SELECT coord, commander_id, commander_name, ships, ends_at, origin_coord FROM wreck_ops WHERE ends_at > now() ORDER BY ends_at LIMIT 500');
+        const ops = o.rows.filter(x => inSector(x.coord)).map(x => ({ coord: x.coord, name: x.commander_name, commanderId: Number(x.commander_id), from: x.origin_coord || '', ships: Number(x.ships), endsAt: new Date(x.ends_at).toISOString(), mine: Number(x.commander_id) === who.commanderId }));
         const sh = await pool.query('SELECT dest_coord, parts, arrive_at FROM wreck_shipments WHERE commander_id = $1 AND settled = false ORDER BY arrive_at', [who.commanderId]);
         res.json({
             success: true, enabled: wreckEnabled(),
