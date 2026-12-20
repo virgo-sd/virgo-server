@@ -1371,6 +1371,9 @@ async function initDatabase() {
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank (commander_id INTEGER PRIMARY KEY, sold INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 12.12.2026 (§73): Ruf beim Schrotthaendler = verkaufte Stuecke
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_shop_buys (commander_id INTEGER NOT NULL, day_key TEXT NOT NULL, offer_id TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (commander_id, day_key, offer_id));`);   // NEU 19.12.2026: Tagesgrenze je Tagesangebot
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_ship_sales (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, paid JSONB NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe (Tagesgrenze + Spur)
+        await pool.query(`CREATE TABLE IF NOT EXISTS scrap_exchange (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, parts_paid INTEGER NOT NULL, icc_paid BIGINT NOT NULL, rank_index INTEGER NOT NULL, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), ready_at TIMESTAMPTZ NOT NULL, claimed BOOLEAN NOT NULL DEFAULT false, claimed_at TIMESTAMPTZ NULL);`);   // NEU 20.12.2026 (§75): Umtausch Wrackteile gegen Schiffe
+        await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_scrap_exchange_open ON scrap_exchange (commander_id) WHERE claimed = false;`);   // §75: nur EIN offener Auftrag je Spieler
+        await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank_test (commander_id INTEGER PRIMARY KEY, rank_index INTEGER NOT NULL);`);   // §75: Test-Rufstufe, nur Admin-Konten
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_scrap_ship_sales_commander ON scrap_ship_sales (commander_id, sold_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS account_language (commander_id INTEGER PRIMARY KEY, lang TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         // NEU 07.11.2026 (§53/§54): Privatnachrichten, Lesemarken, AGI-Aitan-Nachrichten
@@ -6559,7 +6562,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
     'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log',
-    'plunder_loot', 'plunder_buyback', 'scrap_rank', 'scrap_ship_sales', 'tower_yards', 'scrap_shop_buys'];   // NEU 16.12.2026: waeren beim Umzug verloren gegangen (Plunder, Schrotthaendler, Turm-Werften)
+    'plunder_loot', 'plunder_buyback', 'scrap_rank', 'scrap_ship_sales', 'tower_yards', 'scrap_shop_buys', 'scrap_exchange', 'scrap_rank_test'];   // NEU 16.12.2026: waeren beim Umzug verloren gegangen (Plunder, Schrotthaendler, Turm-Werften)
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
     if (!adminKeyOk(adminKeyFrom(req))) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
@@ -9981,6 +9984,8 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM plunder_buyback WHERE commander_id = $1', [commanderId]);   // NEU 05.12.2026 (§71)
             await client.query('DELETE FROM scrap_rank WHERE commander_id = $1', [commanderId]);   // NEU 12.12.2026 (§73)
             await client.query('DELETE FROM scrap_shop_buys WHERE commander_id = $1', [commanderId]);   // NEU 19.12.2026
+            await client.query('DELETE FROM scrap_exchange WHERE commander_id = $1', [commanderId]);   // NEU 20.12.2026 (§75)
+            await client.query('DELETE FROM scrap_rank_test WHERE commander_id = $1', [commanderId]);
             await client.query('DELETE FROM pve_points_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§63)
             await client.query('DELETE FROM building_ledger WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM crate_shipments WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§65)
@@ -14655,6 +14660,8 @@ async function scrapDailyCount(commanderId, dayKey, offerId, delta) {
 }
 async function scrapRankSold(commanderId) {
     try {
+        const test = await scrapRankTest(commanderId);   // NEU 20.12.2026 (§75): Admin-Test, der echte Ruf bleibt gespeichert
+        if (test !== null) return SCRAP_RANKS[test].from;
         const r = await pool.query('SELECT sold FROM scrap_rank WHERE commander_id = $1', [Number(commanderId)]);
         return r.rows.length ? Number(r.rows[0].sold) || 0 : 0;
     } catch (e) { console.error('[Schrotthaendler] Ruf lesen:', e.message); return 0; }
@@ -14832,6 +14839,211 @@ app.post('/scrap/ships/sell', async (req, res) => {
     } catch (error) {
         console.error('[Schrotthaendler] Schiffsankauf Fehler:', error.message);
         marketFail(res, 500, 'Der Verkauf hat nicht geklappt.');   // LOCALIZE
+    }
+});
+
+// #####################################################################
+// §75  SCHROTTHAENDLER-UMTAUSCH: WRACKTEILE GEGEN FERTIGE KRIEGSSCHIFFE (NEU 20.12.2026, Altan)
+//      Die eigene Raumwerft (§69: 10 Teile, keine ICC) bleibt lohnender. Beim Haendler je nach Ruf 28..20 Teile je Schiff (nur passende, kein
+//      "Unbekannt"), ICC = Baukosten x 10..2 (nie unter 1x), Bauzeit x 2,00..0,75, 1..6 Schiffe gleichzeitig. Mengenrabatt nur auf ICC und nur Jaeger.
+//      Teile + ICC kommen von der gewaehlten Kolonie, die Schiffe landen dort. Ein offener Auftrag je Spieler, kein Abbruch; fertige Schiffe warten ohne Verfall.
+//      Routen: GET /scrap/exchange?coord=, POST /scrap/exchange/start { coord, shipIndex, qty }, POST /scrap/exchange/claim,
+//      POST /admin/scrap/test { requesterCommanderId, action: 'rank'|'parts'|'finish', value, coord } (nur Admin, nur eigenes Konto).
+//      Schalter: SCRAP_EXCHANGE (Standard an, 'off' schliesst); braucht WRECKPARTS=on. Tabellen: scrap_exchange, scrap_rank_test.
+// #####################################################################
+// je Ruf-Stufe (Reihenfolge wie SCRAP_RANKS): [Wrackteile je Schiff, ICC-Faktor, Zeit-Faktor, Schiffe gleichzeitig]
+const SCRAP_EX_LEVELS = [[28, 10, 2.00, 1], [26, 8, 1.85, 1], [25, 7, 1.70, 2], [24, 6, 1.55, 2], [23, 5.5, 1.45, 2], [22, 5, 1.35, 3],
+    [21, 4.5, 1.25, 3], [21, 4, 1.15, 4], [20, 3.5, 1.05, 4], [20, 3, 0.95, 5], [20, 2.5, 0.85, 5], [20, 2, 0.75, 6]];
+const SCRAP_EX_BULK = [{ rank: 2, qty: 10, percent: 5 }, { rank: 6, qty: 25, percent: 10 }, { rank: 10, qty: 50, percent: 20 }];
+const SCRAP_EX_SHIPS = [0, 1, 2, 3];      // Warship01-04
+const SCRAP_EX_FIGHTERS = [0, 1, 2];      // Mengenrabatt nur fuer Jaeger
+const SCRAP_EX_MAX_QTY = 1000;
+
+function scrapExLevel(rankIdx) {
+    const l = SCRAP_EX_LEVELS[Math.max(0, Math.min(SCRAP_EX_LEVELS.length - 1, Math.floor(Number(rankIdx) || 0)))];
+    return { parts: l[0], icc: l[1], time: l[2], slots: l[3] };
+}
+function scrapExBulkPercent(index, qty, rankIdx) {
+    if (!SCRAP_EX_FIGHTERS.includes(index)) return 0;
+    return SCRAP_EX_BULK.reduce((best, b) => (rankIdx >= b.rank && qty >= b.qty && b.percent > best) ? b.percent : best, 0);
+}
+// Preis eines Auftrags. iccBase = ICC-Baukosten eines Schiffs, buildMinutes = Bauzeit eines Schiffs (ohne Boni)
+function scrapExCalc(index, qty, rankIdx, iccBase, buildMinutes) {
+    const lv = scrapExLevel(rankIdx), discount = scrapExBulkPercent(index, qty, rankIdx);
+    return { parts: lv.parts * qty, discount,
+        icc: Math.max(iccBase * qty, Math.ceil(iccBase * lv.icc * qty * (100 - discount) / 100)),
+        seconds: Math.ceil(qty / lv.slots) * Math.round(buildMinutes * 60 * lv.time) };
+}
+// §75-REINE-RECHNUNG-ENDE
+
+function scrapExQuote(index, qty, rankIdx) { return scrapExCalc(index, qty, rankIdx, MARKET_SHIP_COSTS.warship[index][4], ECON_SHIP_BUILD_MINUTES.warship[index]); }
+function scrapExEnabled() { return wreckEnabled() && String(process.env.SCRAP_EXCHANGE || 'on').toLowerCase() !== 'off'; }
+
+// Test-Rufstufe; null = keine. Zeilen schreibt ausschliesslich POST /admin/scrap/test (Admin per Ticket) - deshalb hier keine Pruefung an der Nummer.
+async function scrapRankTest(commanderId) {
+    const r = await pool.query('SELECT rank_index FROM scrap_rank_test WHERE commander_id = $1', [Number(commanderId)]);
+    if (!r.rows.length) return null;
+    const i = Number(r.rows[0].rank_index);
+    return Number.isInteger(i) && i >= 0 && i < SCRAP_RANKS.length ? i : null;
+}
+
+async function scrapExOpenOrder(commanderId) {
+    const r = await pool.query('SELECT id, ship_index, qty, coord, parts_paid, icc_paid, started_at, ready_at FROM scrap_exchange WHERE commander_id = $1 AND claimed = false', [Number(commanderId)]);
+    return r.rows[0] || null;
+}
+function scrapExOrderOut(o, nowMs) {
+    return { id: o.id, shipIndex: Number(o.ship_index), qty: Number(o.qty), coord: o.coord, parts: Number(o.parts_paid), icc: Number(o.icc_paid),
+        secondsLeft: Math.max(0, Math.ceil((new Date(o.ready_at).getTime() - nowMs) / 1000)),
+        totalSeconds: Math.max(1, Math.round((new Date(o.ready_at).getTime() - new Date(o.started_at).getTime()) / 1000)) };
+}
+
+app.get('/scrap/exchange', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!scrapExEnabled()) return res.json({ success: true, enabled: false });
+    try {
+        await wreckShipmentsSettleSafe(who.commanderId);
+        const coord = normalizeRegistryCoord(req.query.coord);
+        const rankIdx = scrapRankFor(await scrapRankSold(who.commanderId));
+        const parts = [0, 0, 0, 0];
+        if (coord) {
+            const st = await pool.query('SELECT part_index, count FROM wreck_stock WHERE commander_id = $1 AND coord = $2', [who.commanderId, coord]);
+            for (const x of st.rows) { const i = Number(x.part_index); if (i >= 0 && i < 4) parts[i] = Number(x.count); }
+        }
+        const lv = scrapExLevel(rankIdx);
+        const order = await scrapExOpenOrder(who.commanderId);
+        const admin = isAdminCaller(who);
+        const test = admin ? await scrapRankTest(who.commanderId) : null;
+        res.json({ success: true, enabled: true, coord, rankIndex: rankIdx, rankName: SCRAP_RANKS[rankIdx].name, slots: lv.slots, maxQty: SCRAP_EX_MAX_QTY, parts,
+            ships: SCRAP_EX_SHIPS.map(i => ({ index: i, partsEach: lv.parts, iccBase: MARKET_SHIP_COSTS.warship[i][4], iccFactor: lv.icc,
+                secondsEach: scrapExQuote(i, 1, rankIdx).seconds })),
+            bulk: SCRAP_EX_BULK.filter(b => rankIdx >= b.rank).map(b => ({ qty: b.qty, percent: b.percent })),
+            hasOrder: !!order, order: order ? scrapExOrderOut(order, Date.now()) : null,
+            isAdmin: admin, testRank: test === null ? -1 : test, rankCount: SCRAP_RANKS.length });
+    } catch (error) {
+        console.error('[Umtausch] Stand:', error.message);
+        marketFail(res, 500, 'Der Schrotthändler ist gerade nicht erreichbar.');
+    }
+});
+
+app.post('/scrap/exchange/start', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!scrapExEnabled()) return marketFail(res, 400, 'Der Schrotthändler nimmt gerade keine Wrackteile an.');   // LOCALIZE
+    const coord = normalizeRegistryCoord(req.body && req.body.coord);
+    const index = marketStrictInt(req.body && req.body.shipIndex);
+    const qty = marketStrictInt(req.body && req.body.qty);
+    if (!coord || !SCRAP_EX_SHIPS.includes(index) || !Number.isInteger(qty) || qty < 1 || qty > SCRAP_EX_MAX_QTY) return marketFail(res, 400, 'Ungültige Angabe.');   // LOCALIZE
+    try {
+        await wreckShipmentsSettleSafe(who.commanderId);
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            if (await scrapExOpenOrder(who.commanderId)) return { status: 400, body: { success: false, error: 'Brakk arbeitet noch an deinem letzten Auftrag.' } };   // LOCALIZE
+            const rankIdx = scrapRankFor(await scrapRankSold(who.commanderId));
+            const quote = scrapExQuote(index, qty, rankIdx);
+            const player = await marketLoadPlayer(who.playFabId, [coord]);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            if (!player.commander.colonies.includes(coord)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
+            const planet = player.planets[coord];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            if ((Number(planet.ressources[4]) || 0) < quote.icc) return { status: 400, body: { success: false, error: 'Dafür fehlt dir ICC auf diesem Planeten.' } };   // LOCALIZE
+
+            // Teile abbuchen und Auftrag anlegen in EINER Transaktion
+            const client = await pool.connect();
+            let orderId = 0;
+            try {
+                await client.query('BEGIN');
+                const u = await client.query('UPDATE wreck_stock SET count = count - $4 WHERE commander_id = $1 AND coord = $2 AND part_index = $3 AND count >= $4 RETURNING count', [who.commanderId, coord, index, quote.parts]);
+                if (u.rowCount === 0) { await client.query('ROLLBACK'); return { status: 400, body: { success: false, error: 'Auf diesem Planeten liegen nicht genug passende Wrackteile.' } }; }   // LOCALIZE
+                const ins = await client.query("INSERT INTO scrap_exchange (commander_id, ship_index, qty, coord, parts_paid, icc_paid, rank_index, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 || ' seconds')::interval) RETURNING id",
+                    [who.commanderId, index, qty, coord, quote.parts, quote.icc, rankIdx, String(quote.seconds)]);
+                orderId = ins.rows[0].id;
+                await client.query('COMMIT');
+            } catch (e) {
+                await client.query('ROLLBACK').catch(() => {});
+                throw e;
+            } finally {
+                client.release();
+            }
+            try {
+                marketRemove(planet, 'resource', 4, quote.icc);
+                await marketSaveEntries(who.playFabId, { [marketPlanetKey(coord)]: planet });
+            } catch (payError) {
+                const back = wreckZero(); back[index] = quote.parts;
+                try { await pool.query('DELETE FROM scrap_exchange WHERE id = $1', [orderId]); await wreckStockAdd(pool, who.commanderId, coord, back); }
+                catch (e) { console.error('[Umtausch] RUECKGABE FEHLGESCHLAGEN (Commander ' + who.commanderId + ', Auftrag ' + orderId + ', ' + quote.parts + ' Teile):', e.message); }
+                throw payError;
+            }
+            console.log(`[Umtausch] Commander ${who.commanderId}: ${qty}x Warship0${index + 1} auf ${coord}, ${quote.parts} Teile + ${quote.icc} ICC, ${quote.seconds} s (Stufe ${rankIdx})`);
+            const order = await scrapExOpenOrder(who.commanderId);
+            return { status: 200, body: { success: true, rankIndex: rankIdx, order: scrapExOrderOut(order, Date.now()),
+                effect: { type: 'planet', coord, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -quote.icc } } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Umtausch] Start:', error.message);
+        marketFail(res, 500, 'Der Auftrag hat nicht geklappt.');   // LOCALIZE
+    }
+});
+
+app.post('/scrap/exchange/claim', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    try {
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const order = await scrapExOpenOrder(who.commanderId);
+            if (!order) return { status: 404, body: { success: false, error: 'Es gibt keinen offenen Auftrag.' } };   // LOCALIZE
+            if (new Date(order.ready_at).getTime() > Date.now()) return { status: 400, body: { success: false, error: 'Die Schiffe sind noch nicht fertig.' } };   // LOCALIZE
+            const player = await marketLoadPlayer(who.playFabId, []);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            const coord = marketReturnCoord(player.commander, order.coord);   // Kolonie inzwischen verloren -> Heimat
+            if (!coord) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            const planet = (await marketLoadPlanets(who.playFabId, [coord]))[coord];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            const index = Number(order.ship_index), qty = Number(order.qty);
+            const taken = await pool.query('UPDATE scrap_exchange SET claimed = true, claimed_at = now() WHERE id = $1 AND claimed = false', [order.id]);
+            if (taken.rowCount === 0) return { status: 409, body: { success: false, error: 'Der Auftrag ist schon abgeholt.' } };   // LOCALIZE
+            try {
+                marketAdd(planet, 'warship', index, qty);
+                await marketSaveEntries(who.playFabId, { [marketPlanetKey(coord)]: planet });
+            } catch (saveError) {
+                await pool.query('UPDATE scrap_exchange SET claimed = false, claimed_at = NULL WHERE id = $1', [order.id]).catch(e => console.error('[Umtausch] Auftrag ' + order.id + ' nicht zurueckgesetzt:', e.message));
+                throw saveError;
+            }
+            console.log(`[Umtausch] Commander ${who.commanderId} holt ${qty}x Warship0${index + 1} ab (${coord})`);
+            return { status: 200, body: { success: true, shipIndex: index, qty, coord, effect: { type: 'planet', coord, kind: 'warship', itemIndex: index, accountIndex: -1, amount: qty } } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Umtausch] Abholen:', error.message);
+        marketFail(res, 500, 'Das Abholen hat nicht geklappt.');   // LOCALIZE
+    }
+});
+
+// ADMIN-Test (nur eigenes Konto): Rufstufe umstellen, Wrackteile holen, eigenen Auftrag sofort fertig
+app.post('/admin/scrap/test', async (req, res) => {
+    const body = req.body || {};
+    const caller = await requireAdminCaller(req, res, body.requesterCommanderId);
+    if (!caller) return;
+    const cid = Number(caller.commanderId);
+    try {
+        if (body.action === 'rank') {
+            const value = marketStrictInt(body.value);
+            if (!Number.isInteger(value) || value < -1 || value >= SCRAP_RANKS.length) return marketFail(res, 400, 'Ungültige Angabe.');
+            if (value < 0) await pool.query('DELETE FROM scrap_rank_test WHERE commander_id = $1', [cid]);
+            else await pool.query('INSERT INTO scrap_rank_test (commander_id, rank_index) VALUES ($1, $2) ON CONFLICT (commander_id) DO UPDATE SET rank_index = $2', [cid, value]);
+        } else if (body.action === 'parts') {
+            const coord = normalizeRegistryCoord(body.coord);
+            const player = coord ? await marketLoadPlayer(caller.playFabId, []) : null;
+            if (!player || !player.commander.colonies.includes(coord)) return marketFail(res, 400, 'Bitte eine eigene Kolonie wählen.');
+            await wreckStockAdd(pool, cid, coord, [100, 100, 100, 100, 0]);
+        } else if (body.action === 'finish') {
+            await pool.query('UPDATE scrap_exchange SET ready_at = now() WHERE commander_id = $1 AND claimed = false', [cid]);
+        } else return marketFail(res, 400, 'Ungültige Angabe.');
+        console.log('[Admin] Umtausch-Test: ' + body.action + (body.action === 'rank' ? ' ' + body.value : ''));
+        res.json({ success: true });
+    } catch (error) {
+        console.error('[Admin] Umtausch-Test:', error.message);
+        marketFail(res, 500, 'Das hat nicht geklappt.');
     }
 });
 
