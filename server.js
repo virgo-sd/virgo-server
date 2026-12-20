@@ -4711,17 +4711,20 @@ app.post('/supportMessage', async (req, res) => {
     }
 
     try {
-        const dup = await pool.query(`SELECT 1 FROM support_messages WHERE message = $1 AND created_at > now() - interval '24 hours' LIMIT 1`, [message.trim()]);
+        // NEU 20.12.2026: Flug-Logbuch anhaengen (nur angemeldet; der Server liest es selbst, zaehlt nicht zur Zeichengrenze)
+        const flightLog = req.body.attachFlightLog === true && supportCaller ? await fleetJournalSupportAttachment(supportCaller) : '';
+        const full = message.trim() + (flightLog ? '\n\n' + flightLog : '');
+        const dup = await pool.query(`SELECT 1 FROM support_messages WHERE message = $1 AND created_at > now() - interval '24 hours' LIMIT 1`, [full]);
         if (dup.rows.length > 0) return res.status(409).json({ success: false, error: 'Diese Nachricht haben wir schon erhalten. Danke!' });
         const result = await pool.query(
             `INSERT INTO support_messages (sender_commander_id, sender_name, message, source)
              VALUES ($1, $2, $3, $4) RETURNING *`,
-            [parseInt(senderCommanderId, 10) || null, senderName ? cleanDisplayName(senderName) : null, message.trim(),
+            [parseInt(senderCommanderId, 10) || null, senderName ? cleanDisplayName(senderName) : null, full,
              ['login', 'chat', 'options'].includes(req.body.source) ? req.body.source : null]   // NEU 11.12.2026: nur feste Werte, sonst NULL
         );
         const row = result.rows[0];
-        sendSupportEmail(`[VIRGO Support] ${row.sender_name || 'unbekannt'}${row.sender_commander_id ? ' (#' + row.sender_commander_id + ')' : ' (ohne Login)'}`, message.trim());   // §46 (d), schlaegt still fehl
-        res.json({ success: true, supportMessage: row });
+        sendSupportEmail(`[VIRGO Support] ${row.sender_name || 'unbekannt'}${row.sender_commander_id ? ' (#' + row.sender_commander_id + ')' : ' (ohne Login)'}`, full);   // §46 (d), schlaegt still fehl
+        res.json({ success: true, supportMessage: row, flightLogAttached: !!flightLog });
     } catch (error) {
         console.error('[Server] supportMessage POST Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -16413,6 +16416,85 @@ function fleetJournalProblems(rows, activeIds, now) {
     }
     problems.sort((a, b) => new Date(b.at) - new Date(a.at));
     return problems;
+}
+
+// NEU 20.12.2026 (Altan: "Log der letzten 3 Tage an den Support weiterleiten, gefiltert auf die roten Meldungen und zusammenhaengende Fluege"):
+// Der Server haengt das Logbuch selbst an die Support-Nachricht (POST /supportMessage mit attachFlightLog) - unveraenderbar und ausserhalb
+// der Zeichengrenze fuer den eigenen Text. Eine Zeile je Flug. Mit roten Meldungen: diese Fluege, ihre Vorgaenger/Nachfolger und alle Fluege
+// zu denselben Koordinaten (der Heimatplanet zaehlt dabei nicht, sonst waere es wieder alles). Ohne rote Meldung: die neuesten Fluege.
+const SUPPORT_LOG_MAX = 8000;
+const SUPPORT_LOG_MISSIONS = ['Verlegen', 'Transport', 'Verladen', 'Angriff', 'Kolonisieren', 'Expedition', 'Stationieren', 'Spionage', 'Invasion', 'Zerstörung', 'Rückflug', 'Bergung', 'Belagerung'];
+const SUPPORT_LOG_PROBLEMS = { doppelt: 'DOPPELT VERARBEITET', verschollen: 'NICHT GELANDET', ohne_start: 'GELANDET OHNE START', nach_ende: 'GESTARTET NACH ENDE DES VORGÄNGERS' };
+const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
+    rueckflug: 'Rückflug gestartet', zurueckgerufen: 'zurückgerufen', verlegt: 'verlegt, gelandet', verladen: 'verladen, gelandet', entladen: 'entladen', geliefert: 'geliefert', kampf: 'Kampf',
+    keine_rueckkehr: 'keine Rückkehr', stationierung_abgewiesen: 'Stationierung abgewiesen', kolonisierung_abgewiesen: 'Kolonisierung abgewiesen', nicht_verfuegbar: 'Mission nicht verfügbar' };
+function fleetJournalSupportTime(d) {
+    return new Date(d).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(',', '');
+}
+// rows = Eintraege aufsteigend nach Zeit (Spalten wie fleet_journal)
+function fleetJournalSupportText(rows, problems, activeIds, homeCoord) {
+    const flights = new Map();
+    for (const r of rows) { if (!flights.has(r.fleet_id)) flights.set(r.fleet_id, []); flights.get(r.fleet_id).push(r); }
+    const red = new Map();
+    for (const p of problems) { if (!red.has(p.fleetId)) red.set(p.fleetId, []); red.get(p.fleetId).push(SUPPORT_LOG_PROBLEMS[p.code] || p.code); }
+    const coordsOf = list => [...new Set(list.flatMap(r => [r.from_coord, r.to_coord]).filter(Boolean))];
+    const parentOf = list => { const x = list.find(r => r.parent_id); return x ? x.parent_id : ''; };
+    let chosen = new Set(flights.keys());
+    if (red.size > 0) {
+        chosen = new Set([...red.keys()].filter(id => flights.has(id)));
+        const coords = new Set();
+        for (const id of chosen) {
+            const all = coordsOf(flights.get(id)), foreign = all.filter(c => c !== homeCoord);
+            (foreign.length ? foreign : all).forEach(c => coords.add(c));
+        }
+        for (const [id, list] of flights) if (coordsOf(list).some(c => coords.has(c))) chosen.add(id);
+        for (let grew = true; grew;) {   // Vorgaenger und Nachfolger (Rueckfluege)
+            grew = false;
+            for (const [id, list] of flights) {
+                const p = parentOf(list);
+                if (!p) continue;
+                if (chosen.has(p) && !chosen.has(id)) { chosen.add(id); grew = true; }
+                if (chosen.has(id) && flights.has(p) && !chosen.has(p)) { chosen.add(p); grew = true; }
+            }
+        }
+    }
+    const lines = [...chosen].map(id => {
+        const list = flights.get(id), first = list[0], start = list.find(r => r.kind === 'start') || first, parent = parentOf(list);
+        const events = list.map(r => {
+            const what = r.kind === 'doppelt' ? `doppelt (${r.note})` : (SUPPORT_LOG_NOTES[r.note] || String(r.note || r.kind).replace(/_/g, ' '));
+            return fleetJournalSupportTime(r.at) + ' ' + what + (r.lost > 0 ? `, ${r.lost} verloren` : '');
+        }).join(' | ');
+        const flag = red.has(id) ? `!! ${red.get(id).join(' + ')}: ` : '';
+        const mission = SUPPORT_LOG_MISSIONS[start.mission] || '?';
+        return { at: new Date(first.at).getTime(), red: red.has(id),
+            text: `${flag}${id}${parent ? ` (nach ${parent})` : ''} ${start.from_coord || '?'} > ${start.to_coord || '?'} ${mission}, ${start.ships || 0} Schiffe${activeIds.has(id) ? ' (noch unterwegs)' : ''}: ${events}` };
+    });
+    const head = `=== Flug-Logbuch, letzte ${FLEET_JOURNAL_DAYS} Tage, deutsche Zeit (!! = rote Meldung; betroffene Flüge: ${red.size}) ===`;
+    let size = head.length;
+    const keep = [];
+    for (const l of lines.slice().sort((a, b) => (b.red - a.red) || (b.at - a.at))) {
+        if (size + l.text.length + 1 > SUPPORT_LOG_MAX) continue;
+        size += l.text.length + 1;
+        keep.push(l);
+    }
+    keep.sort((a, b) => a.at - b.at);
+    const out = [head, ...keep.map(l => l.text)];
+    if (keep.length < lines.length) out.push(`(${lines.length - keep.length} weitere Flüge passten nicht hinein)`);
+    if (lines.length === 0) out.push('(keine Flüge im Logbuch)');
+    return out.join('\n');
+}
+async function fleetJournalSupportAttachment(caller) {
+    try {
+        const r = await pool.query(
+            `SELECT fleet_id, parent_id, kind, mission, from_coord, to_coord, ships, lost, arrival_utc, note, source, at FROM fleet_journal
+             WHERE commander_id = $1 AND at > now() - interval '${FLEET_JOURNAL_DAYS} days' ORDER BY at DESC, id DESC LIMIT ${FLEET_JOURNAL_MAX_ROWS}`, [caller.commanderId]);
+        const rows = r.rows.slice().reverse();
+        let commander = null;
+        try { commander = await stationedLoadCommanderData(caller.playFabId); } catch (e) { commander = null; }
+        const activeIds = new Set(((commander && commander.activeFleets) || []).filter(f => f && f.fleetId).map(f => f.fleetId));
+        const problems = commander ? fleetJournalProblems(rows, activeIds, new Date()) : [];
+        return fleetJournalSupportText(rows, problems, activeIds, commander ? commander.mainPlanetCoord : '');
+    } catch (e) { console.error('[Logbuch §73] Support-Anhang:', e.message); return ''; }
 }
 
 app.get('/fleets/journal', async (req, res) => {
