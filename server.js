@@ -12144,7 +12144,7 @@ app.get('/market/mine', async (req, res) => {
             `SELECT id, seller_coord, item_kind, resource_index, amount, price_resource, price_amount,
                     CASE WHEN status = 'active' AND expires_at <= now() THEN 'expired' ELSE status END AS status,
                     GREATEST(0, EXTRACT(EPOCH FROM (expires_at - now())))::int AS seconds_left,
-                    buyer_name, payout_amount, tax_amount, settled
+                    buyer_name, buyer_commander_id, payout_amount, tax_amount, settled
              FROM market_offers WHERE seller_commander_id = $1
              ORDER BY created_at DESC LIMIT 30`, [who.commanderId]);
         const purchases = await pool.query(
@@ -12196,7 +12196,7 @@ app.get('/market/mine', async (req, res) => {
             items,
             offers: offers.rows.map(r => ({
                 id: r.id, coord: r.seller_coord, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, priceResource: r.price_resource, priceAmount: r.price_amount,
-                status: r.status, secondsLeft: r.seconds_left, buyerName: r.buyer_name || '', payoutAmount: r.payout_amount, taxAmount: r.tax_amount, settled: r.settled
+                status: r.status, secondsLeft: r.seconds_left, buyerName: r.buyer_name ? r.buyer_name + (r.buyer_commander_id ? '  #' + r.buyer_commander_id : '') : '', payoutAmount: r.payout_amount, taxAmount: r.tax_amount, settled: r.settled
             })),
             purchases: purchases.rows.map(r => ({
                 id: r.id, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, priceResource: r.price_resource, priceAmount: r.price_amount,
@@ -12386,7 +12386,7 @@ app.post('/market/buy', async (req, res) => {
             }
 
             console.log(`[Handel] Verkauf ${offerId}: Commander ${who.commanderId} kauft ${offer.amount}x ${offer.item_kind}#${offer.resource_index} fuer ${offer.price_amount}x Ress${offer.price_resource + 1} (Verkaeufer ${payout}, Steuer ${tax})`);
-            mailJob = { offer, buyerName, payout, tax };
+            mailJob = { offer, buyerName: `${buyerName}  #${who.commanderId}`, payout, tax };   // Commander-ID immer mit anzeigen
             return { status: 200, body: { success: true, offerId, kind: offer.item_kind, itemIndex: offer.resource_index, amount: offer.amount, priceResource: offer.price_resource, priceAmount: offer.price_amount, targetCoord: target,
                 deliveryHours, deliverSeconds: deliveryHours * 3600 } };
         });
