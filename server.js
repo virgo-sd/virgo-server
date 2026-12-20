@@ -7244,7 +7244,7 @@ async function serverTickHandler(req, res) {
                             } catch (writeError) { await repairUnclaim(repairRows); throw writeError; }
                             if (repairPer) {
                                 const nRep = repairPer.reduce((a, n) => a + n, 0);
-                                await sendMail(commander, 'Reparatur abgeschlossen', `Die Reparatur-Werkstatt auf ${coord} hat ${nRep} ${nRep === 1 ? 'Kriegsschiff fertiggestellt. Es steht' : 'Kriegsschiffe fertiggestellt. Sie stehen'} wieder auf dem Planeten.`, 2);   // LOCALIZE
+                                await sendMail(commander, 'Reparatur abgeschlossen', `Die Reparatur-Werkstatt auf ${coord} hat ${nRep} ${nRep === 1 ? 'Kriegsschiff fertiggestellt. Es steht' : 'Kriegsschiffe fertiggestellt. Sie stehen'} wieder auf dem Planeten.`, 0);   // LOCALIZE  (20.12.2026: Systemmail, kein Kampfbericht)
                                 changed = true;
                                 log.push(`Reparatur fertig: ${playFabId} ${coord} (${nRep} Schiffe)`);
                             }
