@@ -12147,7 +12147,7 @@ app.get('/market/mine', async (req, res) => {
              FROM market_offers WHERE seller_commander_id = $1
              ORDER BY created_at DESC LIMIT 30`, [who.commanderId]);
         const purchases = await pool.query(
-            `SELECT id, item_kind, resource_index, amount, price_resource, price_amount, seller_name,
+            `SELECT id, item_kind, resource_index, amount, price_resource, price_amount, seller_name, seller_commander_id,
                     EXTRACT(EPOCH FROM (now() - sold_at))::int AS ago_seconds
              FROM market_offers WHERE buyer_commander_id = $1 AND status = 'sold'
              ORDER BY sold_at DESC LIMIT 15`, [who.commanderId]);
@@ -12199,7 +12199,7 @@ app.get('/market/mine', async (req, res) => {
             })),
             purchases: purchases.rows.map(r => ({
                 id: r.id, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, priceResource: r.price_resource, priceAmount: r.price_amount,
-                sellerName: r.seller_name, agoSeconds: r.ago_seconds
+                sellerName: r.seller_name, sellerCommanderId: r.seller_commander_id, agoSeconds: r.ago_seconds
             })),
             pending: { count: pending.rows[0].n, soldCount: pending.rows[0].sold, returnCount: pending.rows[0].returns, deliveryDue: onTheWay.rows.filter(r => r.seconds_left <= 0).length },
             deliveries: onTheWay.rows.map(r => ({ id: r.id, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, coord: r.buyer_coord, secondsLeft: r.seconds_left })),
