@@ -7244,7 +7244,7 @@ async function serverTickHandler(req, res) {
                             } catch (writeError) { await repairUnclaim(repairRows); throw writeError; }
                             if (repairPer) {
                                 const nRep = repairPer.reduce((a, n) => a + n, 0);
-                                await sendMail(commander, 'Reparatur abgeschlossen', `Die Reparatur-Werkstatt auf ${coord} hat ${nRep} Kriegsschiffe fertiggestellt. Sie stehen wieder auf dem Planeten.`, 2);   // LOCALIZE
+                                await sendMail(commander, 'Reparatur abgeschlossen', `Die Reparatur-Werkstatt auf ${coord} hat ${nRep} ${nRep === 1 ? 'Kriegsschiff fertiggestellt. Es steht' : 'Kriegsschiffe fertiggestellt. Sie stehen'} wieder auf dem Planeten.`, 2);   // LOCALIZE
                                 changed = true;
                                 log.push(`Reparatur fertig: ${playFabId} ${coord} (${nRep} Schiffe)`);
                             }
@@ -16802,7 +16802,7 @@ async function processStationingArrival(playFabId, commander, fleet, now) {
     let friendly = false;
     try { friendly = await isAuthorizedToViewCommanderData(hostRow.owner_commander_id, commander.commanderId); } catch (e) { /* neutral */ }
     await sendMail(commander, 'Flotte stationiert', // LOCALIZE
-        `Deine Flotte ${fleet.fleetId} ist bei ${fleet.destinationCoord} (${hostRow.owner_name}) stationiert. ` +
+        `Deine Flotte ${fleet.fleetId} ist bei ${fleet.destinationCoord} (${hostRow.owner_name} #${hostRow.owner_commander_id}) stationiert. ` +
         (friendly ? 'Als Freund/Verbündeter kämpft sie gemeinsam mit dem Planetenbesitzer, wenn der Planet angegriffen wird.'
                   : 'Sie kämpft bei einem Angriff allein und zuerst. Du kannst sie jederzeit im Dashboard abziehen.'), 1);
     await stationedMailTo(hostRow.owner_commander_id, 'Fremde Flotte stationiert', // LOCALIZE
