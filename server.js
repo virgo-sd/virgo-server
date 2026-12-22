@@ -5059,6 +5059,11 @@ app.post('/support/live/:id/close', async (req, res) => {
 async function chatOfferRef(raw, commanderId) {
     // NEU 16.12.2026 (Altan: Kampfbericht teilen): im Allianzchat und in Privatnachrichten darf der Verweis auch ein Kampfbericht sein
     if (/^CR-[A-Za-z0-9\-]{1,60}$/.test(String(raw || ''))) return { ref: String(raw) };
+    const v = /^FLUG-(F-\d{1,10}-\d{1,9})$/.exec(String(raw || ''));   // NEU 23.12.2026 (§76): gemeinsamer Angriff - einladen darf, wer selbst mitfliegt
+    if (v) {
+        const g = await pool.query("SELECT 1 FROM attack_groups g JOIN attack_group_members m ON m.flight_id = g.flight_id AND m.state = 'joined' WHERE g.flight_id = $1 AND g.status = 'open' AND m.commander_id = $2 LIMIT 1", [v[1], Number(commanderId)]);
+        return g.rows.length ? { ref: 'FLUG-' + v[1] } : { ref: '', error: 'Dieser gemeinsame Angriff ist vorbei oder du fliegst nicht mit.' };   // LOCALIZE
+    }
     const m = /^OFFER-(\d{1,9})$/.exec(String(raw || ''));
     if (!m) return { ref: '' };
     const r = await pool.query("SELECT 1 FROM market_offers WHERE id = $1 AND seller_commander_id = $2 AND status = 'active' AND expires_at > now()", [parseInt(m[1], 10), Number(commanderId)]);
