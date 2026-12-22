@@ -16619,7 +16619,9 @@ function fleetJournalProblems(rows, activeIds, now) {
             const anyRow = k.landung || k.aktion || k.ende;
             const parentKnown = (anyRow.parent_id && byFleet.has(anyRow.parent_id)) || (parent && byFleet.has(parent));
             // abgeleitete IDs (…-R/-H/-S/-C), deren Vorgaenger aelter als 3 Tage ist, sind kein Fehler
-            if (!parentKnown && !parent) problems.push({ fleetId: fid, code: 'ohne_start', detail: '', at: anyRow.at });
+            // 22.12.2026: Landung in den ersten 12 Stunden des 3-Tage-Fensters -> der Start ist schon aufgeraeumt worden (Fehlalarm am Rand), kein Fehler
+            const nearEdge = new Date(anyRow.at).getTime() < now.getTime() - FLEET_JOURNAL_DAYS * 86400000 + 12 * 3600 * 1000;
+            if (!parentKnown && !parent && !nearEdge) problems.push({ fleetId: fid, code: 'ohne_start', detail: '', at: anyRow.at });
         }
         if (k.start && k.start.parent_id && byFleet.has(k.start.parent_id)) {
             const pk = byFleet.get(k.start.parent_id);
