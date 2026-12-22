@@ -8255,6 +8255,7 @@ function recalcParticipantLosses(participant, before10, beforeShips, after10, af
 //      nur protokolliert (combat_points_log). NPC-Schiffe (Piraten, verlassene Planeten) zaehlen NIE: reine PvE-Kaempfe geben keine Punkte,
 //      bei Kaempfen mit NPC + zwei Menschen (z.B. eigene Falle bei einem NPC) zaehlen nur die menschlichen Schiffe.
 //      Anti-Farm: Wiederholte Kaempfe DESSELBEN Paares binnen 24 h bringen weniger Pluspunkte (Faktoren unten); Minuspunkte bleiben voll.
+//      GEAENDERT 23.12.2026 (Altan): Wer GEWINNT, bekommt nie Minuspunkte (combatPointsFinal) - der Faktor kuerzt nur das Plus.
 //      Zahlen nur hier (COMBAT_POINTS). Reine Rechnung: combatPointsCompute (testbar), Speichern: combatPointsApply.
 // #####################################################################
 // weights = Kampfkraft je Schiffstyp (Warship01-04 = 1:3:7:100, Nutzer 22.10.2026); Warship05+ (noch nicht im Spiel) vorlaeufig wie Warship04
@@ -8295,6 +8296,12 @@ function combatPointsCompute(report) {
     return { pairKey, entries };
 }
 
+// Endpunktzahl eines Teilnehmers mit Wiederholungs-Faktor; der Sieger faellt nie unter 0 (NEU 23.12.2026, Altan)
+function combatPointsFinal(entry, factor) {
+    const points = Math.round(entry.positive * factor) + entry.negative;
+    return entry.win > 0 ? Math.max(0, points) : points;
+}
+
 async function combatPointsApply(report, now, log) {
     try {
         const calc = combatPointsCompute(report);
@@ -8308,7 +8315,7 @@ async function combatPointsApply(report, now, log) {
         const factor = COMBAT_POINTS.repeatFactors[Math.min(n, COMBAT_POINTS.repeatFactors.length - 1)];
         report.combatPointsFactor = factor;
         for (const e of calc.entries) {
-            const points = Math.round(e.positive * factor) + e.negative;
+            const points = combatPointsFinal(e, factor);
             e.points = points;
             if (e.side === 'attacker' && report.combatPointsAttacker === 0) report.combatPointsAttacker = points;
             if (e.side === 'defender' && !defenderShown && (e.commanderId === report.planetOwnerId || report.expulsion)) { report.combatPointsDefender = points; defenderShown = true; }
@@ -8941,6 +8948,37 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     }
     if (useV2 && stationed) stationedAddParticipants(report, stationed);   // NEU 18.10.2026 (§33): stationierte Teilnehmer
 
+    // PHASE 5b: Wrackteile. GEAENDERT 23.12.2026 (Altan): Wrackteile werden ZUERST geladen, die Beute (Phase 6) bekommt den restlichen Laderaum.
+    // NEU 03.12.2026 (§69): mit WRECKPARTS=on entstehen Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) statt Truemmer-Rohstoffen und Reparatur
+    let wreckMode = false;
+    let wreckCargo = 0;            // Laderaum, den abgeschleppte Wrackteile + Piraten-Teile belegen
+    if (wreckEnabled()) {
+        wreckMode = true;   // auch bei einem Fehler unten: dann keine Auto-Reparatur und keine Truemmer-Rohstoffe (lieber einmal Wrackteile verlieren als doppelt gutschreiben)
+        try {
+            const lossOf = (before, after) => Array.from({ length: 10 }, (_, i) => Math.max(0, (Number((before || [])[i]) || 0) - (Number((after || [])[i]) || 0)));
+            const attLoss = lossOf(attackerFleet.warships, attackerAfterWarships);
+            const defLoss = expelMode ? new Array(10).fill(0) : lossOf(defWarships, defenderAfterWarships);
+            const own = [];
+            if (useV2 && stationed && expelMode) for (let i = 0; i < 10; i++) defLoss[i] += stationedLostWarships(stationed, i) || 0;   // Vertreiben: wie bisher alles auf den eigenen Planeten
+            else if (useV2 && stationed) for (const g of stationedAllParts(stationed)) {
+                const loss = g.after ? lossOf(g.before.w, g.after.w) : [];
+                if (sumArray(loss) <= 0) continue;
+                own.push(wreckOwnShipment(g.ownerCommander, g.row.owner_commander_id, g.fleet, destCoord, g.row.origin_coord, loss, report.reportId, now));
+            }
+            const civilCap = (attackerAfterShips || []).reduce((a, n, i) => a + (Math.max(0, Number(n) || 0) * (V2_CARGO_SHIP[i] || 0)), 0);
+            const flightSecW = calculateFlightTime(destCoord, attackerFleet.originCoord, attackerFleet.engineLevel || 1, attackerFleet.fuelFactor || 1);
+            const wr = await wreckHandleBattle({
+                destCoord, attackerCommanderId: attackerCommander.commanderId, attackerFleet,
+                planetOwnerId: ownerInfo ? ownerInfo.ownerCommanderId : (defenderCommander ? defenderCommander.commanderId : 0),
+                attLoss, defLoss, own, npc: !!npcCtx, expel: !!expelMode, attackerWins: !!attackerWins,
+                towCapacity: civilCap, returnArriveAt: new Date(now.getTime() + flightSecW * 1000)
+            }, now);
+            report.wreck = wr;
+            wreckCargo = wreckWeight(wr.tow) + (Number(wr.drop) || 0) * WRECK.unknownWeight;
+            log.push('Wrackteile: Kolonie ' + wreckSum(wr.colony) + ', abgeschleppt ' + wreckSum(wr.tow) + ', Feld ' + wreckSum(wr.field) + ', Beute ' + wr.drop + ', eigene Teile Gaeste/Helfer ' + (wr.own || []).reduce((a, o) => a + wreckSum(o.parts), 0));
+        } catch (e) { console.error('[Wrackteile] Fehler im Kampf:', e.message); log.push('Wrackteile Fehler: ' + e.message); }
+    }
+
     // PHASE 6: Beute (nur bei Angreifer-Sieg, nur wenn Verteidiger-Planet bekannt)
     let lootedRessources = [0,0,0,0,0];
     if (attackerWins && defenderPlanet) {
@@ -8966,7 +9004,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         }
 
         const lootOrder = [2, 1, 3];
-        let remaining = totalCargo;
+        let remaining = Math.max(0, totalCargo - wreckCargo);   // GEAENDERT 23.12.2026: Wrackteile sind schon geladen
         for (const idx of lootOrder) {
             if (remaining <= 0) break;
             const stock = defenderPlanet.ressources[idx] || 0;
@@ -9004,29 +9042,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
 
     // PHASE 7: Recycling (geht an den Verteidiger-Planeten, nur wenn bekannt; Piraten bekommen keine Truemmer)
     // NEU 03.12.2026 (§67): mit DEBRIS_FIELDS=on entsteht stattdessen ein WRACKFELD am Planeten (bergbar durch jeden, Vorrecht des Besitzers ein paar Stunden)
-    // NEU 03.12.2026 (§69): mit WRECKPARTS=on entstehen Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) statt Truemmer-Rohstoffen und Reparatur
-    let wreckMode = false;
-    if (wreckEnabled()) {
-        wreckMode = true;   // auch bei einem Fehler unten: dann keine Auto-Reparatur und keine Truemmer-Rohstoffe (lieber einmal Wrackteile verlieren als doppelt gutschreiben)
-        try {
-            const lossOf = (before, after) => Array.from({ length: 10 }, (_, i) => Math.max(0, (Number((before || [])[i]) || 0) - (Number((after || [])[i]) || 0)));
-            const attLoss = lossOf(attackerFleet.warships, attackerAfterWarships);
-            const defLoss = expelMode ? new Array(10).fill(0) : lossOf(defWarships, defenderAfterWarships);
-            if (useV2 && stationed) for (let i = 0; i < 10; i++) defLoss[i] += stationedLostWarships(stationed, i) || 0;
-            const civilCap = (attackerAfterShips || []).reduce((a, n, i) => a + (Math.max(0, Number(n) || 0) * (V2_CARGO_SHIP[i] || 0)), 0);
-            const usedCap = (lootedRessources || []).reduce((a, n) => a + (Number(n) || 0), 0)
-                + (report.lootCrates ? Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0) * TREASURY_CRATE_CARGO : 0);
-            const flightSecW = calculateFlightTime(destCoord, attackerFleet.originCoord, attackerFleet.engineLevel || 1, attackerFleet.fuelFactor || 1);
-            const wr = await wreckHandleBattle({
-                destCoord, attackerCommanderId: attackerCommander.commanderId, attackerFleet,
-                planetOwnerId: ownerInfo ? ownerInfo.ownerCommanderId : (defenderCommander ? defenderCommander.commanderId : 0),
-                attLoss, defLoss, npc: !!npcCtx, expel: !!expelMode, attackerWins: !!attackerWins,
-                towCapacity: Math.max(0, civilCap - usedCap), returnArriveAt: new Date(now.getTime() + flightSecW * 1000)
-            }, now);
-            report.wreck = wr;
-            log.push('Wrackteile: Kolonie ' + wreckSum(wr.colony) + ', abgeschleppt ' + wreckSum(wr.tow) + ', Feld ' + wreckSum(wr.field) + ', Beute ' + wr.drop);
-        } catch (e) { console.error('[Wrackteile] Fehler im Kampf:', e.message); log.push('Wrackteile Fehler: ' + e.message); }
-    }
+    // Wrackteile (§69): seit 23.12.2026 schon oben in Phase 5b (vor der Beute)
     let debrisDone = false;
     if (defenderPlanet && !npcCtx && !expelMode && !wreckMode && debrisEnabled()) {
         try {
@@ -9592,7 +9608,8 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
             const w = report.wreck;
             if (isAttackerMail && wreckSum(w.tow) > 0) body += '\nAbgeschleppte Wrackteile: ' + wreckText(w.tow) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
             if (isAttackerMail && w.drop > 0) body += '\nBeute: ' + w.drop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
-            if (isPlanetOwner && wreckSum(w.colony) > 0) body += '\nDeiner Kolonie gutgeschrieben: ' + wreckText(w.colony);   // LOCALIZE
+            if ((isPlanetOwner || (isAttackerMail && report.expulsion)) && wreckSum(w.colony) > 0) body += '\nDeiner Kolonie gutgeschrieben: ' + wreckText(w.colony);   // LOCALIZE   (23.12.2026: auch beim Vertreiben)
+            if (!isPlanetOwner) for (const o of (w.own || [])) if (Number(o.commanderId) === Number(commander.commanderId)) body += '\nWrackteile deiner eigenen Verluste: ' + wreckText(o.parts) + ' (reisen nach ' + o.coord + ')';   // LOCALIZE   NEU 23.12.2026
             if (wreckSum(w.field) > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': ' + wreckText(w.field) + ' (Containerschiffe bergen sie; wer zuerst kommt, nimmt zuerst)';   // LOCALIZE
         }
         if (report.debris && report.debris[0] > 0) body +='\nWrackfeld bei ' + report.planetCoord + ': je ' + report.debris[0] + ' Metall, Energie, Wasserstoff und Werkzeug zu bergen (Containerschiffe, Mission Bergen; der Planetenbesitzer hat ' + DEBRIS.ownerOnlyHours + ' Std. Vorrecht, nach ' + DEBRIS.expiryHours + ' Std. verschwindet das Feld)';   // LOCALIZE   NEU 03.12.2026 (§67)
@@ -13688,6 +13705,8 @@ app.get('/debris/list', async (req, res) => {
 //      - Aus JEDEM gefallenen Kriegsschiff-Paar (Mensch und Piraten) entsteht 1 Wrackteil des Schiffstyps (Warship01-04; hoehere Indizes = "Unbekannt").
 //      - Verteilung nach einem Kampf: 25 % je Seite gehen DIREKT als Wrackteile an die Kolonie (Besitzer des Planeten, Lager = Planet); der Angreifer schleppt bis zu 40 % seiner
 //        EIGENEN Wrackteile mit der Rueckflug-Flotte ab (nur soweit Laderaum frei ist, Ankunft = Ankunft der Rueckflug-Flotte); der Rest liegt als WRACKFELD am Kampfort (7 Tage).
+//      - GEAENDERT 23.12.2026 (Altan): stationierte Gaeste und Angriffs-Helfer bekommen die Wrackteile ihrer eigenen Verluste in ihr eigenes Lager; der Gastgeber hat daran keinen Anteil.
+//        Der Angreifer laedt ZUERST Wrackteile, die Beute bekommt den restlichen Laderaum (vorher umgekehrt).
 //      - Piraten/NPC: Wer sie schlaegt, bekommt zusaetzlich "Wrackteile: Unbekannt" (je 3 Gefallene eins, max. 20), soweit Laderaum frei ist.
 //      - Laderaum je Wrackteil: Warship01 2.500 / 02 9.000 / 03 30.000 / 04 100.000; Unbekannt 4.000. Wrackteile sind NICHT transportierbar (kein Transport, kein Handel) - nur Bergen.
 //      - Bergen (Mission 11): nur Containerschiffe (Ship01/02) zaehlen, ein Wrackteil passt nur, wenn der Gesamt-Laderaum reicht; 5 Min. je EINGESETZTEM Containerschiff,
@@ -13825,11 +13844,21 @@ async function wreckShipmentsSettleSafe(commanderId) {
     try { return await wreckShipmentsSettle(commanderId, new Date()); } catch (e) { console.error('[Wrackteile] Zustellung nicht moeglich:', e.message); return 0; }
 }
 
+// NEU 23.12.2026: Sendung "eigene Wrackteile" eines Gastes/Helfers - Ziel ist die Abflug-Kolonie, sonst die naechste eigene; Ankunft nach normaler Flugzeit
+function wreckOwnShipment(ownerCommander, commanderId, fleet, fromCoord, originCoord, loss, reportId, now) {
+    const colonies = (ownerCommander && ownerCommander.colonies) || null;
+    const coord = !colonies || colonies.includes(originCoord) ? originCoord : terraformNearestOwn(ownerCommander, fromCoord);
+    const sec = coord ? calculateFlightTime(fromCoord, coord, (fleet && fleet.engineLevel) || 1, (fleet && fleet.fuelFactor) || 1) : 0;
+    return { commanderId: Number(commanderId), shipmentId: String((fleet && fleet.fleetId) || commanderId) + '-W-' + String(reportId), coord, loss, arriveAt: new Date(now.getTime() + sec * 1000) };
+}
+
 // Nach einem Kampf (aus dem Kampfablauf): verteilt die Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) und schreibt sie.
-// c = { destCoord, attackerCommanderId, attackerFleet, planetOwnerId, attLoss[10], defLoss[10] (inkl. stationierter Gaeste), npc, expel, attackerWins, towCapacity, returnArriveAt }
+// c = { destCoord, attackerCommanderId, attackerFleet, planetOwnerId, attLoss[10], defLoss[10], npc, expel, attackerWins, towCapacity, returnArriveAt, own }
+// NEU 23.12.2026 (Altan): c.own = [{ commanderId, shipmentId, coord, loss[10], arriveAt }] - stationierte Gaeste und Angriffs-Helfer bekommen die Wrackteile ihrer EIGENEN
+// Verluste vollstaendig in ihr eigenes Lager (reisen wie eine Flotte nach Hause). Ihre Verluste stehen dann NICHT in attLoss/defLoss. Nur beim Vertreiben bleiben alle Teile auf dem Planeten.
 async function wreckHandleBattle(c, now, rnd) {
     rnd = rnd || Math.random;
-    const out = { colony: wreckZero(), tow: wreckZero(), field: wreckZero(), drop: 0 };
+    const out = { colony: wreckZero(), tow: wreckZero(), field: wreckZero(), drop: 0, own: [] };
     const attParts = wreckPartsFromLosses(c.attLoss, rnd), defParts = wreckPartsFromLosses(c.defLoss, rnd);
     let attRest = attParts, defRest = defParts;
     if (c.expel) { out.colony = wreckAddArr(attParts, defParts); attRest = wreckZero(); defRest = wreckZero(); }   // Vertreiben: alles auf den eigenen Planeten
@@ -13855,6 +13884,16 @@ async function wreckHandleBattle(c, now, rnd) {
     const carry = wreckAddArr(out.tow, drop);
     if (wreckSum(carry) > 0) await wreckShipmentAdd(c.attackerFleet.fleetId + '-R', c.attackerCommanderId, c.attackerFleet.originCoord, carry, c.returnArriveAt);
     if (wreckSum(out.field) > 0) await wreckFieldAdd(c.destCoord, out.field, now);
+    for (const o of (c.own || [])) {
+        try {
+            const parts = wreckPartsFromLosses(o.loss, rnd);
+            if (wreckSum(parts) <= 0) continue;
+            if (!o.coord) { await wreckFieldAdd(c.destCoord, parts, now); out.field = wreckAddArr(out.field, parts); continue; }   // Besitzer hat keinen Planeten mehr: Teile bleiben liegen
+            await wreckShipmentAdd(o.shipmentId, o.commanderId, o.coord, parts, o.arriveAt);
+            const same = out.own.find(x => x.commanderId === Number(o.commanderId) && x.coord === String(o.coord));
+            if (same) same.parts = wreckAddArr(same.parts, parts); else out.own.push({ commanderId: Number(o.commanderId), coord: String(o.coord), parts });
+        } catch (e) { console.error('[Wrackteile] Eigene Teile nicht gutgeschrieben:', o.commanderId, e.message); }
+    }
     return out;
 }
 
