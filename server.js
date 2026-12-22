@@ -16972,10 +16972,15 @@ async function stationedPrepareCombat(destCoord, hostCommanderId) {
     if (r.rows.length === 0) return null;
     const used = new Set(['·']);
     const ctx = { foreign: [], allied: [] };
+    const ownerCache = new Map();      // NEU 22.12.2026: mehrere Flotten desselben Spielers teilen EINE Kopie der Spielerdaten (sonst ueberschreibt jede Kopie beim Speichern die vorige: Mails und Heimflug-Flotten gingen verloren)
     for (const row of r.rows) {
         const fleet = typeof row.fleet === 'string' ? JSON.parse(row.fleet) : row.fleet;
         let ownerCommander = null;
-        try { ownerCommander = await stationedLoadCommanderData(row.owner_playfab_id); } catch (e) { /* ohne Daten: Forschung 0 */ }
+        if (ownerCache.has(row.owner_playfab_id)) ownerCommander = ownerCache.get(row.owner_playfab_id);
+        else {
+            try { ownerCommander = await stationedLoadCommanderData(row.owner_playfab_id); } catch (e) { /* ohne Daten: Forschung 0 */ }
+            ownerCache.set(row.owner_playfab_id, ownerCommander);
+        }
         let friendly = false;
         try { friendly = await isAuthorizedToViewCommanderData(hostCommanderId, row.owner_commander_id); } catch (e) { friendly = false; }
         const part = {
@@ -17037,6 +17042,8 @@ function stationedRecalc(report, ctx) {
 
 // Ergebnisse speichern: Flotten aktualisieren/loeschen, Mail mit dem EINEN Kampfbericht an jeden Gast-Besitzer
 async function stationedFinalize(ctx, report, now, log, expelHome) {
+    // NEU 22.12.2026: je Spieler EINE Sammelmail (Verluste aller seiner Gast-Flotten zusammen) und EINE Mail "Flotte vertrieben"
+    const perOwner = new Map();        // ownerPfid -> { owner, parts: [], homes: [] }
     for (const p of stationedAllParts(ctx)) {
         try {
             const left = sumArray(p.after.w) + sumArray(p.after.s);
@@ -17052,12 +17059,30 @@ async function stationedFinalize(ctx, report, now, log, expelHome) {
             }
             const owner = p.ownerCommander;
             if (owner) {
-                await sendCombatMail(owner, report, false, p.participant, false);
-                if (home) await sendMail(owner, 'Flotte vertrieben', `Deine stationierte Flotte wurde von ${p.row.host_coord} vertrieben. Sie fliegt nach ${home.destinationCoord} (Ankunft ${formatTimestamp(new Date(home.arrivalUtc))}).`, 1);   // LOCALIZE
-                await stationedSaveCommanderData(p.ownerPfid, owner);
+                if (!perOwner.has(p.ownerPfid)) perOwner.set(p.ownerPfid, { owner, parts: [], homes: [] });
+                const entry = perOwner.get(p.ownerPfid);
+                entry.parts.push(p);
+                if (home) entry.homes.push({ home, hostCoord: p.row.host_coord });
             }
             log.push(`Stationierte Flotte ${p.row.fleet_id}: ${sumArray(p.before.w) + sumArray(p.before.s)} -> ${left} Schiffe`);
         } catch (e) { console.error('[Stationieren] Ergebnis speichern fehlgeschlagen:', p.row.fleet_id, e.message); }
+    }
+    for (const [ownerPfid, entry] of perOwner) {
+        try {
+            // Eigene Verluste = Summe ueber alle Flotten dieses Spielers; bei nur einer Flotte bleibt alles wie vorher
+            const part = entry.parts.length === 1
+                ? entry.parts[0].participant
+                : { totalLosses: entry.parts.reduce((a, q) => a + ((q.participant && q.participant.totalLosses) || 0), 0) };
+            await sendCombatMail(entry.owner, report, false, part, false);
+            if (entry.homes.length === 1) {
+                const h = entry.homes[0];
+                await sendMail(entry.owner, 'Flotte vertrieben', `Deine stationierte Flotte wurde von ${h.hostCoord} vertrieben. Sie fliegt nach ${h.home.destinationCoord} (Ankunft ${formatTimestamp(new Date(h.home.arrivalUtc))}).`, 1);   // LOCALIZE
+            } else if (entry.homes.length > 1) {
+                const last = entry.homes.reduce((a, h) => (new Date(h.home.arrivalUtc) > new Date(a.home.arrivalUtc) ? h : a), entry.homes[0]);
+                await sendMail(entry.owner, 'Flotte vertrieben', `${entry.homes.length} deiner stationierten Flotten wurden von ${entry.homes[0].hostCoord} vertrieben. Sie fliegen nach Hause (letzte Ankunft ${formatTimestamp(new Date(last.home.arrivalUtc))}).`, 1);   // LOCALIZE
+            }
+            await stationedSaveCommanderData(ownerPfid, entry.owner);
+        } catch (e) { console.error('[Stationieren] Mail/Speichern fehlgeschlagen:', ownerPfid, e.message); }
     }
 }
 
