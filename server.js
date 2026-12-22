@@ -16934,7 +16934,7 @@ app.post('/fleets/recall', async (req, res) => {
         await stationedSaveCommanderData(caller.playFabId, commander);
         await colonizeWatchDone(fleetId);   // NEU 08.12.2026 (§32b): zurueckgerufene Kolonisationsflotte blockiert niemanden mehr
         await fleetJournalAdd(commander.commanderId, fleet, 'aktion', 'zurueckgerufen', null, {});   // NEU 08.12.2026 (§73)
-        await fleetJournalStart(commander, r.home, fleetId, 'heimflug');
+        await fleetJournalStart(commander, r.home, fleetId, 'rueckflug');   // 22.12.2026: war 'heimflug' ("Heimflug von der Stationierung") - falscher Name fuer einen zurueckgerufenen Angriff
         res.json({ success: true, oldFleetId: fleetId, fleet: r.home });
     } catch (error) {
         console.error('[Flotte] recall Fehler:', error.message);
