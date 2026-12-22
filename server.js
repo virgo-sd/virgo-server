@@ -574,6 +574,7 @@ const RATE_RULES = [
     ['POST', /^\/inventory\/use$/,                     'inv',      60,    60000],
     ['POST', /^\/plunder\/(sell|buyback)$/,            'plunder',  60,    60000],   // NEU 05.12.2026 (§71)
     ['POST', /^\/plunder\/shop\/buy$/,              'plunder',  60,    60000],   // NEU 12.12.2026 (§73): Schrotthaendler-Laden
+    ['POST', /^\/verband\//,                         'verband',  60,    60000],   // NEU 23.12.2026 (§76): Angriffsverband
     ['POST', /^\/scrap\/ships\/sell$/,              'scrapship',60,    60000],   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe
     ['*',    /^\/(devtodos|admin\/reports|admin\/db-export|admin\/db-import)/, 'adminkey', 300, 3600000]
 ];
@@ -1915,6 +1916,16 @@ async function initDatabase() {
             fleet_id TEXT PRIMARY KEY, coord TEXT NOT NULL, owner_commander_id INTEGER NOT NULL, owner_playfab_id TEXT NOT NULL, owner_name TEXT NOT NULL DEFAULT '', origin_coord TEXT NOT NULL,
             fleet JSONB NOT NULL, arrived_at TIMESTAMPTZ NOT NULL DEFAULT now(), ready_at TIMESTAMPTZ NOT NULL);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_siege_fleets_coord ON siege_fleets (coord);`);
+        // NEU 23.12.2026 (§76): Angriffsverband - ein Verband je Flugnummer, je Flotte eine Zeile
+        await pool.query(`CREATE TABLE IF NOT EXISTS attack_groups (
+            flight_id TEXT PRIMARY KEY, leader_commander_id INTEGER NOT NULL, leader_playfab_id TEXT NOT NULL, leader_name TEXT NOT NULL DEFAULT '', target_coord TEXT NOT NULL,
+            arrival_utc TIMESTAMPTZ NOT NULL, visibility TEXT NOT NULL DEFAULT 'code', status TEXT NOT NULL DEFAULT 'open', report_id TEXT, won BOOLEAN, npc_sector INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS attack_group_members (
+            fleet_id TEXT PRIMARY KEY, flight_id TEXT NOT NULL, commander_id INTEGER NOT NULL, playfab_id TEXT NOT NULL, commander_name TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'helper',
+            state TEXT NOT NULL DEFAULT 'joined', ships JSONB, outcome JSONB, npc_kills INTEGER NOT NULL DEFAULT 0, joined_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_attack_group_members_flight ON attack_group_members (flight_id);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_attack_group_members_commander ON attack_group_members (commander_id);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_attack_groups_open ON attack_groups (status, arrival_utc);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS integrity_log (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, coord TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, detail JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_integrity_log_commander ON integrity_log (commander_id, id DESC);`);
@@ -6562,7 +6573,7 @@ const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'al
     'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
-    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log',
+    'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'attack_groups', 'attack_group_members', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log',
     'plunder_loot', 'plunder_buyback', 'scrap_rank', 'scrap_ship_sales', 'tower_yards', 'scrap_shop_buys', 'scrap_exchange', 'scrap_rank_test'];   // NEU 16.12.2026: waeren beim Umzug verloren gegangen (Plunder, Schrotthaendler, Turm-Werften)
 app.get('/admin/db-export', async (req, res) => {
     if (process.env.DB_EXPORT_ENABLED !== 'true') return res.status(404).json({ success: false, error: 'Nicht verfuegbar.' });
@@ -6767,11 +6778,17 @@ app.post('/processFleet', async (req, res) => {
         // Rückflug-Flotte hinzufügen (wie in /serverTick)
         commander.activeFleets = commander.activeFleets.filter(f => f.fleetId !== fleet.fleetId);
         if (returnFleet) commander.activeFleets.push(returnFleet);
+        let toWrite = commander;
+        if (arrivalOut.joint) {   // NEU 23.12.2026 (§76): weitere eigene Flotten im selben Verband; vor dem Schreiben frisch lesen (der gemeinsame Kampf dauert laenger)
+            commander.activeFleets = commander.activeFleets.filter(f => !arrivalOut.joint.consumed.includes(f.fleetId)).concat(arrivalOut.joint.extra);
+            try { const fresh = await jointLoad(playFabId); if (fresh) toWrite = mergeCommanderForTickWrite(userData.Data['commander_data'].Value, commander, fresh.raw).commander; }
+            catch (e) { console.error('[Verband §76] Abgleich:', e.message); }
+        }
 
         // Commander speichern
         await playfabServer('/Server/UpdateUserData', {
             PlayFabId: playFabId,
-            Data: { 'commander_data': JSON.stringify(commander) },
+            Data: { 'commander_data': JSON.stringify(toWrite) },
             Permission: 'Private'
         });
 
@@ -7277,6 +7294,7 @@ async function serverTickHandler(req, res) {
                         if (classifyFleetMission(fleet.mission) === 'colonize') await colonizeWatchSeen(fleet, commander);   // NEU 08.12.2026 (§32b Reihenfolge)
                         await fleetJournalStart(commander, fleet, null, 'gesehen');   // NEU 08.12.2026 (§73): Sicherheitsnetz, falls der Client den Start nicht gemeldet hat
                         if (new Date(fleet.arrivalUtc) > now) continue;
+                        if (idsToRemove.has(fleet.fleetId)) continue;   // NEU 23.12.2026 (§76): schon mit einem Angriffsverband erledigt
 
                         // Nur Missionen bearbeiten, die der SERVER kennt. Alles andere (Verlegen,
                         // Transport, Verladen, Kolonisation) bleibt in der Liste und wird vom Client
@@ -7299,7 +7317,18 @@ async function serverTickHandler(req, res) {
                         const rfCountBefore = returnFleets.length;   // NEU 08.12.2026 (§73): neue Rueckflug-Flotte dieser Ankunft erkennen
 
                         if (missionKind === 'combat') {
-                            const returnFleet = await resolveCombat(playFabId, commander, fleet, now, log);
+                            // NEU 23.12.2026 (§76): Angriffsverband - Fehler/Warten brechen den Durchgang dieses Spielers nicht ab (wie Kolonisation)
+                            let j = null;
+                            try { j = await jointArrive(playFabId, commander, fleet, now, log); }
+                            catch (e) { console.error(`[Verband §76] ${fleet.fleetId}: ${e.message} - neuer Versuch im naechsten Tick`); j = { defer: true }; }
+                            if (j && j.defer) {
+                                commander.activeFleets[f].hasArrived = false;
+                                await releaseFleetClaim(fleet.fleetId);
+                                continue;
+                            }
+                            if (j) { for (const id of j.consumed) idsToRemove.add(id); returnFleets.push(...j.extra); }
+                            const returnFleet = j ? j.returnFleet : await resolveCombat(playFabId, commander, fleet, now, log);
+                            if (j && !returnFleet) { await fleetJournalArrival(commander, fleet, missionKind, null); idsToRemove.add(fleet.fleetId); changed = true; continue; }
                             if (returnFleet) returnFleets.push(returnFleet);
                         } else if (missionKind === 'return') {
                             await processReturn(playFabId, commander, fleet, log);
@@ -7428,6 +7457,7 @@ async function serverTickHandler(req, res) {
     // Spieler-Schleife oben, damit die Allianz-Aggregation die in DIESEM
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
     try { await siegeSweep(log, now); } catch (e) { console.error('[Belagerung] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§68)
+    if (jointEnabled()) await jointSweep();   // NEU 23.12.2026 (§76)
     await colonizeWatchSweep();   // NEU 08.12.2026 (§32b): Merkliste der Kolonisationsflotten
     await fleetJournalSweep();    // NEU 08.12.2026 (§73): Logbuch nur 3 Tage
     try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
@@ -8270,7 +8300,9 @@ function combatPointsLostWarships(p) {
     return n;
 }
 
-// Liefert null (kein Punkte-Kampf) oder { pairKey, entries: [{ commanderId, side, win, kills, lost, positive, negative }] } - OHNE Wiederholungs-Faktor
+// Liefert null (kein Punkte-Kampf) oder { pairKey, entries: [{ commanderId, side, win, kills, lost, positive, negative, pairKey }] } - OHNE Wiederholungs-Faktor
+// NEU 23.12.2026 (§76 Angriffsverband): je Spieler und Seite EIN Eintrag, auch wenn er mehrere Flotten im Kampf hatte (sonst gaebe jede Mini-Flotte +10);
+// jeder Angreifer hat sein eigenes Paar mit dem Gastgeber (eigener Wiederholungs-Faktor), die Verteidiger zaehlen mit dem Paar des Anfuehrers.
 function combatPointsCompute(report) {
     const att = (report.attackers || []).filter(p => combatPointsIsHuman(p.commanderId));
     const def = (report.defenders || []).filter(p => combatPointsIsHuman(p.commanderId));
@@ -8280,10 +8312,16 @@ function combatPointsCompute(report) {
     const entries = [];
     const addSide = (list, side, won, enemyLost) => {
         const sizeSum = list.reduce((a, p) => a + Math.max(1, p.totalShipsBefore || 0), 0);
+        const perPlayer = new Map();
         for (const p of list) {
-            const share = Math.max(1, p.totalShipsBefore || 0) / sizeSum;
+            const x = perPlayer.get(p.commanderId) || { commanderId: p.commanderId, size: 0, lost: 0 };
+            x.size += Math.max(1, p.totalShipsBefore || 0); x.lost += combatPointsLostWarships(p);
+            perPlayer.set(p.commanderId, x);
+        }
+        for (const p of perPlayer.values()) {
+            const share = p.size / sizeSum;
             const kills = Math.round(enemyLost * COMBAT_POINTS.kill * share);
-            const lost = combatPointsLostWarships(p);
+            const lost = p.lost;
             const win = won ? COMBAT_POINTS.win : COMBAT_POINTS.loss;
             entries.push({ commanderId: p.commanderId, side, win, kills, lost, positive: (win > 0 ? win : 0) + kills, negative: (win < 0 ? win : 0) + lost * COMBAT_POINTS.lost });
         }
@@ -8292,7 +8330,9 @@ function combatPointsCompute(report) {
     addSide(def, 'defender', !report.attackerWins, lostAtt);
     const a = att[0].commanderId;
     const hostId = (combatPointsIsHuman(report.planetOwnerId) && report.planetOwnerId !== a) ? report.planetOwnerId : def[0].commanderId;   // Vertreiben: Besitzer = Angreifer, Gegenueber = erster Gast
-    const pairKey = Math.min(a, hostId) + ':' + Math.max(a, hostId);
+    const keyFor = id => Math.min(id, hostId) + ':' + Math.max(id, hostId);
+    const pairKey = keyFor(a);
+    for (const e of entries) e.pairKey = e.side === 'attacker' ? keyFor(e.commanderId) : pairKey;
     return { pairKey, entries };
 }
 
@@ -8310,21 +8350,27 @@ async function combatPointsApply(report, now, log) {
         let defenderShown = false;
         if (!calc) return;
         const since = new Date(now.getTime() - COMBAT_POINTS.repeatWindowHours * 3600000);
-        const prior = await pool.query('SELECT COUNT(DISTINCT report_id)::int AS n FROM combat_points_log WHERE pair_key = $1 AND created_at >= $2', [calc.pairKey, since]);
-        const n = (prior.rows[0] && prior.rows[0].n) || 0;
-        const factor = COMBAT_POINTS.repeatFactors[Math.min(n, COMBAT_POINTS.repeatFactors.length - 1)];
-        report.combatPointsFactor = factor;
+        const factors = {};
+        for (const key of new Set([calc.pairKey].concat(calc.entries.map(e => e.pairKey)))) {
+            const prior = await pool.query('SELECT COUNT(DISTINCT report_id)::int AS n FROM combat_points_log WHERE pair_key = $1 AND created_at >= $2', [key, since]);
+            const n = (prior.rows[0] && prior.rows[0].n) || 0;
+            factors[key] = COMBAT_POINTS.repeatFactors[Math.min(n, COMBAT_POINTS.repeatFactors.length - 1)];
+        }
+        report.combatPointsFactor = factors[calc.pairKey];
         for (const e of calc.entries) {
+            const factor = factors[e.pairKey];
             const points = combatPointsFinal(e, factor);
             e.points = points;
-            if (e.side === 'attacker' && report.combatPointsAttacker === 0) report.combatPointsAttacker = points;
+            const shown = ((e.side === 'attacker' ? report.attackers : report.defenders) || []).find(p => p.commanderId === e.commanderId);
+            if (shown) shown.combatPoints = points;   // NEU 23.12.2026: eigene Punkte je Teilnehmer im Bericht
+            if (e.side === 'attacker' && e.commanderId === report.attackers[0].commanderId) report.combatPointsAttacker = points;
             if (e.side === 'defender' && !defenderShown && (e.commanderId === report.planetOwnerId || report.expulsion)) { report.combatPointsDefender = points; defenderShown = true; }
             const allianceId = await getAllianceIdForCommander(e.commanderId);
             await pool.query('INSERT INTO combat_points_log (report_id, commander_id, alliance_id, pair_key, points, detail, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
-                [report.reportId, e.commanderId, allianceId, calc.pairKey, points, JSON.stringify({ side: e.side, win: e.win, kills: e.kills, lost: e.lost, factor }), now]);
+                [report.reportId, e.commanderId, allianceId, e.pairKey, points, JSON.stringify({ side: e.side, win: e.win, kills: e.kills, lost: e.lost, factor }), now]);
             if (allianceId) await pool.query('UPDATE alliances SET combat_points = combat_points + $2 WHERE id = $1', [allianceId, points]);
         }
-        if (log) log.push(`Kampfpunkte (${calc.pairKey}, Faktor ${factor}): ` + calc.entries.map(e => e.commanderId + ' ' + (e.points >= 0 ? '+' : '') + e.points).join(', '));
+        if (log) log.push(`Kampfpunkte (${calc.pairKey}, Faktor ${report.combatPointsFactor}): ` + calc.entries.map(e => e.commanderId + ' ' + (e.points >= 0 ? '+' : '') + e.points).join(', '));
     } catch (e) {
         console.error('[Kampfpunkte] Fehler:', e.message);
         if (log) log.push('Kampfpunkte Fehler: ' + e.message);
@@ -8382,13 +8428,14 @@ function pvePointsCompute(killsByType, won, repeatCount, grey) {
     return Math.max(0, Math.round(raw * factor));
 }
 
-async function pvePointsApply(commanderId, coord, reportId, before, after, won, grey, now, log) {
+async function pvePointsApply(commanderId, coord, reportId, before, after, won, grey, now, log, share) {   // share (NEU 23.12.2026, §76): Anteil im Angriffsverband 0..1, sonst alles
     try {
         const kills = [];
         for (let i = 0; i < 10; i++) kills.push(Math.max(0, ((before || [])[i] || 0) - ((after || [])[i] || 0)));
         const since = new Date(now.getTime() - PVE_POINTS.windowHours * 3600000);
         const rep = await pool.query('SELECT COUNT(*)::int AS n FROM pve_points_log WHERE commander_id = $1 AND coord = $2 AND created_at > $3', [Number(commanderId), String(coord), since]);
         let points = pvePointsCompute(kills, won, (rep.rows[0] && rep.rows[0].n) || 0, grey);
+        if (share !== undefined && share < 1) points = Math.round(points * Math.max(0, share));
         if (points <= 0) return 0;
         const day = await pool.query('SELECT COALESCE(SUM(points), 0)::int AS s FROM pve_points_log WHERE commander_id = $1 AND created_at > $2', [Number(commanderId), since]);
         points = Math.min(points, Math.max(0, PVE_POINTS.dailyMax - ((day.rows[0] && day.rows[0].s) || 0)));
@@ -8529,8 +8576,13 @@ async function getPlanetOwnerInfo(coord) {
 // =========================================================
 // KAMPF AUFLÖSEN
 // =========================================================
-async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet, now, log = []) {
+// joint (NEU 23.12.2026, §76 Angriffsverband): null = normaler Einzelangriff (alles wie bisher). Sonst { code, members: [{ fleet, commander, pfid, own }], known: Map }:
+//   weitere Flotten, die mit attackerFleet (Flotte des Anfuehrers) als EINE Seite kaempfen; own = gehoert dem Anfuehrer selbst (darf Beute tragen).
+//   Ergebnis je Flotte steht danach in member.after / member.returnFleet, joint.fought = true. Speichern der Helfer macht der Aufrufer (jointResolve).
+async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet, now, log = [], joint = null) {
     const destCoord = attackerFleet.destinationCoord;
+    const jointMembers = joint ? joint.members : [];
+    const allAttackWarships = Array.from({ length: 10 }, (_, i) => [attackerFleet].concat(jointMembers.map(m => m.fleet)).reduce((a, f) => a + (Number((f.warships || [])[i]) || 0), 0));   // ganze Angreifer-Seite
 
     // NEU 13.11.2026 (§60): Flottenstart serverseitig pruefen (Antrieb, Reichweite, Slots, Treibstoff/Laderaum, Flugzeit). Verstoss: kein Kampf, Flotte kehrt heim.
     const launchProblem = fleetLaunchProblem(attackerFleet, attackerCommander);
@@ -8558,6 +8610,10 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // es gibt keine Beute. Ohne fremde Gaeste kehrt die Flotte einfach heim.
     const expelMode = !!(ownerInfo && ownerInfo.ownerCommanderId === attackerCommander.commanderId);
     let expelStationed = null;
+    if (expelMode && joint) {   // §76: Vertreiben bleibt eine Einzelaktion (Ziel wurde unterwegs zum eigenen Planeten)
+        await sendMail(attackerCommander, 'Angriff abgebrochen', `${destCoord} gehört inzwischen dir - der Angriffsverband kehrt um.`, 1);   // LOCALIZE
+        return buildReturnFleet(attackerFleet, now, [...attackerFleet.warships], attackerFleet.ressources || [0,0,0,0,0]);
+    }
     if (expelMode) {
         try { expelStationed = getCombatEngineMode() === 'v2' ? await stationedPrepareCombat(destCoord, attackerCommander.commanderId) : null; }
         catch (e) { expelStationed = null; log.push(`Stationierte Flotten nicht lesbar: ${e.message}`); }
@@ -8643,7 +8699,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             defenderCommander = npcCtx.commander;
             defenderPlanet = npcCtx.planet;
             // NEU 02.12.2026 (T2): graue (harmlose) Posten geben nur ein Viertel der Beute
-            npcCtx.assess = npcAssessOf(npcPowerOf(attackerFleet.warships), npcPowerOf(npcCtx.before));
+            npcCtx.assess = npcAssessOf(npcPowerOf(allAttackWarships), npcPowerOf(npcCtx.before));
             if (npcCtx.assess.tier === 'grey') npcCtx.lootFactor *= NPC_GREY_LOOT_FACTOR;
         }
     }
@@ -8814,13 +8870,15 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             // §33: stationierte Flotten nur mit der v2-Engine (im Schattenmodus bleibt alles beim Alten)
             if (expelMode) stationed = expelStationed;
             else if (combatEngine === 'v2' && defenderCommander && ownerInfo && ownerInfo.ownerCommanderId >= 1000000) {
-                try { stationed = await stationedPrepareCombat(destCoord, ownerInfo.ownerCommanderId); }
+                try { stationed = await stationedPrepareCombat(destCoord, ownerInfo.ownerCommanderId, joint ? joint.known : new Map([[attackerPlayFabId, attackerCommander]])); }
                 catch (e) { stationed = null; log.push(`Stationierte Flotten nicht lesbar: ${e.message}`); }
             }
             let attSpec = { warships: attackerFleet.warships, ships: attackerShipsBefore, research: v2ResearchOf(attackerCommander), retreatLossPercent: attackerFleet.retreatLossPercent };
+            if (joint) attSpec = { retreatLossPercent: attackerFleet.retreatLossPercent, parts: [Object.assign({ tag: '' }, attSpec)].concat(jointMembers.map(m => ({ warships: m.before.w, ships: m.before.s, research: v2ResearchOf(m.commander), tag: m.tag }))) };   // §76: eine Seite, jeder mit eigener Forschung; Taktik = Anfuehrer
             if (stationed && stationed.foreign.length > 0) {
                 phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed, rules: rulesLive ? rulesInput : undefined });
-                attSpec = Object.assign({}, attSpec, { warships: phaseA.attacker.warships, ships: phaseA.attacker.ships, hpCarry: phaseA.attackerHp });   // NEU 21.10.2026: Schaden aus Phase 1 bleibt
+                if (joint) attSpec = Object.assign({}, attSpec, { parts: attSpec.parts.map((p, k) => Object.assign({}, p, { warships: phaseA.attackerParts[k].warships, ships: phaseA.attackerParts[k].ships, hpCarry: phaseA.attackerParts[k].hp })) });   // §76: Schaden je Teilnehmer bleibt
+                else attSpec = Object.assign({}, attSpec, { warships: phaseA.attacker.warships, ships: phaseA.attacker.ships, hpCarry: phaseA.attackerHp });   // NEU 21.10.2026: Schaden aus Phase 1 bleibt
                 skipPhaseB = expelMode || phaseA.outcome !== 'win';     // Vertreiben: nie gegen den eigenen Planeten
             }
             if (!skipPhaseB) {
@@ -8852,7 +8910,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             } else {
                 // Der Planet wurde nicht erreicht: Ergebnis = Ausgang von Phase A, der Planetenbesitzer bleibt unberuehrt
                 v2Result = { outcome: expelMode ? phaseA.outcome : (phaseA.outcome === 'win' ? 'lose' : phaseA.outcome), rounds: phaseA.rounds, roundLog: [], startState: phaseA.startState,
-                    attacker: phaseA.attacker, defender: { warships: defWarships.slice(0, 10), ships: defShips.slice(0, 6) }, defenderParts: null,
+                    attacker: phaseA.attacker, attackerParts: phaseA.attackerParts, defender: { warships: defWarships.slice(0, 10), ships: defShips.slice(0, 6) }, defenderParts: null,
                     attackerBonusPercent: phaseA.attackerBonusPercent, defenderBonusPercent: v2Round1(v2MixBonus(defWarships) * 100), retreated: phaseA.retreated, seed: phaseA.seed };
             }
             const v1Text = attackerWins ? 'Angreifer siegt' : 'Verteidiger siegt';
@@ -8863,6 +8921,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         } catch (e) {
             v2Result = null;
             useV2 = false;
+            if (joint) { console.error('[Verband §76] Kampf nicht rechenbar, neuer Versuch:', e.message); throw e; }   // die alte Formel kennt nur EINEN Angreifer
             log.push(`[Kampf v2] Fehler, Rueckfall auf v1: ${e.message}`);
             console.error('[Kampf v2] Fehler, Rueckfall auf v1:', e.message);
         }
@@ -8906,6 +8965,12 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             }
         }
 
+        // NEU 23.12.2026 (§76): Ergebnisse der weiteren Flotten des Angriffsverbands
+        jointMembers.forEach((m, k) => {
+            const ap = v2Result.attackerParts[k + 1];
+            m.after = { w: ap.warships.slice(0, 10), s: ap.ships.slice(0, 6) }; m.bonusPercent = ap.bonusPercent;
+        });
+
         // NEU 18.10.2026 (§33): Ergebnisse der stationierten Teilnehmer, ein gemeinsamer Rundenverlauf
         const cut = a => (a || []);
         if (stationed) {
@@ -8935,6 +9000,24 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         attackerFleetBonus, 'Stärke');
     report.attackers.push(attackerParticipant);
     report.totalAttackerShips += attackerParticipant.totalShipsBefore;
+    if (joint) {   // NEU 23.12.2026 (§76): alle Teilnehmer in EINEM Bericht
+        attackerParticipant.isLeader = true;
+        for (const m of jointMembers) {
+            m.participant = buildParticipant(m.commander, m.fleet.fleetId, true, false, false, m.before.w, m.before.s, m.after.w, m.after.s, (m.bonusPercent || 0) / 100, 'Stärke');
+            m.participant.isHelper = !m.own; m.participant.tag = m.tag;
+            report.attackers.push(m.participant);
+            report.totalAttackerShips += m.participant.totalShipsBefore;
+        }
+        report.joint = { code: joint.code || '', leaderId: attackerCommander.commanderId, leaderName: attackerCommander.visibleName || '', fleets: jointMembers.length + 1,
+            players: new Set([attackerCommander.commanderId].concat(jointMembers.map(m => m.commander.commanderId))).size };
+    }
+    // Beute und Wrackteile tragen nur die Flotten des Anfuehrers (Einzelangriff: genau die eine Flotte). haul = die mit dem groessten freien Laderaum nimmt Teile und Kisten mit.
+    const haulers = [{ fleet: attackerFleet, w: attackerAfterWarships, s: attackerAfterShips, member: null }].concat(jointMembers.filter(m => m.own).map(m => ({ fleet: m.fleet, w: m.after.w, s: m.after.s, member: m })));
+    const haulCivil = h => (h.s || []).reduce((a, n, i) => a + (Math.max(0, Number(n) || 0) * (V2_CARGO_SHIP[i] || 0)), 0);
+    const haulAliveOf = h => sumArray(h.w) + sumArray(h.s) > 0;
+    const haul = haulers.filter(haulAliveOf).sort((a, b) => haulCivil(b) - haulCivil(a))[0] || haulers[0];
+    const haulAlive = !joint || haulAliveOf(haul);
+    const haulFleet = haul.fleet;
 
     const defenderParticipant = buildParticipant(defenderCommander, null, false, false, true,
         defWarships, defShips, defenderAfterWarships, defenderAfterShips,
@@ -8959,16 +9042,21 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             const attLoss = lossOf(attackerFleet.warships, attackerAfterWarships);
             const defLoss = expelMode ? new Array(10).fill(0) : lossOf(defWarships, defenderAfterWarships);
             const own = [];
+            for (const m of jointMembers) {   // §76: Flotten des Anfuehrers zaehlen zu seinen Verlusten, Helfer bekommen ihre eigenen Teile
+                const loss = lossOf(m.before.w, m.after.w);
+                if (m.own) for (let i = 0; i < 10; i++) attLoss[i] += loss[i];
+                else if (sumArray(loss) > 0) own.push(wreckOwnShipment(m.commander, m.commander.commanderId, m.fleet, destCoord, m.fleet.originCoord, loss, report.reportId, now));
+            }
             if (useV2 && stationed && expelMode) for (let i = 0; i < 10; i++) defLoss[i] += stationedLostWarships(stationed, i) || 0;   // Vertreiben: wie bisher alles auf den eigenen Planeten
             else if (useV2 && stationed) for (const g of stationedAllParts(stationed)) {
                 const loss = g.after ? lossOf(g.before.w, g.after.w) : [];
                 if (sumArray(loss) <= 0) continue;
                 own.push(wreckOwnShipment(g.ownerCommander, g.row.owner_commander_id, g.fleet, destCoord, g.row.origin_coord, loss, report.reportId, now));
             }
-            const civilCap = (attackerAfterShips || []).reduce((a, n, i) => a + (Math.max(0, Number(n) || 0) * (V2_CARGO_SHIP[i] || 0)), 0);
-            const flightSecW = calculateFlightTime(destCoord, attackerFleet.originCoord, attackerFleet.engineLevel || 1, attackerFleet.fuelFactor || 1);
+            const civilCap = haulers.reduce((a, h) => a + haulCivil(h), 0);
+            const flightSecW = calculateFlightTime(destCoord, haulFleet.originCoord, haulFleet.engineLevel || 1, haulFleet.fuelFactor || 1);
             const wr = await wreckHandleBattle({
-                destCoord, attackerCommanderId: attackerCommander.commanderId, attackerFleet,
+                destCoord, attackerCommanderId: attackerCommander.commanderId, attackerFleet: haulFleet,
                 planetOwnerId: ownerInfo ? ownerInfo.ownerCommanderId : (defenderCommander ? defenderCommander.commanderId : 0),
                 attLoss, defLoss, own, npc: !!npcCtx, expel: !!expelMode, attackerWins: !!attackerWins,
                 towCapacity: civilCap, returnArriveAt: new Date(now.getTime() + flightSecW * 1000)
@@ -8986,7 +9074,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         let totalCargo = 0;
         if (useV2) {
             // v2: Tragkapazitaet der UEBERLEBENDEN Schiffe (Asset-Werte, siehe §25)
-            totalCargo = v2LootCapacity(attackerAfterWarships, attackerAfterShips);   // NEU 13.11.2026 (Nutzer, F3): Kriegsschiffe plündern nur mit einem Anteil ihres Laderaums
+            totalCargo = haulers.reduce((a, h) => a + v2LootCapacity(h.w, h.s), 0);   // NEU 13.11.2026 (Nutzer, F3): Kriegsschiffe plündern nur mit einem Anteil ihres Laderaums
         } else {
             for (const n of attackerShipsBefore) totalCargo += (n || 0) * 1000; // Cargo-Platzhalter je Zivilschiff
             for (const n of attackerFleet.warships) totalCargo += (n || 0) * 100;
@@ -9028,9 +9116,9 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         // NEU 02.12.2026 (§65 Schritt 3): nach den Rohstoffen auch handelbare KISTEN des Planeten (nur gegen echte Spieler, Schalter CRATE_RAID_ENFORCE)
         if (defenderPfid && defenderCommander && !npcCtx && !expelMode && crateRaidEnabled() && remaining >= TREASURY_CRATE_CARGO) {
             try {
-                const flightSec = calculateFlightTime(destCoord, attackerFleet.originCoord, attackerFleet.engineLevel || 1, attackerFleet.fuelFactor || 1);
+                const flightSec = calculateFlightTime(destCoord, haulFleet.originCoord, haulFleet.engineLevel || 1, haulFleet.fuelFactor || 1);
                 const raid = await crateRaid(defenderPfid, defenderCommander, defenderPlanet, destCoord, attackerCommander.commanderId,
-                    { fleetId: attackerFleet.fleetId + '-R', destCoord: attackerFleet.originCoord, arriveAt: new Date(now.getTime() + flightSec * 1000) }, now, remaining);
+                    { fleetId: haulFleet.fleetId + '-R', destCoord: haulFleet.originCoord, arriveAt: new Date(now.getTime() + flightSec * 1000) }, now, remaining);
                 if (raid) {
                     report.lootCrates = raid.taken;
                     remaining -= raid.total * TREASURY_CRATE_CARGO;
@@ -9048,7 +9136,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         try {
             let lostValue = 0;
             for (let i = 0; i < 10; i++) {
-                const lost = Math.max(0, (attackerFleet.warships[i] || 0) - attackerAfterWarships[i]) + Math.max(0, (defWarships[i] || 0) - defenderAfterWarships[i]) + (useV2 && stationed ? stationedLostWarships(stationed, i) : 0);
+                const lost = Math.max(0, (attackerFleet.warships[i] || 0) - attackerAfterWarships[i]) + jointMembers.reduce((a, m) => a + Math.max(0, m.before.w[i] - m.after.w[i]), 0) + Math.max(0, (defWarships[i] || 0) - defenderAfterWarships[i]) + (useV2 && stationed ? stationedLostWarships(stationed, i) : 0);
                 lostValue += lost * (SHIP_BUILD_COST[i] || 1000);
             }
             const perRessD = debrisPerResource(lostValue);
@@ -9063,7 +9151,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         const recyclingBonus = RECYCLING_BASE + ((defenderCommander?.recycling || 0) * 0.01);
         let totalRecycled = 0;
         for (let i = 0; i < 10; i++) {
-            const lostAttacker = Math.max(0, (attackerFleet.warships[i] || 0) - attackerAfterWarships[i]);
+            const lostAttacker = Math.max(0, (attackerFleet.warships[i] || 0) - attackerAfterWarships[i]) + jointMembers.reduce((a, m) => a + Math.max(0, m.before.w[i] - m.after.w[i]), 0);
             const lostDefender = Math.max(0, (defWarships[i] || 0) - defenderAfterWarships[i]);
             const lost = lostAttacker + lostDefender + (useV2 && stationed ? stationedLostWarships(stationed, i) : 0);   // §33: auch die Verluste stationierter Gaeste hinterlassen Truemmer
             if (lost <= 0) continue;
@@ -9159,11 +9247,22 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     }
 
     if (useV2 && stationed && !wreckMode) stationedRepair(stationed);      // NEU 18.10.2026 (§33): Reparatur je Gast mit seiner Forschung
+    if (!wreckMode && !workshopUsed) for (const m of jointMembers) {       // §76: ebenso je Teilnehmer des Verbands
+        const bonus = REPAIR_BASE + ((m.commander.reparatur || 0) * 0.01);
+        for (let i = 0; i < 10; i++) {
+            const rep = Math.floor(Math.max(0, m.before.w[i] - m.after.w[i]) * bonus);
+            if (rep > 0) { m.after.w[i] += rep; m.participant.warshipsRepaired[i] = rep; m.participant.totalRepaired += rep; }
+        }
+    }
 
     // Verluste nach Reparatur neu berechnen (für korrekte Anzeige im Bericht)
     recalcParticipantLosses(attackerParticipant, attackerFleet.warships, attackerShipsBefore, attackerAfterWarships, attackerAfterShips);
     recalcParticipantLosses(defenderParticipant, defWarships, defShips, defenderAfterWarships, defenderAfterShips);
     report.totalAttackerLosses = attackerParticipant.totalLosses;
+    for (const m of jointMembers) {
+        recalcParticipantLosses(m.participant, m.before.w, m.before.s, m.after.w, m.after.s);
+        report.totalAttackerLosses += m.participant.totalLosses;
+    }
     report.totalDefenderLosses = defenderParticipant.totalLosses;
     if (useV2 && stationed) stationedRecalc(report, stationed);
 
@@ -9196,15 +9295,15 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     }
 
     // NEU 08.11.2026 (§58): Piraten-Beute - bei Sieg und genug zerstoerten Schiffen faellt eine handelbare Kleine Kiste; sie reist mit der Rueckflug-Flotte
-    if (npcCtx && attackerWins) {
+    if (npcCtx && attackerWins && haulAlive) {
         try {
             let pirateKills = 0;
             for (let i = 0; i < 10; i++) pirateKills += Math.max(0, (npcCtx.before[i] || 0) - (defenderAfterWarships[i] || 0));
             // GEAENDERT 02.12.2026 (T1): Abschlag je Posten (lootFactor) und "grau"-Pruefung (Kampfkraft Flotte gegen Posten vor dem Kampf)
             // GEAENDERT 08.12.2026 (Support #11): mehrere Kisten je nach Ziel (PIRATE_CRATE_COUNTS); Streuner/Lager/Boss immer, auch wenn "grau"
             const crates = await pirateCrateDecideList(attackerCommander.commanderId, pirateKills, npcCtx,
-                { attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });
-            for (const crateItem of crates) await pirateCrateRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, crateItem);
+                { attackerPower: npcPowerOf(allAttackWarships), npcPower: npcPowerOf(npcCtx.before) });
+            for (const crateItem of crates) await pirateCrateRecord(attackerCommander.commanderId, haulFleet.fleetId + '-R', destCoord, crateItem);
             if (crates.length > 0) {
                 report.lootCrate = crates[0];
                 report.pirateCrates = crates;
@@ -9216,9 +9315,9 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             let kills = 0;
             for (let i = 0; i < 10; i++) kills += Math.max(0, (npcCtx.before[i] || 0) - (defenderAfterWarships[i] || 0));
             const plunder = await plunderDecide(attackerCommander.commanderId, npcCtx, kills, undefined,
-                { attackerPower: npcPowerOf(attackerFleet.warships), npcPower: npcPowerOf(npcCtx.before) });
+                { attackerPower: npcPowerOf(allAttackWarships), npcPower: npcPowerOf(npcCtx.before) });
             if (plunder.length > 0) {
-                await plunderRecord(attackerCommander.commanderId, attackerFleet.fleetId + '-R', destCoord, plunder);
+                await plunderRecord(attackerCommander.commanderId, haulFleet.fleetId + '-R', destCoord, plunder);
                 report.lootPlunder = plunder.map(p => ({ id: p.id, qty: p.qty }));
                 log.push(`Plunder ${plunder.map(p => p.qty + 'x ' + p.id).join(', ')} fuer ${attackerCommander.commanderId} (Rueckflug ${attackerFleet.fleetId}-R)`);
             }
@@ -9259,14 +9358,31 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // NEU 02.12.2026 (§63): PvE-Kampfpunkte gegen Piratenposten (getrennt von den PvP-Punkten); Feld im Bericht
     report.pvePoints = 0;
     if (npcCtx) {
-        report.pvePoints = await pvePointsApply(attackerCommander.commanderId, destCoord, report.reportId, npcCtx.before, defenderAfterWarships, !!attackerWins,
-            !!(npcCtx.assess && npcCtx.assess.tier === 'grey'), now, log);
+        const grey = !!(npcCtx.assess && npcCtx.assess.tier === 'grey');
+        if (!joint) report.pvePoints = await pvePointsApply(attackerCommander.commanderId, destCoord, report.reportId, npcCtx.before, defenderAfterWarships, !!attackerWins, grey, now, log);
+        else {   // §76: Punkte nach Anteil an der Kampfkraft des Verbands, je Spieler ein Eintrag
+            const power = new Map([[attackerCommander.commanderId, npcPowerOf(attackerFleet.warships)]]);
+            for (const m of jointMembers) power.set(m.commander.commanderId, (power.get(m.commander.commanderId) || 0) + npcPowerOf(m.before.w));
+            const total = [...power.values()].reduce((a, b) => a + b, 0) || 1;
+            const shot = npcCtx.before.reduce((a, n, i) => a + Math.max(0, (n || 0) - (defenderAfterWarships[i] || 0)), 0);
+            joint.npc = { sector: npcCtx.base.sector_id, kills: new Map([...power].map(([cid, pw]) => [Number(cid), Math.floor(shot * pw / total)])) };
+            for (const [cid, pw] of power) {
+                const pts = await pvePointsApply(cid, destCoord, report.reportId, npcCtx.before, defenderAfterWarships, !!attackerWins, grey, now, log, pw / total);
+                if (cid === attackerCommander.commanderId) report.pvePoints = pts;
+                const shown = report.attackers.find(p => p.commanderId === cid); if (shown) shown.pvePoints = pts;
+            }
+        }
     }
 
     // Bericht dauerhaft in der Datenbank speichern (eigene Zeile,
     // unabhängig von Mails/PlayFab) + Angreifer-Mail
     await saveReportToDatabase(report);
-    await sendCombatMail(attackerCommander, report, true);
+    if (!joint) await sendCombatMail(attackerCommander, report, true);
+    else {   // §76: je Spieler genau EINE Mail mit der Summe seiner eigenen Verluste
+        const people = new Map([[attackerCommander, attackerParticipant.totalLosses]]);
+        for (const m of jointMembers) people.set(m.commander, (people.get(m.commander) || 0) + m.participant.totalLosses);
+        for (const [c, losses] of people) await sendCombatMail(c, report, true, { totalLosses: losses });
+    }
     if (useV2 && stationed) await stationedFinalize(stationed, report, now, log, expelMode && attackerWins);   // NEU 18.10.2026 (§33): Gaeste speichern + Bericht an alle Beteiligten
 
     log.push(`Kampf: ${attackerFleet.fleetId} | ${attackerWins ? 'Angreifer siegt' : 'Verteidiger siegt'} | Verluste ${report.totalAttackerLosses}/${report.totalDefenderLosses}`);
@@ -9274,11 +9390,28 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // Rückflug-Flotte (mit Beute, Erfahrung wurde bereits direkt verbucht)
     // v2: ueberlebende Zivilschiffe fliegen mit zurueck (bisher wurden zivile Verluste im Rueckflug nie abgezogen);
     //     ist die gesamte Flotte vernichtet, gibt es keinen Rueckflug (null, beide Aufrufer koennen damit umgehen).
+    // §76: hat der Anfuehrer mehrere Flotten im Verband, wird die Beute nach freiem Laderaum auf sie verteilt; Helfer fliegen ohne Beute sofort heim
+    const lootShares = haulers.map(() => [0,0,0,0,0]);
+    if (haulers.length === 1) lootShares[0] = lootedRessources;
+    else {
+        const caps = haulers.map(h => v2LootCapacity(h.w, h.s)), capSum = caps.reduce((a, b) => a + b, 0);
+        for (let r = 0; r < 5; r++) {
+            let rest = lootedRessources[r] || 0;
+            haulers.forEach((h, k) => { const n = capSum > 0 ? Math.floor((lootedRessources[r] || 0) * caps[k] / capSum) : 0; lootShares[k][r] = n; rest -= n; });
+            lootShares[haulers.indexOf(haul)][r] += Math.max(0, rest);
+        }
+    }
+    for (const m of jointMembers) {
+        const share = m.own ? lootShares[haulers.findIndex(h => h.member === m)] : [0,0,0,0,0];
+        m.returnFleet = sumArray(m.after.w) + sumArray(m.after.s) > 0 ? buildReturnFleet({ ...m.fleet, ships: m.after.s }, now, m.after.w, share) : null;
+        await upsertAttackTrace(m.fleet.fleetId, { combat_processed_at: new Date(), combat_success: true, combat_report_id: report.reportId, return_fleet_id: m.returnFleet ? m.returnFleet.fleetId : null });
+    }
+    if (joint) { joint.fought = true; joint.report = report; }
     let finalReturnFleet;
     if (useV2) {
         const survivorsLeft = sumArray(attackerAfterWarships) + sumArray(attackerAfterShips);
         finalReturnFleet = survivorsLeft > 0
-            ? buildReturnFleet({ ...attackerFleet, ships: attackerAfterShips }, now, attackerAfterWarships, lootedRessources)
+            ? buildReturnFleet({ ...attackerFleet, ships: attackerAfterShips }, now, attackerAfterWarships, lootShares[0])
             : null;
     } else {
         finalReturnFleet = buildReturnFleet(attackerFleet, now, attackerAfterWarships, lootedRessources);
@@ -9585,12 +9718,15 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
     const ownLosses     = participant ? participant.totalLosses : (isAttackerMail ? report.totalAttackerLosses : report.totalDefenderLosses);
     const enemyLosses   = isAttackerMail ? report.totalDefenderLosses : report.totalAttackerLosses;
     const subject = `Kampfbericht: ${report.planetCoord}`;
+    const isHelper = !!(report.joint && isAttackerMail && Number(commander.commanderId) !== Number(report.joint.leaderId));   // NEU 23.12.2026 (§76)
 
     let body;
     if (report.shieldHeld) {
         body = `Das planetare Schild hat gehalten. Wir mussten uns zurückziehen.`;
     } else {
         body = `${victory ? 'Sieg' : 'Niederlage'} bei ${report.planetCoord}.\nEigene Verluste: ${ownLosses}\nFeindliche Verluste: ${enemyLosses}`;
+        if (report.joint) body += isHelper ? `\nAngriffsverband von ${report.joint.leaderName} (#${report.joint.leaderId}): Du hast geholfen, deine Überlebenden fliegen direkt nach Hause. Beute macht nur der Anführer.`   // LOCALIZE
+            : `\nAngriffsverband: ${report.joint.fleets} Flotten von ${report.joint.players} ${report.joint.players === 1 ? 'Commander' : 'Commandern'}${isAttackerMail ? ', du warst der Anführer' : ' haben gemeinsam angegriffen'}.`;   // LOCALIZE
         if (report.attackMode === 'annihilation') body += '\nAngriffsart: Vernichtung (der Kampf lief, bis eine Flotte zerschlagen war)';   // LOCALIZE
         else if (report.attackModeDowngraded && isAttackerMail) body += '\nHinweis: Vernichtung ist nur im Krieg möglich - der Angriff lief als normaler Raubzug';   // LOCALIZE
         if (report.capitulated) body += isAttackerMail ? '\nDer Verteidiger hat kapituliert.' : '\nDu hast kapituliert, um die Flotte zu retten.';   // LOCALIZE   NEU 03.12.2026 (K1)
@@ -9598,16 +9734,16 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         if (report.lootRules && isPlanetOwner && report.lootRules.protectedPercent > 0) body += '\nGeschützt durch Schatzkammer und Wirtschaftslehre: ' + report.lootRules.protectedPercent + ' % deiner Rohstoffe';   // LOCALIZE
         if (report.lootCrates && Object.keys(report.lootCrates).length > 0) {   // NEU 02.12.2026 (§65 Schritt 3)
             const nCrates = Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0);
-            if (isAttackerMail) body += '\nErbeutete Kisten: ' + nCrates + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            if (isAttackerMail && !isHelper) body += '\nErbeutete Kisten: ' + nCrates + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
             else if (isPlanetOwner) body += '\nGeraubte Kisten: ' + nCrates;   // LOCALIZE
         }
-        { const rp = report.repair ? (isAttackerMail ? report.repair.att : (isPlanetOwner ? report.repair.def : null)) : null;   // NEU 03.12.2026 (§66)
+        { const rp = report.repair && !isHelper ? (isAttackerMail ? report.repair.att : (isPlanetOwner ? report.repair.def : null)) : null;   // NEU 03.12.2026 (§66)
           if (rp && rp.total > 0) body += '\nReparatur-Werkstatt (' + rp.coord + '): ' + rp.total + ' Kriegsschiffe in Reparatur, fertig am ' + formatTimestamp(new Date(rp.readyUtc));   // LOCALIZE
         }
         if (report.wreck) {   // NEU 03.12.2026 (§69)
             const w = report.wreck;
-            if (isAttackerMail && wreckSum(w.tow) > 0) body += '\nAbgeschleppte Wrackteile: ' + wreckText(w.tow) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
-            if (isAttackerMail && w.drop > 0) body += '\nBeute: ' + w.drop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            if (isAttackerMail && !isHelper && wreckSum(w.tow) > 0) body += '\nAbgeschleppte Wrackteile: ' + wreckText(w.tow) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            if (isAttackerMail && !isHelper && w.drop > 0) body += '\nBeute: ' + w.drop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
             if ((isPlanetOwner || (isAttackerMail && report.expulsion)) && wreckSum(w.colony) > 0) body += '\nDeiner Kolonie gutgeschrieben: ' + wreckText(w.colony);   // LOCALIZE   (23.12.2026: auch beim Vertreiben)
             if (!isPlanetOwner) for (const o of (w.own || [])) if (Number(o.commanderId) === Number(commander.commanderId)) body += '\nWrackteile deiner eigenen Verluste: ' + wreckText(o.parts) + ' (reisen nach ' + o.coord + ')';   // LOCALIZE   NEU 23.12.2026
             if (wreckSum(w.field) > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': ' + wreckText(w.field) + ' (Containerschiffe bergen sie; wer zuerst kommt, nimmt zuerst)';   // LOCALIZE
@@ -9763,8 +9899,12 @@ function applyResearch(commander, type, level) {
 
 async function processFleetArrival(playFabId, commander, fleet, now, out) {
     const mission = fleet.mission;
-    if (mission === 3 || mission === 'Attack')
+    if (mission === 3 || mission === 'Attack') {
+        const j = await jointArrive(playFabId, commander, fleet, now, []);   // NEU 23.12.2026 (§76): gehoert die Flotte zu einem Angriffsverband?
+        if (j && j.defer) return COLONIZE_DEFER;
+        if (j) { if (out) out.joint = j; return j.returnFleet; }
         return await resolveCombat(playFabId, commander, fleet, now, []);
+    }
     if (mission === 10 || mission === 'Return') {
         await processReturn(playFabId, commander, fleet, []);
         return null;
@@ -10013,6 +10153,8 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM wreck_ops WHERE commander_id = $1', [commanderId]);
             await client.query('DELETE FROM siege_fleets WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§68)
             await client.query('DELETE FROM sieges WHERE besieged_commander_id = $1', [commanderId]);
+            await client.query('DELETE FROM attack_group_members WHERE commander_id = $1', [commanderId]);   // NEU 23.12.2026 (§76)
+            await client.query('DELETE FROM attack_groups WHERE leader_commander_id = $1', [commanderId]);
             await client.query('UPDATE debris_fields SET owner_commander_id = 0 WHERE owner_commander_id = $1', [commanderId]);   // NEU 03.12.2026 (§67): Felder bleiben, der Name verschwindet
             await client.query('DELETE FROM integrity_log WHERE commander_id = $1', [commanderId]);   // NEU 02.12.2026 (§64)
             await client.query('DELETE FROM chat_mutes WHERE commander_id = $1', [commanderId]);   // NEU 07.11.2026 (§52)
@@ -10736,7 +10878,8 @@ function v2BuildSideParts(parts, isAttacker) {
         warHp0 += one.warHp0;
     });
     if (total > COMBAT_V2.maxShipsPerSide) throw new Error('Kampf v2: zu viele Schiffe (' + total + ')');
-    return { groups, warHp0, civilActive: false, hpStart: groups.reduce((a, g) => a + g.list.length * g.hp0, 0) };
+    // fair (NEU 23.12.2026, §76): im Angriffsverband verteilt sich gezieltes Feuer auf die Schiffe ALLER Teilnehmer - sonst traefe es bei gleicher Forschung immer zuerst den Anfuehrer
+    return { groups, warHp0, civilActive: false, fair: isAttacker && parts.length > 1, hpStart: groups.reduce((a, g) => a + g.list.length * g.hp0, 0) };
 }
 
 // Schiffe einer Gruppe = im Gefecht (list) + noch im Hangar des Traegers (bay, siehe COMBAT_V2.entry)
@@ -10991,6 +11134,7 @@ function v2FirePower(side, potential) {   // potential = Gesamtstaerke fuer Kamp
 // Ein Schlag einer Seite gegen die aktiven Gruppen des Gegners (d = Feuerkraft vom Rundenanfang)
 function v2Attack(d, defSide, round, log, rng) {
     // NEU 06.12.2026 (§72): Tuerme sind das letzte Ziel - solange andere Gruppen (Schiffe) stehen, bleiben sie unbeschossen
+    const fair = !!defSide.fair, sameType = (a, b) => a === b || (fair && a.kind === b.kind && a.idx === b.idx);   // §76: gleicher Schiffstyp verschiedener Besitzer = ein Ziel
     const active = () => {
         const all = defSide.groups.filter(g => g.active && g.list.length > 0);
         const others = all.filter(g => g.kind !== 'tower');
@@ -11003,7 +11147,8 @@ function v2Attack(d, defSide, round, log, rng) {
             let focus = null;
             for (const g of active()) if (focus === null || g.s[0] < focus.s[0]) focus = g;
             if (focus) {
-                const order = focus.list.map(s => ({ g: focus, ship: s }));
+                const order = [];
+                for (const g of active()) if (sameType(g, focus)) for (const s of g.list) order.push({ g, ship: s });
                 v2Shuffle(order, rng);
                 v2Sequence(order, d[0] * 0.7, 0, log, 'F');
                 v2Cleanup(defSide.groups);
@@ -11023,9 +11168,10 @@ function v2Attack(d, defSide, round, log, rng) {
                 const ships = g.list.slice().sort((a, b) => b.hp - a.hp);
                 for (const s of ships) order.push({ g, ship: s });
             }
+            if (fair) { v2Shuffle(order, rng); order.sort((a, b) => b.g.hp0 - a.g.hp0 || b.ship.hp - a.ship.hp); }
             v2Sequence(order, d[1], 1, log, '');
             v2Cleanup(defSide.groups);
-            const others = active().filter(g => g !== groups[0]);
+            const others = active().filter(g => !sameType(g, groups[0]));
             if (others.length > 0) v2Scatter(others, d[1] * 0.05, 1, log, 'AE', rng);
         }
     }
@@ -11034,6 +11180,7 @@ function v2Attack(d, defSide, round, log, rng) {
     if (d[2] > 0) {
         const order = [];
         for (const g of active()) for (const s of g.list) order.push({ g, ship: s });
+        if (fair) v2Shuffle(order, rng);
         order.sort((a, b) => a.ship.hp - b.ship.hp);
         v2Sequence(order, d[2], 2, log, '');
         v2Cleanup(defSide.groups);
@@ -11070,7 +11217,7 @@ function v2SideState(side, log) {
 
 // ---------------------------------------------------------------------
 // Hauptfunktion (rein). input = {
-//   attacker: { warships[10], ships[6], research: {w:[3], s:[3]}, retreatLossPercent (0 = bis zum Tod) },
+//   attacker: { warships[10], ships[6], research: {w:[3], s:[3]}, retreatLossPercent (100 = bis zum Tod, Zivile erst wenn kein Kriegsschiff mehr lebt; 0 = Zivile schon ab civilJoinLossShare) },
 //   defender: { warships[10], ships[6], research: {w:[3], s:[3]} },
 //   seed
 // }
@@ -11083,17 +11230,19 @@ function runCombatV2(input) {
     let attSpec = input.attacker || {};
     let defSpec = input.defender || {};
     let defParts = Array.isArray(defSpec.parts) && defSpec.parts.length > 0 ? defSpec.parts : null;
+    let attParts = Array.isArray(attSpec.parts) && attSpec.parts.length > 0 ? attSpec.parts : null;   // NEU 23.12.2026 (§76 Angriffsverband): attacker: { parts: [...], retreatLossPercent } - Taktik gilt fuer alle
     if (rules) {
-        const hpf = v2RulesHpFactor((defParts || [defSpec]).concat([attSpec]));
+        const hpf = v2RulesHpFactor((defParts || [defSpec]).concat(attParts || [attSpec]));
         attSpec = Object.assign({}, attSpec, { hpFactor: hpf });
+        if (attParts) attParts = attParts.map(p => Object.assign({}, p, { hpFactor: hpf }));
         defSpec = Object.assign({}, defSpec, { hpFactor: hpf });
         if (defParts) defParts = defParts.map(p => Object.assign({}, p, { hpFactor: hpf }));
     }
-    const attMix = v2MixBonus(attSpec.warships);
+    const attMix = v2MixBonus(attParts ? attParts[0].warships : attSpec.warships);
     const defMix = v2MixBonus(defParts ? defParts[0].warships : defSpec.warships);   // Bonus der Anzeige: der erste Teilnehmer (Planetenbesitzer)
-    const att = v2BuildSide(attSpec, true, attMix);
+    const att = attParts ? v2BuildSideParts(attParts, true) : v2BuildSide(attSpec, true, attMix);
     const def = defParts ? v2BuildSideParts(defParts, false) : v2BuildSide(defSpec, false, defMix);
-    if (!attSpec.hpCarry && !input.noEntry) v2EntrySetup(att);   // Folgegefecht (hpCarry) = Flotte steht schon im Gefecht
+    if (!attSpec.hpCarry && !(attParts && attParts.some(p => p.hpCarry)) && !input.noEntry) v2EntrySetup(att);   // Folgegefecht (hpCarry) = Flotte steht schon im Gefecht
     const retreatPct = Math.min(100, v2Num(attSpec.retreatLossPercent, 100));
 
     // Zivile treten sofort ein, wenn die Seite gar keine Kriegsschiffe hat
@@ -11143,7 +11292,10 @@ function runCombatV2(input) {
                     v2ActivateCivil(def);
                     events.push('def:civilJoin');
                 }
-                if (!rules && retreatPct > 0 && v2DestroyedShare(att) * 100 >= retreatPct) {
+                // NEU 23.12.2026 (Altan: "wenn alles andere kaputt ist, kaempfen in letzter Linie auch die Container mit"): "Bis zum Tod" schickt der Client als 100 -
+                // vorher flohen die Container dann unversehrt, sobald das letzte Kriegsschiff zerstoert war.
+                if (!rules && !att.civilActive && retreatPct >= 100 && v2WarAlive(att) === 0) { v2ActivateCivil(att); events.push('att:civilJoin'); }
+                if (!rules && retreatPct > 0 && retreatPct < 100 && v2DestroyedShare(att) * 100 >= retreatPct) {
                     retreated = true;
                     events.push('att:retreat');
                 }
@@ -11210,6 +11362,22 @@ function runCombatV2(input) {
         });
     }
 
+    // NEU 23.12.2026 (§76): Ueberlebende + Restlebenspunkte je Teilnehmer der Angreifer-Seite (nur bei parts)
+    let attackerParts = null;
+    if (attParts) {
+        attackerParts = attParts.map((p, idx) => {
+            const war = Array.from({ length: 10 }, (_, i) => Math.max(0, Math.floor(Number((p.warships || [])[i]) || 0)));
+            const civ = Array.from({ length: 6 }, (_, i) => Math.max(0, Math.floor(Number((p.ships || [])[i]) || 0)));
+            const hp = {};
+            for (const g of att.groups) {
+                if (g.part !== idx) continue;
+                if (g.kind === 'war') war[g.idx] = v2Cnt(g); else civ[g.idx] = v2Cnt(g);
+                hp[(g.kind === 'war' ? 'w' : 'c') + g.idx] = g.list.concat(g.bay).map(s => Math.round(s.hp * 1000) / 1000);
+            }
+            return { warships: war, ships: civ, hp, bonusPercent: v2Round1(v2MixBonus(p.warships) * 100) };
+        });
+    }
+
     // NEU 06.12.2026 (§72): Tuerme vor/nach dem Kampf je Typ + endgueltige Verluste (hoechstens die Haelfte der zerstoerten, Zufall aus dem Seed des Berichts)
     let towers = null;
     if (def.groups.some(g => g.kind === 'tower')) {
@@ -11223,12 +11391,13 @@ function runCombatV2(input) {
         rounds: roundLog.length,
         roundLog,
         startState,
-        attackerHp: (() => {      // Restlebenspunkte je Ueberlebendem (fuer ein Folgegefecht, siehe hpCarry)
+        attackerHp: attackerParts ? attackerParts[0].hp : (() => {      // Restlebenspunkte je Ueberlebendem (fuer ein Folgegefecht, siehe hpCarry)
             const out = {};
             for (const g of att.groups) out[(g.kind === 'war' ? 'w' : 'c') + g.idx] = g.list.concat(g.bay).map(s => Math.round(s.hp * 1000) / 1000);
             return out;
         })(),
-        attacker: survivors(attSpec, att),
+        attacker: attackerParts ? { warships: attackerParts[0].warships, ships: attackerParts[0].ships } : survivors(attSpec, att),
+        attackerParts,
         defender: defenderParts ? { warships: defenderParts[0].warships, ships: defenderParts[0].ships } : survivors(defSpec, def),
         defenderParts,
         attackerBonusPercent: v2Round1(attMix * 100),
@@ -14225,7 +14394,7 @@ app.get('/combat/features', async (req, res) => {
     const who = await marketIdentity(req);
     if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
     try {
-        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled(), wreck: wreckEnabled(), plunder: plunderEnabled() });
+        res.json({ success: true, rules: getCombatRulesMode(), repair: repairWorkshopEnabled(), loot: lootRulesEnabled(), debris: debrisEnabled(), siege: siegeEnabled(), wreck: wreckEnabled(), plunder: plunderEnabled(), joint: jointEnabled() });
     } catch (e) { console.error('[Kampf] features:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
 
@@ -16681,7 +16850,7 @@ const SUPPORT_LOG_MISSIONS = ['Verlegen', 'Transport', 'Verladen', 'Angriff', 'K
 const SUPPORT_LOG_PROBLEMS = { doppelt: 'DOPPELT VERARBEITET', verschollen: 'NICHT GELANDET', ohne_start: 'GELANDET OHNE START', nach_ende: 'GESTARTET NACH ENDE DES VORGÄNGERS' };
 const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
     rueckflug: 'Rückflug gestartet', zurueckgerufen: 'zurückgerufen', verlegt: 'verlegt, gelandet', verladen: 'verladen, gelandet', entladen: 'entladen', geliefert: 'geliefert', kampf: 'Kampf',
-    keine_rueckkehr: 'keine Rückkehr', stationierung_abgewiesen: 'Stationierung abgewiesen', kolonisierung_abgewiesen: 'Kolonisierung abgewiesen', nicht_verfuegbar: 'Mission nicht verfügbar' };
+    verband_heimgeschickt: 'aus dem Angriffsverband heimgeschickt', keine_rueckkehr: 'keine Rückkehr', stationierung_abgewiesen: 'Stationierung abgewiesen', kolonisierung_abgewiesen: 'Kolonisierung abgewiesen', nicht_verfuegbar: 'Mission nicht verfügbar' };
 function fleetJournalSupportTime(d) {
     return new Date(d).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }).replace(',', '');
 }
@@ -16973,6 +17142,7 @@ app.post('/fleets/recall', async (req, res) => {
         if (!claimed) return res.status(409).json({ success: false, error: 'Die Flotte wird gerade verarbeitet.' });         // LOCALIZE
         commander.activeFleets = commander.activeFleets.filter(f => !(f && f.fleetId === fleetId)).concat([r.home]);
         await stationedSaveCommanderData(caller.playFabId, commander);
+        await jointAfterRecall(fleetId, now);   // NEU 23.12.2026 (§76): Helfer verlaesst den Verband; Anfuehrer loest ihn auf
         await colonizeWatchDone(fleetId);   // NEU 08.12.2026 (§32b): zurueckgerufene Kolonisationsflotte blockiert niemanden mehr
         await fleetJournalAdd(commander.commanderId, fleet, 'aktion', 'zurueckgerufen', null, {});   // NEU 08.12.2026 (§73)
         await fleetJournalStart(commander, r.home, fleetId, 'rueckflug');   // 22.12.2026: war 'heimflug' ("Heimflug von der Stationierung") - falscher Name fuer einen zurueckgerufenen Angriff
@@ -17008,12 +17178,13 @@ function stationedTagFor(name, used) {
 }
 
 // Rueckgabe null, wenn dort niemand stationiert ist. Sonst { foreign: [part], allied: [part] }; part = { row, fleet, ownerPfid, ownerCommander, tag, before:{w,s}, after, participant }
-async function stationedPrepareCombat(destCoord, hostCommanderId) {
+// known (NEU 23.12.2026): Map PlayFabId -> schon geladener Commander (Angreifer/Helfer). Steht einer von ihnen selbst als Gast am Ziel, teilen sich beide Rollen EINE Datenkopie.
+async function stationedPrepareCombat(destCoord, hostCommanderId, known) {
     const r = await pool.query('SELECT * FROM stationed_fleets WHERE host_coord = $1 ORDER BY stationed_at', [destCoord]);
     if (r.rows.length === 0) return null;
     const used = new Set(['·']);
-    const ctx = { foreign: [], allied: [] };
-    const ownerCache = new Map();      // NEU 22.12.2026: mehrere Flotten desselben Spielers teilen EINE Kopie der Spielerdaten (sonst ueberschreibt jede Kopie beim Speichern die vorige: Mails und Heimflug-Flotten gingen verloren)
+    const ctx = { foreign: [], allied: [], known: known || new Map() };
+    const ownerCache = new Map(ctx.known);      // NEU 22.12.2026: mehrere Flotten desselben Spielers teilen EINE Kopie der Spielerdaten (sonst ueberschreibt jede Kopie beim Speichern die vorige: Mails und Heimflug-Flotten gingen verloren)
     for (const row of r.rows) {
         const fleet = typeof row.fleet === 'string' ? JSON.parse(row.fleet) : row.fleet;
         let ownerCommander = null;
@@ -17122,7 +17293,7 @@ async function stationedFinalize(ctx, report, now, log, expelHome) {
                 const last = entry.homes.reduce((a, h) => (new Date(h.home.arrivalUtc) > new Date(a.home.arrivalUtc) ? h : a), entry.homes[0]);
                 await sendMail(entry.owner, 'Flotte vertrieben', `${entry.homes.length} deiner stationierten Flotten wurden von ${entry.homes[0].hostCoord} vertrieben. Sie fliegen nach Hause (letzte Ankunft ${formatTimestamp(new Date(last.home.arrivalUtc))}).`, 1);   // LOCALIZE
             }
-            await stationedSaveCommanderData(ownerPfid, entry.owner);
+            if (!(ctx.known && ctx.known.has(ownerPfid))) await stationedSaveCommanderData(ownerPfid, entry.owner);   // Angreifer/Helfer speichert der Aufrufer (eine Datenkopie)
         } catch (e) { console.error('[Stationieren] Mail/Speichern fehlgeschlagen:', ownerPfid, e.message); }
     }
 }
@@ -17133,6 +17304,364 @@ function stationedRecyclingText(report) {
     (report.recycling || []).forEach((n, i) => { if (n > 0) parts.push(`${n} ${STATIONED_RESOURCE_NAMES[i] || 'Ress0' + (i + 1)}`); });
     return parts.length > 0 ? 'Nach dem Kampf konnten folgende Ressourcen sichergestellt werden: ' + parts.join(', ') + '.' : '';   // LOCALIZE
 }
+
+// #####################################################################
+// §76  ANGRIFFSVERBAND: GEMEINSAM ANGREIFEN (NEU 23.12.2026, Altan; Bauplan im Vault "Gemeinsamer Angriff - Bauplan (22.12.2026)")
+//      Schalter JOINT_ATTACK=on (Standard aus) und COMBAT_ENGINE=v2.
+//      Ablauf: Der Anfuehrer startet einen normalen Angriff; seine FLUGNUMMER (fleetId) ist die Nummer des Verbands. Wer sie kennt (oder den "offenen Angriff"
+//      eines Freundes/Allianzmitglieds/Verbuendeten im Lagezentrum sieht), schickt eine eigene Flotte mit, die gedrosselt in DERSELBEN Sekunde ankommt.
+//      Regeln: eine Seite, ein Kampf, ein Bericht, je Spieler eine Mail; Taktik + Beute = Anfuehrer; Helfer fliegen sofort heim und bekommen die Wrackteile ihrer
+//      eigenen Verluste; Kampfpunkte/Erfolge anteilig; hoechstens 10 Flotten; Zurueckrufen jederzeit im Flug; ruft der Anfuehrer zurueck, kehren alle um.
+//      Technik: attack_groups (ein Verband) + attack_group_members (je Flotte eine Zeile). Die ERSTE angekommene Flotte (Tick oder /processFleet, egal von wem) rechnet
+//      den Kampf fuer alle (Sperre 'V-<Flugnummer>'). Das Ergebnis je Flotte (outcome: Rueckflug + Mails) steht in der Datenbank, BEVOR die Spielerdaten geschrieben
+//      werden - scheitert ein Speichern, holt die naechste Verarbeitung dieser Flotte es nach (jointReplay) statt ein zweites Mal zu kaempfen.
+// #####################################################################
+const JOINT_MAX_FLEETS = 10;
+const JOINT_ARRIVAL_TOLERANCE_MS = 1500;   // alle kommen in derselben Sekunde an (Rundung der Uhrzeit)
+const JOINT_WAIT_MAX_MIN = 30;             // so lange wird bei unlesbaren Spielerdaten auf den naechsten Versuch gewartet
+function jointEnabled() { return getCombatEngineMode() === 'v2' && String(process.env.JOINT_ATTACK || 'off').toLowerCase() === 'on'; }
+function jointCleanId(v) { const s = String(v === undefined || v === null ? '' : v).trim(); return /^[A-Za-z0-9._-]{3,80}$/.test(s) ? s : ''; }
+const jointVec = (a, n) => Array.from({ length: n }, (_, i) => Math.max(0, Math.floor(Number((a || [])[i]) || 0)));
+const jointJson = v => typeof v === 'string' ? JSON.parse(v) : v;
+
+async function jointGroup(flightId) { return (await pool.query('SELECT * FROM attack_groups WHERE flight_id = $1', [flightId])).rows[0] || null; }
+async function jointRowOf(fleetId) { return (await pool.query('SELECT * FROM attack_group_members WHERE fleet_id = $1', [String(fleetId)])).rows[0] || null; }
+async function jointRows(flightIds) {
+    if (flightIds.length === 0) return [];
+    return (await pool.query("SELECT * FROM attack_group_members WHERE flight_id = ANY($1::text[]) AND state = 'joined' ORDER BY joined_at, fleet_id", [flightIds])).rows;
+}
+async function jointTarget(coord) {   // Besitzer des Ziels (Register)
+    const r = (await pool.query('SELECT owner_commander_id, kind, owner_name, planet_name FROM planet_registry WHERE coord = $1', [coord])).rows[0];
+    return { ownerId: r ? Number(r.owner_commander_id) || 0 : 0, ownerName: r ? r.owner_name || '' : '', planetName: r ? r.planet_name || '' : '', human: !!r && r.kind === 'player' && Number(r.owner_commander_id) >= 1000000 };
+}
+async function jointLoad(playFabId) {
+    const res = await playfabServer('/Server/GetUserData', { PlayFabId: playFabId, Keys: ['commander_data'] });
+    const raw = res && res.Data && res.Data.commander_data ? res.Data.commander_data.Value : null;
+    return raw ? { pfid: playFabId, raw, commander: JSON.parse(raw), caller: false } : null;
+}
+// Direkt vor dem Schreiben frisch lesen und zusammenfuehren (der Spieler kann waehrenddessen selbst gespeichert haben)
+async function jointSave(acc) {
+    let toWrite = acc.commander;
+    const fresh = await jointLoad(acc.pfid);
+    if (fresh) toWrite = mergeCommanderForTickWrite(acc.raw, acc.commander, fresh.raw).commander;
+    await stationedSaveCommanderData(acc.pfid, toWrite);
+}
+const jointFleetIn = (commander, fleetId) => (commander && commander.activeFleets || []).find(f => f && f.fleetId === fleetId) || null;
+
+// Darf diese Flotte (noch) mit? null = ja, sonst Klartext. arriving = Pruefung beim Kampf (Ankunft liegt dann in der Vergangenheit)
+async function jointFleetProblem(group, commanderId, fleet, commander, target, now, arriving) {
+    if (!fleet) return 'Deine Flotte ist nicht (mehr) unterwegs.';                                                                        // LOCALIZE
+    if (fleet.isReturnFlight || classifyFleetMission(fleet.mission) !== 'combat') return 'Nur Flotten mit der Mission Angriff können sich anschließen.';   // LOCALIZE
+    if (String(fleet.destinationCoord) !== String(group.target_coord)) return 'Deine Flotte hat ein anderes Ziel als der Verband.';       // LOCALIZE
+    const diff = Date.parse(fleet.arrivalUtc) - new Date(group.arrival_utc).getTime();
+    if (!Number.isFinite(diff) || Math.abs(diff) > JOINT_ARRIVAL_TOLERANCE_MS) return 'Deine Flotte kommt nicht zur selben Zeit an wie der Verband.';   // LOCALIZE
+    if (!arriving && Date.parse(fleet.arrivalUtc) <= now.getTime()) return 'Der Verband ist schon angekommen.';                          // LOCALIZE
+    if (target.ownerId === Number(commanderId)) return 'Das Ziel ist dein eigener Planet.';                                               // LOCALIZE
+    if (target.human && await combatBlockedByAlliance(commanderId, target.ownerId)) return 'Das Ziel gehört einem Mitglied deiner Allianz.';   // LOCALIZE
+    const launch = fleetLaunchProblem(fleet, commander);
+    return launch ? launch.text : null;
+}
+
+// Zeile anlegen. Die Hoechstzahl prueft die Datenbank in derselben Abfrage.
+async function jointInsertMember(group, fleet, commanderId, playFabId, name, role) {
+    const r = await pool.query(
+        `INSERT INTO attack_group_members (flight_id, fleet_id, commander_id, playfab_id, commander_name, role, ships)
+         SELECT $1::text, $2::text, $3::int, $4::text, $5::text, $6::text, $7::jsonb WHERE (SELECT COUNT(*) FROM attack_group_members WHERE flight_id = $1::text AND state = 'joined') < $8::int
+         ON CONFLICT (fleet_id) DO NOTHING RETURNING fleet_id`,
+        [group.flight_id, fleet.fleetId, Number(commanderId), playFabId, String(name || '').slice(0, 60), role, JSON.stringify({ w: jointVec(fleet.warships, 10), s: jointVec(fleet.ships, 6) }), JOINT_MAX_FLEETS]);
+    return r.rows.length > 0;
+}
+
+// ---- Ankunft (Tick und /processFleet). null = kein Verband (normaler Einzelangriff); { defer } = spaeter noch einmal; sonst
+//      { returnFleet, consumed: [weitere eigene Flotten, die mit erledigt sind], extra: [deren Rueckfluege] } ----
+async function jointArrive(playFabId, commander, fleet, now, log) {
+    if (!jointEnabled()) return null;
+    let mutex = '';
+    const wait = async why => { if (mutex) await releaseFleetClaim(mutex); if (log) log.push(`Verband wartet (${fleet.fleetId}): ${why}`); return { defer: true }; };
+    let row = await jointRowOf(fleet.fleetId);
+    const flightId = row ? row.flight_id : jointCleanId(fleet.jointId);
+    if (!flightId || (!row && flightId === fleet.fleetId)) return null;      // Anfuehrer ohne angemeldeten Verband = Einzelangriff
+    let group = await jointGroup(flightId);
+    if (group && group.status === 'open' && !(row && row.outcome)) {
+        mutex = 'V-' + flightId;
+        if (!(await claimFleetForProcessing(mutex))) { mutex = ''; return await wait('wird gerade gerechnet'); }
+        row = await jointRowOf(fleet.fleetId); group = await jointGroup(flightId);     // inzwischen von jemand anderem erledigt?
+    }
+    if (row && row.outcome) { if (mutex) await releaseFleetClaim(mutex); return jointReplay(row, commander, fleet); }
+    if (!group || group.status !== 'open' || (row && row.state !== 'joined')) {
+        if (mutex) await releaseFleetClaim(mutex);
+        if (flightId === fleet.fleetId) return null;
+        return { returnFleet: await jointHomeFull(commander, fleet, now, group && group.status === 'done' ? 'Der Kampf war schon vorbei.' : 'Den Angriffsverband gibt es nicht mehr.'), consumed: [], extra: [] };   // LOCALIZE
+    }
+    const target = await jointTarget(group.target_coord);
+    if (!row) {   // Anmeldung hat den Server nicht erreicht (Verbindung weg): jetzt nachholen, wenn alles passt - nie allein gegen das Ziel schicken
+        const problem = await jointFleetProblem(group, commander.commanderId, fleet, commander, target, now, true)
+            || (await jointInsertMember(group, fleet, commander.commanderId, playFabId, commander.visibleName, Number(commander.commanderId) === Number(group.leader_commander_id) ? 'leader' : 'helper') ? null : 'Der Verband ist voll.');   // LOCALIZE
+        if (problem) { await releaseFleetClaim(mutex); return { returnFleet: await jointHomeFull(commander, fleet, now, problem), consumed: [], extra: [] }; }
+    }
+
+    // ---- alle Teilnehmer laden (je Spieler EINE Datenkopie) ----
+    const late = now.getTime() - new Date(group.arrival_utc).getTime() > JOINT_WAIT_MAX_MIN * 60000;
+    const accounts = new Map([[playFabId, { pfid: playFabId, raw: null, commander, caller: true }]]);
+    const load = async pfid => {
+        if (!accounts.has(pfid)) { try { const a = await jointLoad(pfid); if (a) accounts.set(pfid, a); } catch (e) { console.error('[Verband §76] Laden:', e.message); } }
+        return accounts.get(pfid) || null;
+    };
+    const rows = await jointRows([flightId]);
+    const leaderAcc = await load(group.leader_playfab_id);
+    if (!leaderAcc && !late) return await wait('Anfuehrer nicht lesbar');
+    const leaderFleet = leaderAcc ? jointFleetIn(leaderAcc.commander, flightId) : null;
+    if (leaderFleet && Date.parse(leaderFleet.arrivalUtc) > now.getTime()) return await wait('Anfuehrer noch nicht da');
+    for (const r of rows) if (!(await load(r.playfab_id)) && !late) return await wait('Teilnehmer nicht lesbar');
+    for (const a of accounts.values()) a.mailsBefore = new Set((a.commander.inbox || []).map(m => m && m.mailId));
+
+    const used = new Set(['·']);
+    const members = [], results = [];
+    for (const r of rows) {
+        if (r.fleet_id === flightId) continue;
+        const acc = accounts.get(r.playfab_id);
+        const f = acc ? jointFleetIn(acc.commander, r.fleet_id) : null;
+        if (!f) { await pool.query("UPDATE attack_group_members SET state = 'withdrawn' WHERE fleet_id = $1", [r.fleet_id]); continue; }
+        const problem = leaderFleet ? await jointFleetProblem(group, r.commander_id, f, acc.commander, target, now, true) : 'Der Anführer ist nicht am Ziel angekommen.';   // LOCALIZE
+        if (problem) { results.push({ row: r, acc, fleet: f, state: 'rejected', returnFleet: await jointHomeFull(acc.commander, f, now, problem) }); continue; }
+        members.push({ row: r, acc, fleet: f, commander: acc.commander, pfid: acc.pfid, own: Number(r.commander_id) === Number(group.leader_commander_id), tag: stationedTagFor(acc.commander.visibleName, used),
+            before: { w: jointVec(f.warships, 10), s: jointVec(f.ships, 6) }, after: null, returnFleet: null });
+    }
+
+    // ---- der Kampf ----
+    let joint = null;
+    if (leaderFleet) {
+        if (members.length > 0) joint = { code: flightId, members, known: new Map([...accounts.values()].map(a => [a.pfid, a.commander])), fought: false, report: null, npc: null };
+        const back = await resolveCombat(leaderAcc.pfid, leaderAcc.commander, leaderFleet, now, log, joint);   // wirft bei Fehlern: Sperre bleibt 5 Minuten, dann neuer Versuch
+        results.push({ row: rows.find(r => r.fleet_id === flightId), acc: leaderAcc, fleet: leaderFleet, state: 'fought', returnFleet: back || null });
+        for (const m of members) {
+            if (!joint.fought) m.returnFleet = await jointHomeFull(m.commander, m.fleet, now, 'Der Angriff konnte nicht stattfinden.', m.own);   // LOCALIZE
+            results.push({ row: m.row, acc: m.acc, fleet: m.fleet, state: joint.fought ? 'fought' : 'rejected', returnFleet: m.returnFleet, kills: joint.npc ? joint.npc.kills.get(Number(m.row.commander_id)) || 0 : 0 });
+        }
+    }
+
+    // ---- 1. Ergebnis sichern  2. Spielerdaten schreiben ----
+    const mailsDone = new Set(), killsDone = new Set();
+    for (const x of results) {
+        if (!x.row) continue;
+        const mails = mailsDone.has(x.acc.pfid) ? [] : (x.acc.commander.inbox || []).filter(m => m && !x.acc.mailsBefore.has(m.mailId));
+        mailsDone.add(x.acc.pfid);
+        const kills = killsDone.has(x.acc.pfid) ? 0 : x.kills || 0; killsDone.add(x.acc.pfid);
+        await pool.query('UPDATE attack_group_members SET state = $2, outcome = $3::jsonb, npc_kills = $4 WHERE fleet_id = $1', [x.fleet.fleetId, x.state, JSON.stringify({ returnFleet: x.returnFleet, mails }), kills]);
+    }
+    const report = joint && joint.report;
+    await pool.query('UPDATE attack_groups SET status = $2, report_id = $3, won = $4, npc_sector = $5 WHERE flight_id = $1',
+        [flightId, leaderFleet ? 'done' : 'dissolved', report ? report.reportId : null, report ? !!report.attackerWins : null, joint && joint.npc ? joint.npc.sector : null]);
+    await releaseFleetClaim(mutex);
+    if (log) log.push(`Verband ${flightId}: ${results.length} Flotten, ${leaderFleet ? 'gekaempft' : 'aufgeloest'}`);
+
+    const out = { returnFleet: null, consumed: [], extra: [] };
+    for (const acc of accounts.values()) {
+        const mine = results.filter(x => x.acc === acc);
+        for (const x of mine) if (x.fleet.fleetId !== fleet.fleetId) await jointJournal(acc.commander, x);
+        if (acc.caller) {
+            for (const x of mine) {
+                if (x.fleet.fleetId === fleet.fleetId) { out.returnFleet = x.returnFleet; continue; }
+                out.consumed.push(x.fleet.fleetId); if (x.returnFleet) out.extra.push(x.returnFleet);
+            }
+            continue;
+        }
+        if (mine.length === 0) continue;
+        const gone = new Set(mine.map(x => x.fleet.fleetId));
+        acc.commander.activeFleets = (acc.commander.activeFleets || []).filter(f => !(f && gone.has(f.fleetId))).concat(mine.map(x => x.returnFleet).filter(Boolean));
+        try { await jointSave(acc); } catch (e) { console.error('[Verband §76] Speichern', acc.pfid, '- wird bei der naechsten Verarbeitung nachgeholt:', e.message); }
+    }
+    return out;
+}
+async function jointJournal(commander, x) {
+    if (x.state === 'fought') return fleetJournalArrival(commander, x.fleet, 'combat', x.returnFleet || null);
+    await fleetJournalAdd(commander.commanderId, x.fleet, 'aktion', 'verband_heimgeschickt', null, {});
+    if (x.returnFleet) await fleetJournalStart(commander, x.returnFleet, x.fleet.fleetId, 'rueckflug');
+}
+// Ergebnis steht schon fest, nur die Spielerdaten waren (noch) nicht geschrieben: uebernehmen, nie noch einmal kaempfen
+async function jointReplay(row, commander, fleet) {
+    const o = jointJson(row.outcome) || {};
+    let back = o.returnFleet || null;
+    if (back) {
+        const landed = (await pool.query("SELECT 1 FROM fleet_journal WHERE fleet_id = $1 AND kind IN ('landung', 'ende')", [back.fleetId])).rows.length > 0;
+        if (landed || jointFleetIn(commander, back.fleetId)) back = null;     // Rueckflug laeuft schon oder ist gelandet
+    }
+    const have = new Set((commander.inbox || []).map(m => m && m.mailId));
+    if (back) for (const m of o.mails || []) if (m && !have.has(m.mailId)) pushInbox(commander, m);
+    return { returnFleet: back, consumed: [], extra: [] };
+}
+// Vollzaehlig nach Hause, ohne Kampf
+async function jointHomeFull(commander, fleet, now, reason, silent) {
+    if (!silent) await sendMail(commander, 'Angriffsverband: Flotte kehrt um', `Deine Flotte ${fleet.fleetId} hat bei ${fleet.destinationCoord} nicht gekämpft: ${reason} Sie fliegt vollzählig zurück nach ${fleet.originCoord}.`, 1);   // LOCALIZE
+    return buildReturnFleet(fleet, now, jointVec(fleet.warships, 10), fleet.ressources || [0, 0, 0, 0, 0]);
+}
+
+// ---- Heimschicken im Flug (Anfuehrer schickt einen Helfer heim / Verband aufgeloest) ----
+async function jointSendHome(row, now, subject, body) {
+    const acc = await jointLoad(row.playfab_id);
+    const fleet = acc ? jointFleetIn(acc.commander, row.fleet_id) : null;
+    if (!fleet) { await pool.query("UPDATE attack_group_members SET state = 'withdrawn' WHERE fleet_id = $1", [row.fleet_id]); return true; }
+    const r = fleetRecallBuild(acc.commander, fleet, now);
+    if (r.error) return false;      // schon angekommen: die Ankunft selbst entscheidet (jointArrive)
+    acc.commander.activeFleets = acc.commander.activeFleets.filter(f => !(f && f.fleetId === row.fleet_id)).concat([r.home]);
+    const before = new Set((acc.commander.inbox || []).map(m => m && m.mailId));
+    await sendMail(acc.commander, subject, `${body} Deine Flotte ${row.fleet_id} fliegt zurück nach ${r.home.destinationCoord} (Ankunft ${formatTimestamp(new Date(r.home.arrivalUtc))}).`, 1);   // LOCALIZE
+    await pool.query("UPDATE attack_group_members SET state = 'released', outcome = $2::jsonb WHERE fleet_id = $1", [row.fleet_id, JSON.stringify({ returnFleet: r.home, mails: acc.commander.inbox.filter(m => m && !before.has(m.mailId)) })]);
+    await jointSave(acc);
+    await fleetJournalAdd(acc.commander.commanderId, fleet, 'aktion', 'verband_heimgeschickt', null, {});
+    await fleetJournalStart(acc.commander, r.home, row.fleet_id, 'rueckflug');
+    return true;
+}
+// Nach dem Zurueckrufen (/fleets/recall): Helfer verlaesst den Verband; ruft der Anfuehrer zurueck, kehren alle um
+async function jointAfterRecall(fleetId, now) {
+    if (!jointEnabled()) return;
+    try {
+        const row = await jointRowOf(fleetId);
+        if (!row) return;
+        await pool.query("UPDATE attack_group_members SET state = 'withdrawn' WHERE fleet_id = $1 AND state = 'joined'", [fleetId]);
+        if (row.flight_id !== fleetId) return;
+        const g = (await pool.query("UPDATE attack_groups SET status = 'dissolved' WHERE flight_id = $1 AND status = 'open' RETURNING *", [fleetId])).rows[0];
+        if (!g) return;
+        for (const m of await jointRows([fleetId])) {
+            try { await jointSendHome(m, now, 'Angriffsverband aufgelöst', `${g.leader_name} (#${g.leader_commander_id}) hat den Angriff auf ${g.target_coord} abgebrochen.`); }   // LOCALIZE
+            catch (e) { console.error('[Verband §76] Heimschicken', m.fleet_id, e.message); }   // dann kehrt sie bei der Ankunft um
+        }
+    } catch (e) { console.error('[Verband §76] nach Rueckruf:', e.message); }
+}
+async function jointSweep() {   // Tick-Ende: vergessene Verbaende schliessen
+    try { await pool.query("UPDATE attack_groups SET status = 'dissolved' WHERE status = 'open' AND arrival_utc < now() - interval '1 day'"); } catch (e) { console.error('[Verband §76] Aufraeumen:', e.message); }
+}
+
+// ---- Ansicht fuer den Client. Genaue Schiffszahlen je Typ sehen nur Teilnehmer; wer nur die Flugnummer hat, sieht Gesamtzahlen. ----
+async function jointView(group, rows, viewerId, target) {
+    const mine = rows.some(r => Number(r.commander_id) === Number(viewerId));
+    const t = target || await jointTarget(group.target_coord);
+    const fleets = rows.map(r => {
+        const s = jointJson(r.ships) || {}, w = jointVec(s.w, 10), c = jointVec(s.s, 6);
+        return { fleetId: r.fleet_id, commanderId: Number(r.commander_id), name: r.commander_name || '', leaderFleet: r.fleet_id === group.flight_id, helper: Number(r.commander_id) !== Number(group.leader_commander_id),
+            mine: Number(r.commander_id) === Number(viewerId), ships: sumArray(w) + sumArray(c), warships: mine ? w : [], civil: mine ? c : [] };
+    }).sort((a, b) => Number(b.leaderFleet) - Number(a.leaderFleet));
+    let reason = '';
+    if (group.status !== 'open' || new Date(group.arrival_utc) <= new Date()) reason = 'Dieser Angriff ist schon vorbei.';                      // LOCALIZE
+    else if (rows.length >= JOINT_MAX_FLEETS) reason = `Der Verband ist voll (${JOINT_MAX_FLEETS} Flotten).`;                                 // LOCALIZE
+    else if (t.human && await combatBlockedByAlliance(viewerId, t.ownerId)) reason = 'Das Ziel gehört einem Mitglied deiner Allianz.';         // LOCALIZE
+    return { flightId: group.flight_id, targetCoord: group.target_coord, targetName: t.planetName, targetOwner: t.ownerName, targetOwnerId: t.ownerId, arrivalUtc: new Date(group.arrival_utc).toISOString(),
+        open: group.visibility === 'open', status: group.status, leaderId: Number(group.leader_commander_id), leaderName: group.leader_name || '', iAmLeader: Number(group.leader_commander_id) === Number(viewerId), iAmIn: mine,
+        maxFleets: JOINT_MAX_FLEETS, totalShips: fleets.reduce((a, f) => a + f.ships, 0), fleets, canJoin: !reason, reason };
+}
+async function jointReply(res, flightId, viewerId) {
+    const g = await jointGroup(flightId);
+    if (!g) return res.status(404).json({ success: false, error: 'Zu dieser Flugnummer gibt es keinen Angriffsverband.' });   // LOCALIZE
+    res.json({ success: true, group: await jointView(g, await jointRows([flightId]), viewerId) });
+}
+async function jointCaller(req, res) {
+    if (!jointEnabled()) { res.status(409).json({ success: false, error: 'Gemeinsame Angriffe sind noch nicht freigeschaltet.' }); return null; }   // LOCALIZE
+    const commanderId = parseInt(req.body && req.body.commanderId, 10);
+    if (!commanderId) { res.status(400).json({ success: false, error: 'Ungültige Angaben.' }); return null; }
+    return await requireCaller(req, res, { commanderId });
+}
+// Eigene Flotte aus den gespeicherten Daten; der Client speichert kurz vorher - PlayFab liefert manchmal noch den alten Stand, deshalb ein zweiter Blick
+async function jointOwnFleet(playFabId, fleetId) {
+    for (let i = 0; i < 3; i++) {
+        const acc = await jointLoad(playFabId);
+        const fleet = acc ? jointFleetIn(acc.commander, fleetId) : null;
+        if (fleet) return { commander: acc.commander, fleet };
+        if (i < 2) await new Promise(r => setTimeout(r, 700));
+    }
+    return null;
+}
+function jointFail(res, where, e) { console.error('[Verband §76] ' + where + ':', e.message); if (!res.headersSent) res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
+
+// Verband eroeffnen: { commanderId, fleetId, open }
+app.post('/verband/open', async (req, res) => {
+    try {
+        const caller = await jointCaller(req, res); if (!caller) return;
+        const fleetId = jointCleanId(req.body.fleetId);
+        const own = fleetId ? await jointOwnFleet(caller.playFabId, fleetId) : null;
+        if (!own) return res.status(404).json({ success: false, error: 'Diese Flotte ist nicht unterwegs.' });   // LOCALIZE
+        const f = own.fleet, now = new Date(), visibility = req.body.open ? 'open' : 'code';
+        const old = await jointRowOf(fleetId);
+        if (old && old.flight_id !== fleetId) return res.status(409).json({ success: false, error: 'Diese Flotte gehört schon zu einem anderen Verband.' });   // LOCALIZE
+        const draft = { flight_id: fleetId, target_coord: f.destinationCoord, arrival_utc: f.arrivalUtc, leader_commander_id: caller.commanderId };
+        const problem = await jointFleetProblem(draft, caller.commanderId, f, own.commander, await jointTarget(f.destinationCoord), now, false);
+        if (problem) return res.status(409).json({ success: false, error: problem });
+        const g = await pool.query(
+            `INSERT INTO attack_groups (flight_id, leader_commander_id, leader_playfab_id, leader_name, target_coord, arrival_utc, visibility) VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (flight_id) DO UPDATE SET visibility = EXCLUDED.visibility WHERE attack_groups.leader_commander_id = $2 AND attack_groups.status = 'open' RETURNING *`,
+            [fleetId, caller.commanderId, caller.playFabId, String(own.commander.visibleName || '').slice(0, 60), f.destinationCoord, new Date(f.arrivalUtc).toISOString(), visibility]);
+        if (g.rows.length === 0) return res.status(409).json({ success: false, error: 'Dieser Angriff ist schon vorbei.' });   // LOCALIZE
+        await jointInsertMember(g.rows[0], f, caller.commanderId, caller.playFabId, own.commander.visibleName, 'leader');
+        await jointReply(res, fleetId, caller.commanderId);
+    } catch (e) { jointFail(res, 'open', e); }
+});
+// Beitreten: { commanderId, fleetId, flightId } - auch der Anfuehrer mit weiteren eigenen Flotten
+app.post('/verband/join', async (req, res) => {
+    try {
+        const caller = await jointCaller(req, res); if (!caller) return;
+        const fleetId = jointCleanId(req.body.fleetId), flightId = jointCleanId(req.body.flightId);
+        const g = flightId ? await jointGroup(flightId) : null;
+        if (!g) return res.status(404).json({ success: false, error: 'Zu dieser Flugnummer gibt es keinen Angriffsverband.' });   // LOCALIZE
+        if (g.status !== 'open') return res.status(409).json({ success: false, error: 'Dieser Angriff ist schon vorbei.' });   // LOCALIZE
+        const old = fleetId ? await jointRowOf(fleetId) : null;
+        if (old && old.flight_id === flightId && old.state === 'joined' && Number(old.commander_id) === caller.commanderId) return await jointReply(res, flightId, caller.commanderId);
+        if (old) return res.status(409).json({ success: false, error: 'Diese Flotte gehört schon zu einem anderen Verband.' });   // LOCALIZE
+        const own = fleetId ? await jointOwnFleet(caller.playFabId, fleetId) : null;
+        const problem = await jointFleetProblem(g, caller.commanderId, own && own.fleet, own && own.commander, await jointTarget(g.target_coord), new Date(), false);
+        if (problem) return res.status(409).json({ success: false, error: problem });
+        const role = Number(g.leader_commander_id) === caller.commanderId ? 'leader' : 'helper';
+        if (!(await jointInsertMember(g, own.fleet, caller.commanderId, caller.playFabId, own.commander.visibleName, role)))
+            return res.status(409).json({ success: false, error: `Der Verband ist voll (${JOINT_MAX_FLEETS} Flotten).` });   // LOCALIZE
+        await jointReply(res, flightId, caller.commanderId);
+    } catch (e) { jointFail(res, 'join', e); }
+});
+// Anfuehrer schickt eine Helfer-Flotte heim: { commanderId, flightId, fleetId }
+app.post('/verband/kick', async (req, res) => {
+    try {
+        const caller = await jointCaller(req, res); if (!caller) return;
+        const flightId = jointCleanId(req.body.flightId), fleetId = jointCleanId(req.body.fleetId);
+        const g = flightId ? await jointGroup(flightId) : null, row = fleetId ? await jointRowOf(fleetId) : null;
+        if (!g || Number(g.leader_commander_id) !== caller.commanderId) return res.status(403).json({ success: false, error: 'Nur der Anführer kann Flotten heimschicken.' });   // LOCALIZE
+        if (!row || row.flight_id !== flightId || row.state !== 'joined' || fleetId === flightId) return res.status(404).json({ success: false, error: 'Diese Flotte ist nicht (mehr) im Verband.' });   // LOCALIZE
+        if (g.status !== 'open' || !(await jointSendHome(row, new Date(), 'Aus dem Angriffsverband entlassen', `${g.leader_name} (#${g.leader_commander_id}) greift ${g.target_coord} ohne diese Flotte an.`)))   // LOCALIZE
+            return res.status(409).json({ success: false, error: 'Der Verband ist schon angekommen.' });   // LOCALIZE
+        await jointReply(res, flightId, caller.commanderId);
+    } catch (e) { jointFail(res, 'kick', e); }
+});
+// Zu einer Flugnummer nachsehen (zum Mitmachen). Der Besitzer des Ziels erfaehrt hier nichts.
+app.get('/verband/info', async (req, res) => {
+    try {
+        const who = await marketIdentity(req);
+        if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+        const flightId = jointCleanId(req.query.flightId);
+        const g = jointEnabled() && flightId ? await jointGroup(flightId) : null;
+        const target = g ? await jointTarget(g.target_coord) : null;
+        if (!g || (target.ownerId === who.commanderId && Number(g.leader_commander_id) !== who.commanderId)) return res.status(404).json({ success: false, error: 'Zu dieser Flugnummer gibt es keinen Angriffsverband.' });   // LOCALIZE
+        res.json({ success: true, group: await jointView(g, await jointRows([flightId]), who.commanderId, target) });
+    } catch (e) { jointFail(res, 'info', e); }
+});
+// Lagezentrum: meine Verbaende + offene Angriffe von Freunden, Allianz und verbuendeten Allianzen
+app.get('/verband/list', async (req, res) => {
+    try {
+        const who = await marketIdentity(req);
+        if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+        if (!jointEnabled()) return res.json({ success: true, enabled: false, mine: [], open: [] });
+        const me = who.commanderId;
+        const mine = (await pool.query("SELECT * FROM attack_groups WHERE status = 'open' AND flight_id IN (SELECT flight_id FROM attack_group_members WHERE commander_id = $1 AND state = 'joined') ORDER BY arrival_utc LIMIT 30", [me])).rows;
+        const others = (await pool.query("SELECT * FROM attack_groups WHERE status = 'open' AND visibility = 'open' AND arrival_utc > now() AND leader_commander_id <> $1 ORDER BY arrival_utc LIMIT 60", [me])).rows.filter(g => !mine.some(m => m.flight_id === g.flight_id));
+        const rel = others.length ? await dmRelations(me, [...new Set(others.map(g => Number(g.leader_commander_id)))]) : new Map();
+        const seen = others.filter(g => ['friend', 'member', 'ally'].includes((rel.get(Number(g.leader_commander_id)) || {}).rel));
+        const rows = await jointRows(mine.concat(seen).map(g => g.flight_id));
+        const view = async g => jointView(g, rows.filter(r => r.flight_id === g.flight_id), me);
+        const open = [];
+        for (const g of seen) {
+            const t = await jointTarget(g.target_coord);
+            if (t.ownerId === me || (t.human && await combatBlockedByAlliance(me, t.ownerId))) continue;      // nie dem Ziel (oder seiner Allianz) zeigen
+            open.push(Object.assign(await jointView(g, rows.filter(r => r.flight_id === g.flight_id), me, t), { relation: rel.get(Number(g.leader_commander_id)).rel }));
+        }
+        res.json({ success: true, enabled: true, mine: await Promise.all(mine.map(view)), open });
+    } catch (e) { jointFail(res, 'list', e); }
+});
+// §76-ENDE
 
 // #####################################################################
 // §34  ERFOLGE (serverseitig geprueft) — NEU 20.10.2026
@@ -17632,10 +18161,10 @@ async function achvRecomputeAll() {
 // Zaehler aus der Datenbank (alles Server-Daten)
 const ACHV_COUNTERS = {
     colonies:        `SELECT COUNT(*)::int AS n FROM planet_registry WHERE owner_commander_id = $1 AND kind = 'player' AND terraform_until IS NULL`,
-    combatWins:      `SELECT COUNT(*)::int AS n FROM combat_reports WHERE attacker_commander_id = $1 AND attacker_wins = true AND defender_commander_id IS DISTINCT FROM $1 AND defender_commander_id >= 1000000`,
-    npcWins:         `SELECT COUNT(*)::int AS n FROM npc_raids WHERE commander_id = $1 AND won = true`,
-    npcClans:        `SELECT COUNT(DISTINCT sector_id)::int AS n FROM npc_raids WHERE commander_id = $1 AND won = true`,
-    npcKills:        `SELECT COALESCE(SUM(kills), 0)::bigint AS n FROM npc_raids WHERE commander_id = $1`,
+    combatWins:      `SELECT COUNT(*)::int AS n FROM combat_reports WHERE (attacker_commander_id = $1 OR report_id IN (SELECT g.report_id FROM attack_groups g JOIN attack_group_members m ON m.flight_id = g.flight_id WHERE m.commander_id = $1 AND m.state = 'fought')) AND attacker_wins = true AND defender_commander_id IS DISTINCT FROM $1 AND defender_commander_id >= 1000000`,
+    npcWins:         `SELECT ((SELECT COUNT(*) FROM npc_raids WHERE commander_id = $1 AND won = true) + (SELECT COUNT(DISTINCT g.flight_id) FROM attack_groups g JOIN attack_group_members m ON m.flight_id = g.flight_id WHERE m.commander_id = $1 AND m.role = 'helper' AND m.state = 'fought' AND g.won AND g.npc_sector IS NOT NULL))::int AS n`,   // NEU 23.12.2026 (§76): Helfer im Angriffsverband
+    npcClans:        `SELECT COUNT(DISTINCT s)::int AS n FROM (SELECT sector_id AS s FROM npc_raids WHERE commander_id = $1 AND won = true UNION SELECT g.npc_sector FROM attack_groups g JOIN attack_group_members m ON m.flight_id = g.flight_id WHERE m.commander_id = $1 AND m.role = 'helper' AND m.state = 'fought' AND g.won AND g.npc_sector IS NOT NULL) x`,
+    npcKills:        `SELECT (COALESCE((SELECT SUM(kills) FROM npc_raids WHERE commander_id = $1), 0) + COALESCE((SELECT SUM(npc_kills) FROM attack_group_members WHERE commander_id = $1 AND role = 'helper'), 0))::bigint AS n`,
     npcLoot:         `SELECT COALESCE(SUM(loot_total), 0)::bigint AS n FROM npc_raids WHERE commander_id = $1 AND won = true`,
     defenseWins:     `SELECT COUNT(*)::int AS n FROM combat_reports WHERE defender_commander_id = $1 AND attacker_wins = false AND attacker_commander_id IS DISTINCT FROM $1`,
     marketSales:     `SELECT COUNT(*)::int AS n FROM market_offers WHERE seller_commander_id = $1 AND status = 'sold'`,
