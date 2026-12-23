@@ -6474,7 +6474,7 @@ app.post('/promo/redeem', async (req, res) => {
 // #####################################################################
 
 app.post('/notifyAttack', async (req, res) => {
-    const { fleetId, attackerCommanderId, attackerName, originCoord, destinationCoord, arrivalUtc } = req.body;
+    const { fleetId, attackerCommanderId, attackerName, originCoord, destinationCoord, arrivalUtc, jointId } = req.body;
     if (!fleetId || !attackerName || !originCoord || !destinationCoord || !arrivalUtc)
         return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
     // NEU 07.10.2026: vorher konnte jeder beliebige Warn-Mails mit frei erfundenem Absender in fremde Postfaecher schreiben.
@@ -6528,13 +6528,15 @@ app.post('/notifyAttack', async (req, res) => {
         const arrivalDate = new Date(arrivalUtc);
         const remainingSeconds = Math.max(0, Math.round((arrivalDate - new Date()) / 1000));
 
+        // NEU 23.12.2026 (Altan): Schliesst sich ein weiterer Spieler einem laufenden Angriff an, bekommt der Verteidiger dafuer eine eigene Mail
+        const joined = await jointWarnLine(fleetId, jointId, attackCaller.commanderId, attackerProf.name, destinationCoord, arrivalUtc);
         if (!defenderCommander.inbox) defenderCommander.inbox = [];
         const mailSeq = await getNextMailSeq();
         pushInbox(defenderCommander, {
             mailId: `M-${defenderCommander.commanderId}-${mailSeq}`,
             category: 2, // Military
-            subject: `Angriff auf ${destinationCoord}`,
-            body: `Achtung, Sie werden angegriffen von ${attackerProf.name}. Die Angriffsflotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.`,
+            subject: joined ? `Verst\u00e4rkung beim Angriff auf ${destinationCoord}` : `Angriff auf ${destinationCoord}`,   // LOCALIZE
+            body: joined ? `${joined} Diese Flotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.` : `Achtung, Sie werden angegriffen von ${attackerProf.name}. Die Angriffsflotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.`,
             senderName: 'Milit\u00e4rkommando',
             senderId: 0,
             isRead: false,
@@ -6776,7 +6778,7 @@ app.post('/processFleet', async (req, res) => {
             await releaseFleetClaim(fleet.fleetId);
             return res.status(409).json({ success: false, waiting: true, error: 'Eine früher angekommene Flotte wird zuerst entschieden. Neuer Versuch gleich.' });   // LOCALIZE
         }
-        await fleetJournalArrival(commander, fleet, classifyFleetMission(fleet.mission), returnFleet || null);   // NEU 08.12.2026 (§73)
+        if (!(arrivalOut.joint && arrivalOut.joint.ghost)) await fleetJournalArrival(commander, fleet, classifyFleetMission(fleet.mission), returnFleet || null);   // NEU 08.12.2026 (§73)
 
         // WICHTIG: alte Flotte(n) aus der Liste entfernen (alle mit
         // gleicher fleetId, siehe Kommentar oben), ggf. neue
@@ -7333,7 +7335,7 @@ async function serverTickHandler(req, res) {
                             }
                             if (j) { for (const id of j.consumed) idsToRemove.add(id); returnFleets.push(...j.extra); }
                             const returnFleet = j ? j.returnFleet : await resolveCombat(playFabId, commander, fleet, now, log);
-                            if (j && !returnFleet) { await fleetJournalArrival(commander, fleet, missionKind, null); idsToRemove.add(fleet.fleetId); changed = true; continue; }
+                            if (j && !returnFleet) { if (!j.ghost) await fleetJournalArrival(commander, fleet, missionKind, null); idsToRemove.add(fleet.fleetId); changed = true; continue; }
                             if (returnFleet) returnFleets.push(returnFleet);
                         } else if (missionKind === 'return') {
                             await processReturn(playFabId, commander, fleet, log);
@@ -17021,9 +17023,9 @@ async function processStationingArrival(playFabId, commander, fleet, now) {
         (friendly ? 'Als Freund/Verbündeter kämpft sie gemeinsam mit dem Planetenbesitzer, wenn der Planet angegriffen wird.'
                   : 'Sie kämpft bei einem Angriff allein und zuerst. Du kannst sie jederzeit im Dashboard abziehen.'), 1);
     await stationedMailTo(hostRow.owner_commander_id, 'Fremde Flotte stationiert', // LOCALIZE
-        `${commander.visibleName} hat eine Flotte (${stationedTotal(fleet)} Schiffe) bei ${fleet.destinationCoord} stationiert. ` +
+        `${commander.visibleName} (#${commander.commanderId}) hat eine Flotte (${stationedTotal(fleet)} Schiffe) bei ${fleet.destinationCoord} stationiert. ` +
         (friendly ? 'Ihr seid befreundet/verbündet: sie verteidigt den Planeten gemeinsam mit dir.'
-                  : 'Ihr seid nicht befreundet: sie kämpft bei einem Angriff allein und zuerst. Du kannst sie im Dashboard ausweisen.'), 1);
+                  : 'Ihr seid nicht befreundet: sie kämpft bei einem Angriff allein und zuerst. Du kannst sie im Dashboard vertreiben.'), 1);
     return null;
 }
 
@@ -17140,6 +17142,12 @@ app.post('/fleets/recall', async (req, res) => {
         if (!commander) return res.status(500).json({ success: false, error: 'Deine Daten sind nicht lesbar.' });
         const fleet = (commander.activeFleets || []).find(f => f && f.fleetId === fleetId && f.commanderId === commander.commanderId);
         const now = new Date();
+        if (fleet && await fleetAlreadyHome(fleetId)) {   // NEU 23.12.2026 (§76): Geisterflotte -> entfernen statt Schiffe zu verdoppeln
+            console.warn(`[Flotte] recall: ${fleetId} ist schon auf dem Heimweg oder gelandet - Eintrag entfernt`);
+            commander.activeFleets = commander.activeFleets.filter(f => !(f && f.fleetId === fleetId));
+            await stationedSaveCommanderData(caller.playFabId, commander);
+            return res.status(409).json({ success: false, error: 'Diese Flotte ist schon auf dem Heimweg oder gelandet.' });   // LOCALIZE
+        }
         const r = fleetRecallBuild(commander, fleet, now);
         if (r.error) return res.status(r.status).json({ success: false, error: r.error });
         // Race-Guard: wird die Flotte gerade vom Tick/Client verarbeitet, gewinnt der andere (Zeile bleibt 5 Minuten gesperrt)
@@ -17331,6 +17339,15 @@ const jointJson = v => typeof v === 'string' ? JSON.parse(v) : v;
 
 async function jointGroup(flightId) { return (await pool.query('SELECT * FROM attack_groups WHERE flight_id = $1', [flightId])).rows[0] || null; }
 async function jointRowOf(fleetId) { return (await pool.query('SELECT * FROM attack_group_members WHERE fleet_id = $1', [String(fleetId)])).rows[0] || null; }
+// NEU 23.12.2026 (Browsertest): Diese Flotte ist schon auf dem Heimweg oder gelandet. Aeltere Clients legen eine vom Server heimgeschickte Flotte aus ihrem
+// lokalen Stand wieder an ("Geisterflotte"); sie darf weder kaempfen noch ein zweites Mal zurueckfliegen (sonst doppelte Schiffe).
+async function fleetAlreadyHome(fleetId) {
+    try {
+        const row = await jointRowOf(fleetId);
+        if (row && row.outcome) return true;
+        return (await pool.query("SELECT 1 FROM fleet_journal WHERE parent_id = $1 AND kind = 'start' LIMIT 1", [String(fleetId)])).rows.length > 0;
+    } catch (e) { console.error('[Verband §76] Geisterflotte pruefen:', e.message); return false; }
+}
 async function jointRows(flightIds) {
     if (flightIds.length === 0) return [];
     return (await pool.query("SELECT * FROM attack_group_members WHERE flight_id = ANY($1::text[]) AND state = 'joined' ORDER BY joined_at, fleet_id", [flightIds])).rows;
@@ -17386,6 +17403,7 @@ async function jointArrive(playFabId, commander, fleet, now, log) {
     let row = await jointRowOf(fleet.fleetId);
     const flightId = row ? row.flight_id : jointCleanId(fleet.jointId);
     if (!flightId || (!row && flightId === fleet.fleetId)) return null;      // Anfuehrer ohne angemeldeten Verband = Einzelangriff
+    if (row && row.state === 'withdrawn' && !row.outcome && await fleetAlreadyHome(fleet.fleetId)) return { returnFleet: null, consumed: [], extra: [], ghost: true };   // zurueckgerufen, der Rueckflug zaehlt
     let group = await jointGroup(flightId);
     if (group && group.status === 'open' && !(row && row.outcome)) {
         mutex = 'V-' + flightId;
@@ -17493,7 +17511,7 @@ async function jointReplay(row, commander, fleet) {
     }
     const have = new Set((commander.inbox || []).map(m => m && m.mailId));
     if (back) for (const m of o.mails || []) if (m && !have.has(m.mailId)) pushInbox(commander, m);
-    return { returnFleet: back, consumed: [], extra: [] };
+    return { returnFleet: back, consumed: [], extra: [], ghost: !back && !!o.returnFleet };   // ghost: nichts ist verloren gegangen, die Flotte ist laengst daheim
 }
 // Vollzaehlig nach Hause, ohne Kampf
 async function jointHomeFull(commander, fleet, now, reason, silent) {
@@ -17536,6 +17554,35 @@ async function jointAfterRecall(fleetId, now) {
 async function jointSweep() {   // Tick-Ende: vergessene Verbaende schliessen
     try { await pool.query("UPDATE attack_groups SET status = 'dissolved' WHERE status = 'open' AND arrival_utc < now() - interval '1 day'"); } catch (e) { console.error('[Verband §76] Aufraeumen:', e.message); }
 }
+
+// ---- Verteidiger (NEU 23.12.2026) ----
+// Erster Satz der Warn-Mail, wenn diese Flotte zu einem laufenden gemeinsamen Angriff dazukommt; null = gewoehnliche Angriffs-Warnung.
+// Die Meldung kommt vor der Anmeldung (/verband/join), deshalb zaehlt auch die mitgeschickte Flugnummer - aber nur, wenn Ziel und Ankunft passen.
+async function jointWarnLine(fleetId, jointId, commanderId, name, coord, arrivalUtc) {
+    if (!jointEnabled()) return null;
+    try {
+        const row = await jointRowOf(fleetId);
+        const flightId = row ? row.flight_id : jointCleanId(jointId);
+        if (!flightId || flightId === String(fleetId)) return null;
+        const g = await jointGroup(flightId);
+        if (!g || g.status !== 'open' || String(g.target_coord) !== String(coord) || Math.abs(Date.parse(arrivalUtc) - new Date(g.arrival_utc).getTime()) > JOINT_ARRIVAL_TOLERANCE_MS) return null;
+        if (Number(g.leader_commander_id) === Number(commanderId)) return `Achtung! ${name} (#${commanderId}) schickt eine weitere Flotte zum Angriff auf ${coord}.`;   // LOCALIZE
+        return `Achtung! ${name} (#${commanderId}) hat sich dem Angriff von ${g.leader_name} (#${g.leader_commander_id}) auf ${coord} angeschlossen.`;   // LOCALIZE
+    } catch (e) { console.error('[Verband §76] Warn-Mail:', e.message); return null; }
+}
+// Welche anfliegenden Flotten gehoeren zusammen? Nur fuer den Besitzer des Ziels und erst ab zwei Flotten. Schiffszahlen stehen hier nicht drin (die zeigt die Angriffswarnung).
+app.get('/verband/incoming', async (req, res) => {
+    try {
+        const who = await marketIdentity(req);
+        if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+        if (!jointEnabled()) return res.json({ success: true, groups: [] });
+        const groups = (await pool.query("SELECT g.* FROM attack_groups g JOIN planet_registry p ON p.coord = g.target_coord WHERE p.owner_commander_id = $1 AND g.status = 'open' AND g.arrival_utc > now() ORDER BY g.arrival_utc LIMIT 30", [who.commanderId])).rows;
+        const rows = await jointRows(groups.map(g => g.flight_id));
+        const out = groups.map(g => ({ flightId: g.flight_id, targetCoord: g.target_coord, arrivalUtc: new Date(g.arrival_utc).toISOString(), leaderId: Number(g.leader_commander_id), leaderName: g.leader_name || '',
+            fleets: rows.filter(r => r.flight_id === g.flight_id).map(r => ({ fleetId: r.fleet_id, commanderId: Number(r.commander_id), name: r.commander_name || '' })) })).filter(g => g.fleets.length >= 2);
+        res.json({ success: true, groups: out });
+    } catch (e) { jointFail(res, 'incoming', e); }
+});
 
 // ---- Ansicht fuer den Client. Genaue Schiffszahlen je Typ sehen nur Teilnehmer; wer nur die Flugnummer hat, sieht Gesamtzahlen. ----
 async function jointView(group, rows, viewerId, target) {
@@ -20030,16 +20077,17 @@ const DAILY_PARTNER_SQL = (me, other) => `(
             WHERE m1.commander_id = ${me} AND m2.commander_id = ${other}))`;
 
 // Zaehler fuer EINEN Tag. Alles, was der Server selbst sieht (Kaempfe gegen Piraten, Handel, Transporte an andere, Kasse, Stationierung),
-// kommt direkt aus den Tabellen. Gebaeude/Forschung/eigene Transporte stehen in daily_events (vom Client gemeldet UND vom Server gegen den
+// kommt direkt aus den Tabellen. Piraten-Aufgaben zaehlen auch fuer Helfer im gemeinsamen Angriff (23.12.2026, Altan). Gebaeude/Forschung/eigene Transporte stehen in daily_events (vom Client gemeldet UND vom Server gegen den
 // Spielstand geprueft, siehe POST /daily/event). Spaeter gestartete Aufgaben zaehlen nie rueckwirkend ueber Mitternacht hinaus.
+const DAILY_HELPER_SQL = `FROM attack_groups g JOIN attack_group_members m ON m.flight_id = g.flight_id WHERE m.commander_id = $1 AND m.role = 'helper' AND m.state = 'fought' AND g.npc_sector IS NOT NULL AND ${dailyDaySql('g.arrival_utc')} = $2`;
 async function dailyProgress(def, commanderId, dayKey) {
     const one = async (sql, params) => { const r = await pool.query(sql, params); return r.rows[0] ? Number(r.rows[0].n) || 0 : 0; };
     const c = def.cond, id = commanderId;
     switch (c.kind) {
-        case 'npc_raid_win':   return one('SELECT COUNT(*)::int AS n FROM npc_raids WHERE commander_id = $1 AND day_key = $2 AND won = true', [id, dayKey]);
-        case 'npc_raid_total': return one('SELECT COUNT(*)::int AS n FROM npc_raids WHERE commander_id = $1 AND day_key = $2', [id, dayKey]);
-        case 'npc_kills':      return one('SELECT COALESCE(SUM(kills), 0)::int AS n FROM npc_raids WHERE commander_id = $1 AND day_key = $2', [id, dayKey]);
-        case 'npc_bases':      return one('SELECT COUNT(DISTINCT coord)::int AS n FROM npc_raids WHERE commander_id = $1 AND day_key = $2 AND won = true', [id, dayKey]);
+        case 'npc_raid_win':   return one(`SELECT ((SELECT COUNT(*) FROM npc_raids WHERE commander_id = $1 AND day_key = $2 AND won = true) + (SELECT COUNT(DISTINCT g.flight_id) ${DAILY_HELPER_SQL} AND g.won))::int AS n`, [id, dayKey]);
+        case 'npc_raid_total': return one(`SELECT ((SELECT COUNT(*) FROM npc_raids WHERE commander_id = $1 AND day_key = $2) + (SELECT COUNT(DISTINCT g.flight_id) ${DAILY_HELPER_SQL}))::int AS n`, [id, dayKey]);
+        case 'npc_kills':      return one(`SELECT (COALESCE((SELECT SUM(kills) FROM npc_raids WHERE commander_id = $1 AND day_key = $2), 0) + COALESCE((SELECT SUM(m.npc_kills) ${DAILY_HELPER_SQL}), 0))::int AS n`, [id, dayKey]);
+        case 'npc_bases':      return one(`SELECT COUNT(*)::int AS n FROM (SELECT DISTINCT coord FROM npc_raids WHERE commander_id = $1 AND day_key = $2 AND won = true UNION SELECT g.target_coord ${DAILY_HELPER_SQL} AND g.won) x`, [id, dayKey]);
         case 'market_offer':   return one(`SELECT COUNT(*)::int AS n FROM market_offers WHERE seller_commander_id = $1 AND ${dailyDaySql('created_at')} = $2`, [id, dayKey]);
         case 'market_buy':     return one(`SELECT COUNT(*)::int AS n FROM market_offers WHERE buyer_commander_id = $1 AND seller_commander_id <> $1 AND status = 'sold' AND ${dailyDaySql('sold_at')} = $2`, [id, dayKey]);
         case 'market_sold':    return one(`SELECT COUNT(*)::int AS n FROM market_offers WHERE seller_commander_id = $1 AND buyer_commander_id IS NOT NULL AND buyer_commander_id <> $1 AND status = 'sold' AND ${dailyDaySql('sold_at')} = $2`, [id, dayKey]);
