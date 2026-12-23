@@ -6536,7 +6536,7 @@ app.post('/notifyAttack', async (req, res) => {
             mailId: `M-${defenderCommander.commanderId}-${mailSeq}`,
             category: 2, // Military
             subject: joined ? `Verst\u00e4rkung beim Angriff auf ${destinationCoord}` : `Angriff auf ${destinationCoord}`,   // LOCALIZE
-            body: joined ? `${joined} Diese Flotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.` : `Achtung, Sie werden angegriffen von ${attackerProf.name}. Die Angriffsflotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.`,
+            body: joined ? `${joined} Diese Flotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.` : `Achtung, du wirst angegriffen von ${attackerProf.name} (#${attackCaller.commanderId}). Die Angriffsflotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.`,
             senderName: 'Milit\u00e4rkommando',
             senderId: 0,
             isRead: false,
@@ -6704,12 +6704,24 @@ async function playfabServer(endpoint, data, prio) {
 // Wird von Unity aufgerufen, sobald eine Flotte (clientseitig
 // erkannt) angekommen ist.
 // -------------------------------------------------------
+// NEU 23.12.2026 (Browsertest Altano: zwei Rueckfluege im selben Augenblick gemeldet -> beide lasen denselben Planeten/Commander, der zweite
+// Schreibvorgang ueberschrieb den ersten: Rueckkehr-Mail weg, Schiffe danach falsch). Je Spieler eine Ankunft nach der anderen.
+const fleetArrivalLocks = new Map();
+function withFleetArrivalLock(key, fn) {
+    const previous = fleetArrivalLocks.get(key) || Promise.resolve();
+    const next = previous.catch(() => {}).then(fn);
+    fleetArrivalLocks.set(key, next);
+    next.finally(() => { if (fleetArrivalLocks.get(key) === next) fleetArrivalLocks.delete(key); }).catch(() => {});
+    return next;
+}
+
 app.post('/processFleet', async (req, res) => {
     const { playFabId, fleetId } = req.body;
     if (!playFabId || !fleetId)
         return res.status(400).json({ error: 'playFabId und fleetId erforderlich' });
     if (!(await requireCaller(req, res, { playFabId }))) return; // NEU 07.10.2026: nur eigene Flotten
 
+    await withFleetArrivalLock(playFabId, async () => {   // NEU 23.12.2026: eine Ankunft nach der anderen
     let colonizeClaim = null;   // NEU 08.12.2026 (§32b): Kolonisierung ist wiederholbar -> bei Fehler den Claim sofort freigeben
     try {
         const userData = await playfabServer('/Server/GetUserData', {
@@ -6814,6 +6826,7 @@ app.post('/processFleet', async (req, res) => {
         });
         res.status(500).json({ error: 'Interner Serverfehler.' });
     }
+    });
 });
 
 // #####################################################################
@@ -9041,50 +9054,50 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // PHASE 5b: Wrackteile. GEAENDERT 23.12.2026 (Altan): Wrackteile werden ZUERST geladen, die Beute (Phase 6) bekommt den restlichen Laderaum.
     // NEU 03.12.2026 (§69): mit WRECKPARTS=on entstehen Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) statt Truemmer-Rohstoffen und Reparatur
     let wreckMode = false;
-    let wreckCargo = 0;            // Laderaum, den abgeschleppte Wrackteile + Piraten-Teile belegen
+    // alle angreifenden Flotten (Anfuehrer, seine weiteren Flotten, Helfer) mit Kampfkraft und Ueberlebenden; wreckLoad = Laderaum, den Wrackteile schon belegen
+    const attackFleets = [{ fleet: attackerFleet, commanderId: Number(attackerCommander.commanderId), leader: true, before: attackerFleet.warships, w: attackerAfterWarships, s: attackerAfterShips, wreckLoad: 0 }]
+        .concat(jointMembers.map(m => ({ fleet: m.fleet, commanderId: Number(m.commander.commanderId), leader: !!m.own, before: m.before.w, w: m.after.w, s: m.after.s, wreckLoad: 0 })));
+    for (const a of attackFleets) a.power = npcPowerOf(a.before);
     if (wreckEnabled()) {
         wreckMode = true;   // auch bei einem Fehler unten: dann keine Auto-Reparatur und keine Truemmer-Rohstoffe (lieber einmal Wrackteile verlieren als doppelt gutschreiben)
         try {
             const lossOf = (before, after) => Array.from({ length: 10 }, (_, i) => Math.max(0, (Number((before || [])[i]) || 0) - (Number((after || [])[i]) || 0)));
-            const attLoss = lossOf(attackerFleet.warships, attackerAfterWarships);
             const defLoss = expelMode ? new Array(10).fill(0) : lossOf(defWarships, defenderAfterWarships);
-            const own = [];
-            for (const m of jointMembers) {   // §76: Flotten des Anfuehrers zaehlen zu seinen Verlusten, Helfer bekommen ihre eigenen Teile
-                const loss = lossOf(m.before.w, m.after.w);
-                if (m.own) for (let i = 0; i < 10; i++) attLoss[i] += loss[i];
-                else if (sumArray(loss) > 0) own.push(wreckOwnShipment(m.commander, m.commander.commanderId, m.fleet, destCoord, m.fleet.originCoord, loss, report.reportId, now));
-            }
+            // GEAENDERT 23.12.2026 (Altan): Wrackteile traegt nur, wer nach dem Kampf noch Containerschiffe hat - gleiche Regel fuer Anfuehrer, Helfer, Gaeste und Besitzer
+            const carriers = attackFleets.map(a => ({ commanderId: a.commanderId, leader: a.leader, power: a.power, fleetId: a.fleet.fleetId, coord: a.fleet.originCoord, loss: lossOf(a.before, a.w), capacity: wreckSalvageCapacity(a.s, null),
+                arriveAt: new Date(now.getTime() + calculateFlightTime(destCoord, a.fleet.originCoord, a.fleet.engineLevel || 1, a.fleet.fuelFactor || 1) * 1000) }));
+            const guests = [];
             if (useV2 && stationed && expelMode) for (let i = 0; i < 10; i++) defLoss[i] += stationedLostWarships(stationed, i) || 0;   // Vertreiben: wie bisher alles auf den eigenen Planeten
             else if (useV2 && stationed) for (const g of stationedAllParts(stationed)) {
                 const loss = g.after ? lossOf(g.before.w, g.after.w) : [];
                 if (sumArray(loss) <= 0) continue;
-                own.push(wreckOwnShipment(g.ownerCommander, g.row.owner_commander_id, g.fleet, destCoord, g.row.origin_coord, loss, report.reportId, now));
+                guests.push(Object.assign(wreckOwnShipment(g.ownerCommander, g.row.owner_commander_id, g.fleet, destCoord, g.row.origin_coord, loss, report.reportId, now), { capacity: wreckSalvageCapacity(g.after.s, null) }));
             }
-            const civilCap = haulers.reduce((a, h) => a + haulCivil(h), 0);
-            const flightSecW = calculateFlightTime(destCoord, haulFleet.originCoord, haulFleet.engineLevel || 1, haulFleet.fuelFactor || 1);
             const wr = await wreckHandleBattle({
-                destCoord, attackerCommanderId: attackerCommander.commanderId, attackerFleet: haulFleet,
+                destCoord, attackerCommanderId: attackerCommander.commanderId, carriers, guests,
                 planetOwnerId: ownerInfo ? ownerInfo.ownerCommanderId : (defenderCommander ? defenderCommander.commanderId : 0),
-                attLoss, defLoss, own, npc: !!npcCtx, expel: !!expelMode, attackerWins: !!attackerWins,
-                towCapacity: civilCap, returnArriveAt: new Date(now.getTime() + flightSecW * 1000)
+                defLoss, hostCapacity: expelMode ? 0 : wreckSalvageCapacity(defenderAfterShips, null), npc: !!npcCtx, expel: !!expelMode, attackerWins: !!attackerWins
             }, now);
+            carriers.forEach((c, k) => { attackFleets[k].wreckLoad = c.used || 0; });
             report.wreck = wr;
-            wreckCargo = wreckWeight(wr.tow) + (Number(wr.drop) || 0) * WRECK.unknownWeight;
             log.push('Wrackteile: Kolonie ' + wreckSum(wr.colony) + ', abgeschleppt ' + wreckSum(wr.tow) + ', Feld ' + wreckSum(wr.field) + ', Beute ' + wr.drop + ', eigene Teile Gaeste/Helfer ' + (wr.own || []).reduce((a, o) => a + wreckSum(o.parts), 0));
         } catch (e) { console.error('[Wrackteile] Fehler im Kampf:', e.message); log.push('Wrackteile Fehler: ' + e.message); }
     }
 
     // PHASE 6: Beute (nur bei Angreifer-Sieg, nur wenn Verteidiger-Planet bekannt)
     let lootedRessources = [0,0,0,0,0];
+    let lootShares = attackFleets.map(() => [0,0,0,0,0]);   // Beute je Flotte (Reihenfolge wie attackFleets)
     if (attackerWins && defenderPlanet) {
         const ironReserve = (defenderPlanet.buildings[0] || 0) * IRON_RESERVE_PER_LEVEL;
         let totalCargo = 0;
         if (useV2) {
             // v2: Tragkapazitaet der UEBERLEBENDEN Schiffe (Asset-Werte, siehe §25)
-            totalCargo = haulers.reduce((a, h) => a + v2LootCapacity(h.w, h.s), 0);   // NEU 13.11.2026 (Nutzer, F3): Kriegsschiffe plündern nur mit einem Anteil ihres Laderaums
+            // GEAENDERT 23.12.2026 (Altan): im Verband zaehlt der Laderaum ALLER Teilnehmer, abzueglich der schon geladenen Wrackteile
+            for (const a of attackFleets) { a.room = Math.max(0, Math.floor(v2LootCapacity(a.w, a.s) - a.wreckLoad)); totalCargo += a.room; }   // NEU 13.11.2026 (Nutzer, F3): Kriegsschiffe plündern nur mit einem Anteil ihres Laderaums
         } else {
             for (const n of attackerShipsBefore) totalCargo += (n || 0) * 1000; // Cargo-Platzhalter je Zivilschiff
             for (const n of attackerFleet.warships) totalCargo += (n || 0) * 100;
+            totalCargo = Math.max(0, totalCargo - attackFleets[0].wreckLoad); attackFleets[0].room = totalCargo;
         }
 
         // NEU 03.12.2026 (K0): Beute-Regeln (Schatzkammer + Wirtschaftslehre schuetzen, Militaertechnik beutet mehr, Krieg mehr) - nur gegen echte Spieler und mit LOOT_RULES=on
@@ -9099,7 +9112,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         }
 
         const lootOrder = [2, 1, 3];
-        let remaining = Math.max(0, totalCargo - wreckCargo);   // GEAENDERT 23.12.2026: Wrackteile sind schon geladen
+        let remaining = Math.max(0, totalCargo);
         for (const idx of lootOrder) {
             if (remaining <= 0) break;
             const stock = defenderPlanet.ressources[idx] || 0;
@@ -9115,9 +9128,12 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                 lootedRessources[idx] = taken;
             }
         }
+        // NEU 23.12.2026 (Altan): Verband - Haelfte fuer den Anfuehrer, Haelfte fuer die Helfer nach Kampfkraft; danach bleibt fuer Kisten nur der freie Platz des Anfuehrers
+        lootShares = jointLootShares(lootedRessources, attackFleets);
+        remaining = attackFleets.reduce((a, f, k) => a + (f.leader ? Math.max(0, (f.room || 0) - sumArray(lootShares[k])) : 0), 0);
         // NEU 08.11.2026 (§58): Beute von echten Spielern traegt den Geschenk-Anteil des Opfers mit (keine "Geldwaesche" ueber Plünderung)
         if (defenderPfid && defenderCommander && !npcCtx && !expelMode && lootedRessources.some(n => n > 0)) {
-            try { await giftTransferOnLoot(defenderPfid, defenderCommander, ownerInfo ? ownerInfo.ownerCommanderId : defenderCommander.commanderId, attackerCommander.commanderId, lootedRessources); }
+            try { await giftTransferOnLoot(defenderPfid, defenderCommander, ownerInfo ? ownerInfo.ownerCommanderId : defenderCommander.commanderId, attackerCommander.commanderId, lootedRessources, joint ? attackFleets.map((f, k) => ({ commanderId: f.commanderId, looted: lootShares[k] })) : null); }
             catch (e) { console.error('[Geschenk-Anteil] Beute-Uebertrag fehlgeschlagen:', e.message); log.push(`Geschenk-Anteil bei Beute nicht übertragen: ${e.message}`); }
         }
         // NEU 02.12.2026 (§65 Schritt 3): nach den Rohstoffen auch handelbare KISTEN des Planeten (nur gegen echte Spieler, Schalter CRATE_RAID_ENFORCE)
@@ -9381,6 +9397,8 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         }
     }
 
+    if (joint) { attackerParticipant.loot = lootShares[0].slice(); jointMembers.forEach((m, k) => { m.participant.loot = lootShares[k + 1].slice(); }); }   // NEU 23.12.2026: Anteil je Flotte im Bericht
+
     // Bericht dauerhaft in der Datenbank speichern (eigene Zeile,
     // unabhängig von Mails/PlayFab) + Angreifer-Mail
     await saveReportToDatabase(report);
@@ -9397,19 +9415,9 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // Rückflug-Flotte (mit Beute, Erfahrung wurde bereits direkt verbucht)
     // v2: ueberlebende Zivilschiffe fliegen mit zurueck (bisher wurden zivile Verluste im Rueckflug nie abgezogen);
     //     ist die gesamte Flotte vernichtet, gibt es keinen Rueckflug (null, beide Aufrufer koennen damit umgehen).
-    // §76: hat der Anfuehrer mehrere Flotten im Verband, wird die Beute nach freiem Laderaum auf sie verteilt; Helfer fliegen ohne Beute sofort heim
-    const lootShares = haulers.map(() => [0,0,0,0,0]);
-    if (haulers.length === 1) lootShares[0] = lootedRessources;
-    else {
-        const caps = haulers.map(h => v2LootCapacity(h.w, h.s)), capSum = caps.reduce((a, b) => a + b, 0);
-        for (let r = 0; r < 5; r++) {
-            let rest = lootedRessources[r] || 0;
-            haulers.forEach((h, k) => { const n = capSum > 0 ? Math.floor((lootedRessources[r] || 0) * caps[k] / capSum) : 0; lootShares[k][r] = n; rest -= n; });
-            lootShares[haulers.indexOf(haul)][r] += Math.max(0, rest);
-        }
-    }
-    for (const m of jointMembers) {
-        const share = m.own ? lootShares[haulers.findIndex(h => h.member === m)] : [0,0,0,0,0];
+    // §76 (23.12.2026): jede Flotte des Verbands traegt ihren eigenen Anteil der Beute (lootShares aus Phase 6)
+    for (const [k, m] of jointMembers.entries()) {
+        const share = lootShares[k + 1];
         m.returnFleet = sumArray(m.after.w) + sumArray(m.after.s) > 0 ? buildReturnFleet({ ...m.fleet, ships: m.after.s }, now, m.after.w, share) : null;
         await upsertAttackTrace(m.fleet.fleetId, { combat_processed_at: new Date(), combat_success: true, combat_report_id: report.reportId, return_fleet_id: m.returnFleet ? m.returnFleet.fleetId : null });
     }
@@ -9439,6 +9447,49 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
 // #####################################################################
 // §20  NACHBEREITUNG (Rueckflug, Kampf-Mails, Flugzeit, sendMail, Forschung anwenden)
 // #####################################################################
+
+// §76-TEILEN-START
+// n Einheiten nach weights verteilen, nie mehr als rooms[i]; was nicht passt, geht an die mit freiem Platz. Summe = min(n, Summe rooms).
+function capSplit(n, rooms, weights) {
+    const out = rooms.map(() => 0), total = rooms.reduce((a, b) => a + b, 0), W = weights.reduce((a, w, i) => a + (rooms[i] > 0 ? w : 0), 0);
+    let left = Math.min(Math.max(0, Math.floor(n)), total);
+    const want = left;
+    if (W > 0) rooms.forEach((r, i) => { const t = Math.min(r, left, Math.floor(want * weights[i] / W)); if (t > 0) { out[i] = t; left -= t; } });
+    while (left > 0) {
+        const start = left, free = rooms.map((r, i) => r - out[i]), F = free.reduce((a, b) => a + b, 0);
+        free.forEach((f, i) => { const t = Math.min(f, left, Math.ceil(start * f / F)); if (t > 0) { out[i] += t; left -= t; } });
+    }
+    return out;
+}
+
+// NEU 23.12.2026 (Altan): Verband teilt n Einheiten - die Haelfte fuer den Anfuehrer, die andere nach Kampfkraft fuer die Helfer. Was ein Helfer nicht tragen kann, geht zuerst an die anderen
+// Helfer, dann an den Anfuehrer (und umgekehrt). Ohne Helfer mit freiem Platz bekommt der Anfuehrer alles. fleets = [{ commanderId, leader, power, room }], Rueckgabe: Menge je Flotte.
+function jointSplit(n, fleets) {
+    const room = fleets.map(f => Math.max(0, Math.floor(Number(f.room) || 0))), out = fleets.map(() => 0);
+    const roomOf = list => list.reduce((a, i) => a + room[i], 0);
+    const lead = [], help = []; fleets.forEach((f, i) => (f.leader ? lead : help).push(i));
+    const leadRoom = roomOf(lead), helpRoom = roomOf(help), total = Math.min(Math.max(0, Math.floor(Number(n) || 0)), leadRoom + helpRoom);
+    const forHelp = Math.min(helpRoom, Math.max(helpRoom > 0 ? Math.floor(total / 2) : 0, total - leadRoom));
+    capSplit(total - forHelp, lead.map(i => room[i]), lead.map(i => room[i])).forEach((x, k) => { out[lead[k]] = x; });
+    capSplit(forHelp, help.map(i => room[i]), help.map(i => Math.max(0, Number(fleets[i].power) || 0))).forEach((x, k) => { out[help[k]] = x; });
+    return out;
+}
+
+// Rohstoff-Beute [5] auf die Flotten verteilen: jede bekommt dieselbe Mischung, nichts geht verloren, keine Flotte wird ueberladen
+function jointLootShares(looted, fleets) {
+    const total = looted.reduce((a, b) => a + (Number(b) || 0), 0), shares = fleets.map(() => looted.map(() => 0));
+    if (fleets.length === 1) return [looted.slice()];
+    if (!(total > 0)) return shares;
+    const free = jointSplit(total, fleets), goal = free.slice();
+    looted.forEach((amount, r) => {
+        let rest = Number(amount) || 0;
+        const have = rest;
+        goal.forEach((g, k) => { const x = Math.min(rest, free[k], Math.floor(have * g / total)); shares[k][r] += x; free[k] -= x; rest -= x; });
+        for (let k = 0; k < fleets.length && rest > 0; k++) { const x = Math.min(rest, free[k]); shares[k][r] += x; free[k] -= x; rest -= x; }
+    });
+    return shares;
+}
+// §76-TEILEN-ENDE
 
 function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
     const flightTime = calculateFlightTime(fleet.destinationCoord, fleet.originCoord, fleet.engineLevel || 1, fleet.fuelFactor || 1);
@@ -9732,8 +9783,14 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         body = `Das planetare Schild hat gehalten. Wir mussten uns zurückziehen.`;
     } else {
         body = `${victory ? 'Sieg' : 'Niederlage'} bei ${report.planetCoord}.\nEigene Verluste: ${ownLosses}\nFeindliche Verluste: ${enemyLosses}`;
-        if (report.joint) body += isHelper ? `\nAngriffsverband von ${report.joint.leaderName} (#${report.joint.leaderId}): Du hast geholfen, deine Überlebenden fliegen direkt nach Hause. Beute macht nur der Anführer.`   // LOCALIZE
+        if (report.joint) body += isHelper ? `\nAngriffsverband von ${report.joint.leaderName} (#${report.joint.leaderId}): Du hast geholfen, deine Überlebenden fliegen direkt nach Hause.`   // LOCALIZE
             : `\nAngriffsverband: ${report.joint.fleets} Flotten von ${report.joint.players} ${report.joint.players === 1 ? 'Commander' : 'Commandern'}${isAttackerMail ? ', du warst der Anführer' : ' haben gemeinsam angegriffen'}.`;   // LOCALIZE
+        if (report.joint && isAttackerMail) {   // NEU 23.12.2026 (Altan): jeder sieht seinen eigenen Anteil der Beute
+            const mine = [0, 0, 0, 0, 0];
+            for (const p of report.attackers) if (Number(p.commanderId) === Number(commander.commanderId)) (p.loot || []).forEach((n, i) => { mine[i] += Number(n) || 0; });
+            const text = mine.map((n, i) => n > 0 ? n.toLocaleString('de-DE') + ' ' + STATIONED_RESOURCE_NAMES[i] : '').filter(Boolean).join(', ');
+            if (text) body += '\nDein Anteil an der Beute: ' + text;   // LOCALIZE
+        }
         if (report.attackMode === 'annihilation') body += '\nAngriffsart: Vernichtung (der Kampf lief, bis eine Flotte zerschlagen war)';   // LOCALIZE
         else if (report.attackModeDowngraded && isAttackerMail) body += '\nHinweis: Vernichtung ist nur im Krieg möglich - der Angriff lief als normaler Raubzug';   // LOCALIZE
         if (report.capitulated) body += isAttackerMail ? '\nDer Verteidiger hat kapituliert.' : '\nDu hast kapituliert, um die Flotte zu retten.';   // LOCALIZE   NEU 03.12.2026 (K1)
@@ -9750,7 +9807,8 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         if (report.wreck) {   // NEU 03.12.2026 (§69)
             const w = report.wreck;
             if (isAttackerMail && !isHelper && wreckSum(w.tow) > 0) body += '\nAbgeschleppte Wrackteile: ' + wreckText(w.tow) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
-            if (isAttackerMail && !isHelper && w.drop > 0) body += '\nBeute: ' + w.drop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
+            const myDrop = report.joint ? (w.drops || []).reduce((a, d) => a + (Number(d.commanderId) === Number(commander.commanderId) ? Number(d.n) || 0 : 0), 0) : w.drop;   // §76: Universal-Teile werden geteilt
+            if (isAttackerMail && myDrop > 0) body += '\nBeute: ' + myDrop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
             if ((isPlanetOwner || (isAttackerMail && report.expulsion)) && wreckSum(w.colony) > 0) body += '\nDeiner Kolonie gutgeschrieben: ' + wreckText(w.colony);   // LOCALIZE   (23.12.2026: auch beim Vertreiben)
             if (!isPlanetOwner) for (const o of (w.own || [])) if (Number(o.commanderId) === Number(commander.commanderId)) body += '\nWrackteile deiner eigenen Verluste: ' + wreckText(o.parts) + ' (reisen nach ' + o.coord + ')';   // LOCALIZE   NEU 23.12.2026
             if (wreckSum(w.field) > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': ' + wreckText(w.field) + ' (Containerschiffe bergen sie; wer zuerst kommt, nimmt zuerst)';   // LOCALIZE
@@ -13037,7 +13095,8 @@ async function giftShareList(commanderId) {
 // NEU 08.11.2026 (Nutzer: "Plünder-Lücke zuerst schließen"): Plünderung darf den Geschenk-Anteil NICHT umgehen. Sonst bekommt Zweitkonto B Server-Geschenke, Hauptkonto A
 // plündert B und hält "saubere" Rohstoffe. Der Anteil wandert deshalb mit: je Ressource nimmt der Angreifer denselben ANTEIL Geschenk mit, den der Verteidiger an seinem
 // Gesamtbestand (vor dem Raub) hatte; der Verteidiger verliert genau diese Menge aus seinem Anteil (nichts wird doppelt gezählt). Gibt die verschobenen Mengen je Ressource zurück.
-async function giftTransferOnLoot(victimPlayFabId, victimCommander, victimId, attackerId, looted) {
+// NEU 23.12.2026 (§76): shares = [{ commanderId, looted[5] }] teilt den Anteil im selben Verhaeltnis auf alle auf, die Beute bekommen (sonst waere der Helfer ein Schlupfloch).
+async function giftTransferOnLoot(victimPlayFabId, victimCommander, victimId, attackerId, looted, shares = null) {
     const moved = [0, 0, 0, 0, 0];
     if (!(Number(victimId) >= 1000000) || !(Number(attackerId) >= 1000000) || Number(victimId) === Number(attackerId)) return moved;
     if (!Array.isArray(looted) || !looted.some(n => Number(n) > 0)) return moved;
@@ -13049,7 +13108,13 @@ async function giftTransferOnLoot(victimPlayFabId, victimCommander, victimId, at
         const x = Math.min(taken, have, Math.floor(taken * Math.min(1, have / total)));
         if (x <= 0) continue;
         await giftShareAdd(victimId, 'resource', i, -x);
-        await giftShareAdd(attackerId, 'resource', i, x);
+        let rest = x;
+        for (const s of (shares || [])) {
+            if (Number(s.commanderId) === Number(attackerId) || Number(s.commanderId) === Number(victimId)) continue;
+            const y = Math.min(rest, Math.ceil(x * (Number(s.looted[i]) || 0) / taken));
+            if (y > 0) { await giftShareAdd(s.commanderId, 'resource', i, y); rest -= y; }
+        }
+        if (rest > 0) await giftShareAdd(attackerId, 'resource', i, rest);
         moved[i] = x;
     }
     return moved;
@@ -13879,10 +13944,9 @@ app.get('/debris/list', async (req, res) => {
 // §69  WRACKTEILE (NEU 03.12.2026; Altan: "Reparaturen starten NICHT automatisch", Wrackteile statt Sofort-/Auto-Reparatur)
 //      Schalter WRECKPARTS=on (Render-Variable, Standard AUS = alles wie bisher: Wrackfeld mit Rohstoffen §67 bzw. Auto-Reparatur §66).
 //      - Aus JEDEM gefallenen Kriegsschiff-Paar (Mensch und Piraten) entsteht 1 Wrackteil des Schiffstyps (Warship01-04; hoehere Indizes = "Unbekannt").
-//      - Verteilung nach einem Kampf: 25 % je Seite gehen DIREKT als Wrackteile an die Kolonie (Besitzer des Planeten, Lager = Planet); der Angreifer schleppt bis zu 40 % seiner
-//        EIGENEN Wrackteile mit der Rueckflug-Flotte ab (nur soweit Laderaum frei ist, Ankunft = Ankunft der Rueckflug-Flotte); der Rest liegt als WRACKFELD am Kampfort (7 Tage).
-//      - GEAENDERT 23.12.2026 (Altan): stationierte Gaeste und Angriffs-Helfer bekommen die Wrackteile ihrer eigenen Verluste in ihr eigenes Lager; der Gastgeber hat daran keinen Anteil.
-//        Der Angreifer laedt ZUERST Wrackteile, die Beute bekommt den restlichen Laderaum (vorher umgekehrt).
+//      - Verteilung nach einem Kampf (REGEL 23.12.2026, Altan): JEDER (Angreifer, Helfer, stationierter Gast, Planetenbesitzer) nimmt die Wrackteile seiner EIGENEN Verluste mit, soweit seine
+//        UEBERLEBENDEN Containerschiffe Platz haben. Ohne Container kein Abtransport. Was liegen bleibt: 25 % an die Kolonie, der Rest als WRACKFELD am Kampfort (7 Tage).
+//        Wrackteile werden ZUERST geladen, die Beute bekommt den restlichen Laderaum.
 //      - Piraten/NPC: Wer sie schlaegt, bekommt zusaetzlich "Wrackteile: Unbekannt" (je 3 Gefallene eins, max. 20), soweit Laderaum frei ist.
 //      - Laderaum je Wrackteil: Warship01 2.500 / 02 9.000 / 03 30.000 / 04 100.000; Unbekannt 4.000. Wrackteile sind NICHT transportierbar (kein Transport, kein Handel) - nur Bergen.
 //      - Bergen (Mission 11): nur Containerschiffe (Ship01/02) zaehlen, ein Wrackteil passt nur, wenn der Gesamt-Laderaum reicht; 5 Min. je EINGESETZTEM Containerschiff,
@@ -13893,7 +13957,7 @@ app.get('/debris/list', async (req, res) => {
 // #####################################################################
 const WRECK = {
     weights: [2500, 9000, 30000, 100000], unknownWeight: 4000,
-    partsPerLoss: 0.5, colonyShare: 0.25, towShare: 0.40, expiryHours: 168,
+    partsPerLoss: 0.5, colonyShare: 0.25, expiryHours: 168,
     minutesPerShip: 5, salvageShips: [1, 2],
     repairCost: 10, repairUnknownUnits: 4, repairKnownUnits: 10, repairCutPerLevel: 0.02, repairMinCost: 6, yardReq: [3, 5, 9, 7],
     npcDropLossesPerPart: 3, npcDropMax: 20, maxList: 200, maxRepairCount: 1000
@@ -14029,48 +14093,72 @@ function wreckOwnShipment(ownerCommander, commanderId, fleet, fromCoord, originC
 }
 
 // Nach einem Kampf (aus dem Kampfablauf): verteilt die Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) und schreibt sie.
-// c = { destCoord, attackerCommanderId, attackerFleet, planetOwnerId, attLoss[10], defLoss[10], npc, expel, attackerWins, towCapacity, returnArriveAt, own }
-// NEU 23.12.2026 (Altan): c.own = [{ commanderId, shipmentId, coord, loss[10], arriveAt }] - stationierte Gaeste und Angriffs-Helfer bekommen die Wrackteile ihrer EIGENEN
-// Verluste vollstaendig in ihr eigenes Lager (reisen wie eine Flotte nach Hause). Ihre Verluste stehen dann NICHT in attLoss/defLoss. Nur beim Vertreiben bleiben alle Teile auf dem Planeten.
+// c = { destCoord, attackerCommanderId, planetOwnerId, carriers, guests, defLoss[10], hostCapacity, npc, expel, attackerWins }
+//   carriers = angreifende Flotten [{ commanderId, leader, power, fleetId, coord, loss[10], capacity, arriveAt }], guests = stationierte Flotten [{ commanderId, shipmentId, coord, loss[10], capacity, arriveAt }]
+// REGEL 23.12.2026 (Altan, "ohne Abschleppwagen kein Abschleppen"): Jeder laedt zuerst die Wrackteile seiner EIGENEN Verluste, soweit seine ueberlebenden CONTAINERSCHIFFE reichen (Besitzer: Container
+// auf dem Planeten, gleich ins Lager). Was niemand laden kann: colonyShare an den Planeten, der Rest ins Wrackfeld. Beim Vertreiben bleiben alle Teile auf dem Planeten.
+// Setzt je carrier used = belegter Laderaum (die Beute bekommt den Rest).
 async function wreckHandleBattle(c, now, rnd) {
     rnd = rnd || Math.random;
     const out = { colony: wreckZero(), tow: wreckZero(), field: wreckZero(), drop: 0, own: [] };
-    const attParts = wreckPartsFromLosses(c.attLoss, rnd), defParts = wreckPartsFromLosses(c.defLoss, rnd);
-    let attRest = attParts, defRest = defParts;
-    if (c.expel) { out.colony = wreckAddArr(attParts, defParts); attRest = wreckZero(); defRest = wreckZero(); }   // Vertreiben: alles auf den eigenen Planeten
-    else if (c.npc) { defRest = wreckZero(); }                                                                      // Piraten haben kein Lager (sie geben "Unbekannt" ab, s. u.)
-    else if (Number(c.planetOwnerId) >= 1000000) {
-        const a = wreckSplit(attRest, WRECK.colonyShare, rnd), d = wreckSplit(defRest, WRECK.colonyShare, rnd);
-        out.colony = wreckAddArr(a.part, d.part); attRest = a.rest; defRest = d.rest;
+    const carriers = c.carriers || [], guests = c.guests || [];
+    const lossSum = list => list.reduce((a, x) => a.map((n, i) => n + (Number((x.loss || [])[i]) || 0)), new Array(10).fill(0));
+    let rest = wreckZero();
+    if (c.expel) out.colony = wreckAddArr(wreckPartsFromLosses(lossSum(carriers), rnd), wreckPartsFromLosses(c.defLoss, rnd));   // Vertreiben: alles auf den eigenen Planeten
+    else {
+        rest = wreckAddArr(wreckLoadOwn(carriers, rnd), wreckLoadOwn(guests, rnd));
+        if (!c.npc) {   // Piraten haben kein Lager (sie geben "Unbekannt" ab, s. u.)
+            const defParts = wreckPartsFromLosses(c.defLoss, rnd), mine = Number(c.planetOwnerId) >= 1000000 ? wreckFit(defParts, c.hostCapacity).take : wreckZero();
+            out.colony = mine;
+            rest = wreckAddArr(rest, wreckSubArr(defParts, mine));
+            if (Number(c.planetOwnerId) >= 1000000) { const s = wreckSplit(rest, WRECK.colonyShare, rnd); out.colony = wreckAddArr(out.colony, s.part); rest = s.rest; }
+        }
     }
-    if (!c.expel && wreckSum(attRest) > 0 && c.towCapacity > 0) {
-        const want = wreckSplit(attRest, WRECK.towShare, rnd).part;
-        const fit = wreckFit(want, c.towCapacity);
-        out.tow = fit.take; attRest = wreckSubArr(attRest, fit.take);
+    const drops = carriers.map(() => 0);
+    if (c.npc && c.attackerWins && !c.expel) {   // §76: Universal-Teile werden wie die Beute geteilt
+        const n = Math.min(WRECK.npcDropMax, Math.ceil(wreckSum(c.defLoss) / WRECK.npcDropLossesPerPart));
+        const room = carriers.map(k => Math.floor(Math.max(0, (Number(k.capacity) || 0) - wreckWeight(k.load)) / WRECK.unknownWeight));
+        jointSplit(n, carriers.map((k, i) => ({ commanderId: k.commanderId, leader: k.leader, power: k.power, room: room[i] }))).forEach((x, i) => { drops[i] = x; });
+        out.drop = drops.reduce((a, b) => a + b, 0);
     }
-    let drop = wreckZero();
-    if (c.npc && c.attackerWins && !c.expel) {
-        let n = Math.min(WRECK.npcDropMax, Math.ceil(wreckSum(c.defLoss) / WRECK.npcDropLossesPerPart));
-        const free = Math.max(0, (Number(c.towCapacity) || 0) - wreckWeight(out.tow));
-        n = Math.max(0, Math.min(n, Math.floor(free / WRECK.unknownWeight)));
-        if (n > 0) { drop[4] = n; out.drop = n; }
-    }
-    out.field = c.expel ? wreckZero() : wreckAddArr(attRest, defRest);
+    out.field = rest;
     if (wreckSum(out.colony) > 0) await wreckStockAdd(pool, c.expel ? c.attackerCommanderId : c.planetOwnerId, c.destCoord, out.colony);
-    const carry = wreckAddArr(out.tow, drop);
-    if (wreckSum(carry) > 0) await wreckShipmentAdd(c.attackerFleet.fleetId + '-R', c.attackerCommanderId, c.attackerFleet.originCoord, carry, c.returnArriveAt);
-    if (wreckSum(out.field) > 0) await wreckFieldAdd(c.destCoord, out.field, now);
-    for (const o of (c.own || [])) {
+    const note = (o, parts) => {
+        const same = out.own.find(x => x.commanderId === Number(o.commanderId) && x.coord === String(o.coord));
+        if (same) same.parts = wreckAddArr(same.parts, parts); else out.own.push({ commanderId: Number(o.commanderId), coord: String(o.coord), parts });
+    };
+    for (const [i, k] of carriers.entries()) {
+        const load = k.load || wreckZero(), carry = load.slice(); carry[4] += drops[i];
+        k.used = wreckWeight(carry);
+        if (wreckSum(carry) <= 0) continue;
         try {
-            const parts = wreckPartsFromLosses(o.loss, rnd);
-            if (wreckSum(parts) <= 0) continue;
-            if (!o.coord) { await wreckFieldAdd(c.destCoord, parts, now); out.field = wreckAddArr(out.field, parts); continue; }   // Besitzer hat keinen Planeten mehr: Teile bleiben liegen
-            await wreckShipmentAdd(o.shipmentId, o.commanderId, o.coord, parts, o.arriveAt);
-            const same = out.own.find(x => x.commanderId === Number(o.commanderId) && x.coord === String(o.coord));
-            if (same) same.parts = wreckAddArr(same.parts, parts); else out.own.push({ commanderId: Number(o.commanderId), coord: String(o.coord), parts });
-        } catch (e) { console.error('[Wrackteile] Eigene Teile nicht gutgeschrieben:', o.commanderId, e.message); }
+            await wreckShipmentAdd(k.fleetId + '-R', k.commanderId, k.coord, carry, k.arriveAt);
+            if (k.leader) out.tow = wreckAddArr(out.tow, load); else if (wreckSum(load) > 0) note(k, load);
+            if (drops[i] > 0) { out.drops = out.drops || []; const d = out.drops.find(x => x.commanderId === Number(k.commanderId)); if (d) d.n += drops[i]; else out.drops.push({ commanderId: Number(k.commanderId), n: drops[i] }); }
+        } catch (e) { console.error('[Wrackteile] Ladung nicht gutgeschrieben:', k.fleetId, e.message); }
     }
+    for (const g of guests) {
+        if (wreckSum(g.load) <= 0) continue;
+        try {
+            if (!g.coord) { out.field = wreckAddArr(out.field, g.load); continue; }   // Besitzer hat keinen Planeten mehr: Teile bleiben liegen
+            await wreckShipmentAdd(g.shipmentId, g.commanderId, g.coord, g.load, g.arriveAt);
+            note(g, g.load);
+        } catch (e) { console.error('[Wrackteile] Eigene Teile nicht gutgeschrieben:', g.commanderId, e.message); }
+    }
+    if (wreckSum(out.field) > 0) await wreckFieldAdd(c.destCoord, out.field, now);
     return out;
+}
+
+// Jeder Commander laedt die Teile seiner eigenen Verluste auf seine ueberlebenden Containerschiffe (setzt je Flotte load). Rueckgabe: was liegen bleibt.
+function wreckLoadOwn(fleets, rnd) {
+    let left = wreckZero();
+    for (const id of new Set(fleets.map(f => Number(f.commanderId)))) {
+        const mine = fleets.filter(f => Number(f.commanderId) === id).sort((a, b) => (Number(b.capacity) || 0) - (Number(a.capacity) || 0));
+        let parts = wreckPartsFromLosses(mine.reduce((a, f) => a.map((n, i) => n + (Number((f.loss || [])[i]) || 0)), new Array(10).fill(0)), rnd);
+        for (const f of mine) { f.load = wreckFit(parts, f.capacity).take; parts = wreckSubArr(parts, f.load); }
+        left = wreckAddArr(left, parts);
+    }
+    return left;
 }
 
 // Ankunft der Bergungsflotte (Mission 11) mit WRECKPARTS=on. Rueckgabe: Rueckflug-Flotte (mit verlaengerter Zeit fuer die Arbeit).
@@ -17352,9 +17440,24 @@ async function jointRows(flightIds) {
     if (flightIds.length === 0) return [];
     return (await pool.query("SELECT * FROM attack_group_members WHERE flight_id = ANY($1::text[]) AND state = 'joined' ORDER BY joined_at, fleet_id", [flightIds])).rows;
 }
+// NEU 23.12.2026: Beim Umbenennen aendert sich nur der Name in den oeffentlichen Systemdaten, das Register behaelt den alten. Darum hier der aktuelle Name (1 Minute gemerkt).
+const jointNameCache = new Map();
+async function jointPlanetName(coord, ownerId, fallback) {
+    const hit = jointNameCache.get(coord);
+    if (hit && hit.ownerId === ownerId && Date.now() - hit.at < 60000) return hit.name;
+    let name = fallback;
+    try {
+        const info = await getPlanetOwnerInfo(coord);
+        if (info && Number(info.ownerCommanderId) === ownerId && String(info.planetName || '').trim()) name = info.planetName;
+    } catch (e) { return fallback; }
+    if (jointNameCache.size > 500) jointNameCache.clear();
+    jointNameCache.set(coord, { ownerId, name, at: Date.now() });
+    return name;
+}
 async function jointTarget(coord) {   // Besitzer des Ziels (Register)
     const r = (await pool.query('SELECT owner_commander_id, kind, owner_name, planet_name FROM planet_registry WHERE coord = $1', [coord])).rows[0];
-    return { ownerId: r ? Number(r.owner_commander_id) || 0 : 0, ownerName: r ? r.owner_name || '' : '', planetName: r ? r.planet_name || '' : '', human: !!r && r.kind === 'player' && Number(r.owner_commander_id) >= 1000000 };
+    const human = !!r && r.kind === 'player' && Number(r.owner_commander_id) >= 1000000;
+    return { ownerId: r ? Number(r.owner_commander_id) || 0 : 0, ownerName: r ? r.owner_name || '' : '', planetName: !r ? '' : human ? await jointPlanetName(coord, Number(r.owner_commander_id), r.planet_name || '') : r.planet_name || '', human };
 }
 async function jointLoad(playFabId) {
     const res = await playfabServer('/Server/GetUserData', { PlayFabId: playFabId, Keys: ['commander_data'] });
