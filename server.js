@@ -6516,6 +6516,7 @@ app.post('/notifyAttack', async (req, res) => {
             return res.json({ success: true, notified: false });
         }
 
+        const radar = await radarForLaunch(attackCaller.playFabId, fleetId, destinationCoord);   // NEU 23.12.2026: VOR dem Lesen des Verteidigers (kann ein paar Sekunden dauern)
         const defenderData = await playfabServer('/Server/GetUserData', {
             PlayFabId: ownerInfo.pfid,
             Keys: ['commander_data']
@@ -6536,7 +6537,7 @@ app.post('/notifyAttack', async (req, res) => {
             mailId: `M-${defenderCommander.commanderId}-${mailSeq}`,
             category: 2, // Military
             subject: joined ? `Verst\u00e4rkung beim Angriff auf ${destinationCoord}` : `Angriff auf ${destinationCoord}`,   // LOCALIZE
-            body: joined ? `${joined} Diese Flotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.` : `Achtung, du wirst angegriffen von ${attackerProf.name} (#${attackCaller.commanderId}). Die Angriffsflotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.`,
+            body: (joined ? `${joined} Diese Flotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.` : `Achtung, du wirst angegriffen von ${attackerProf.name} (#${attackCaller.commanderId}). Die Angriffsflotte n\u00e4hert sich von ${originCoord}, Ankunft in ${formatDurationText(remainingSeconds)}, um ${formatTimestamp(arrivalDate)}.`) + radarMailLine(radar),
             senderName: 'Milit\u00e4rkommando',
             senderId: 0,
             isRead: false,
@@ -17686,6 +17687,67 @@ app.get('/verband/incoming', async (req, res) => {
         res.json({ success: true, groups: out });
     } catch (e) { jointFail(res, 'incoming', e); }
 });
+
+// §76-RADAR (23.12.2026, Altan): Was sieht der Verteidiger von einer anfliegenden Angriffsflotte? Nur was SELBST fliegt: Traegerschiffe, Containerschiffe,
+// Jaeger ausserhalb der Traeger und andere Schiffe - je als Anzahl, ohne Typ. NIE: was angedockt ist, Kampfkraft, Ladung. Der Client bekommt nur diese vier Zahlen
+// (Fairplay: Verstecktes verlaesst den Server nicht). Spaeter setzen hier Forschungen zur Verschleierung / Aufklaerung an.
+// Andocken wie FlightModel.Dock: erst Kosmosjaeger (nur Traegerschiffe), dann Raumjaeger, Orbitaljaeger, Sonde, Annexionsschiff, Kernbombe. Von einem Kosmosjaeger
+// abgeschleppte Jaeger haengen aussen und sind sichtbar.
+function radarOf(fleet) {
+    const w = flightCounts(fleet && fleet.warships, 10), s = flightCounts(fleet && fleet.ships, 6);
+    let heavy = 0, bulk = 0;
+    for (let i = 3; i < 10; i++) heavy += w[i] * FLIGHT_WARSHIP_SLOTS.transport[i];
+    for (let i = 0; i < 6; i++) bulk += s[i] * FLIGHT_SHIP_SLOTS.transport[i];
+    const inHeavy = Math.min(w[2], Math.floor(heavy / FLIGHT_WARSHIP_SLOTS.use[2]));
+    let free = heavy - inHeavy * FLIGHT_WARSHIP_SLOTS.use[2] + bulk;
+    const outside = (count, use) => { const n = Math.min(count, Math.floor(free / use)); free -= n * use; return count - n; };
+    let fighters = w[2] - inHeavy;
+    fighters += outside(w[1], FLIGHT_WARSHIP_SLOTS.use[1]);
+    fighters += outside(w[0], FLIGHT_WARSHIP_SLOTS.use[0]);
+    let others = s[2] + s[3];
+    for (const i of [0, 4, 5]) others += outside(s[i], FLIGHT_SHIP_SLOTS.use[i]);
+    return { carriers: w.slice(3).reduce((a, b) => a + b, 0), containers: s[1], fighters, others };
+}
+function radarMailLine(r) {
+    return r ? `\nRadar: Trägerschiffe ${r.carriers}, Containerschiffe ${r.containers}, einzelne Jäger ${r.fighters}, andere Schiffe ${r.others}. Ladung unbekannt.` : '';   // LOCALIZE
+}
+// Fuer die Warn-Mail: der Client meldet den Start, waehrend er noch speichert - darum bis zu drei Blicke (jointOwnFleet). Ohne Ergebnis: Mail ohne Radar-Zeile.
+async function radarForLaunch(playFabId, fleetId, coord) {
+    try {
+        const own = await jointOwnFleet(playFabId, fleetId);
+        return own && String(own.fleet.destinationCoord) === String(coord) ? radarOf(own.fleet) : null;
+    } catch (e) { console.error('[Radar §76] Start:', e.message); return null; }
+}
+const radarCache = new Map();   // fleetId -> { until, radar } (eine fliegende Flotte aendert sich nicht)
+const radarAsked = new Map();   // commanderId -> Zeitpunkt der letzten Suche in den Spielerdaten
+app.get('/radar/incoming', async (req, res) => {
+    try {
+        const who = await marketIdentity(req);
+        if (!who) return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
+        const now = Date.now();
+        for (const [k, v] of radarCache) if (v.until < now) radarCache.delete(k);
+        const rows = (await pool.query('SELECT fleet_id, attacker_commander_id, expected_arrival_utc FROM attack_traces WHERE defender_commander_id = $1 AND expected_arrival_utc > now() AND combat_processed_at IS NULL ORDER BY expected_arrival_utc LIMIT 60', [who.commanderId])).rows;
+        const missing = rows.filter(r => !radarCache.has(r.fleet_id));
+        if (missing.length > 0 && now - (radarAsked.get(who.commanderId) || 0) >= 4000) {
+            radarAsked.set(who.commanderId, now);
+            if (radarAsked.size > 2000) radarAsked.clear();
+            const attackers = [...new Set(missing.map(r => Number(r.attacker_commander_id)))].slice(0, 10);
+            const ids = (await pool.query('SELECT commander_id, playfab_id FROM commander_highscore WHERE commander_id = ANY($1::int[])', [attackers])).rows;
+            for (const a of ids) {
+                try {
+                    const acc = await jointLoad(a.playfab_id);
+                    for (const r of missing) {
+                        if (Number(r.attacker_commander_id) !== Number(a.commander_id)) continue;
+                        const f = acc && jointFleetIn(acc.commander, r.fleet_id);
+                        if (f) radarCache.set(r.fleet_id, { until: new Date(r.expected_arrival_utc).getTime() + 60000, radar: radarOf(f) });
+                    }
+                } catch (e) { console.error('[Radar §76] Angreifer ' + a.commander_id + ':', e.message); }
+            }
+        }
+        res.json({ success: true, fleets: rows.filter(r => radarCache.has(r.fleet_id)).map(r => Object.assign({ fleetId: r.fleet_id }, radarCache.get(r.fleet_id).radar)) });
+    } catch (e) { jointFail(res, 'radar', e); }
+});
+// §76-RADAR-ENDE
 
 // ---- Ansicht fuer den Client. Genaue Schiffszahlen je Typ sehen nur Teilnehmer; wer nur die Flugnummer hat, sieht Gesamtzahlen. ----
 async function jointView(group, rows, viewerId, target) {
