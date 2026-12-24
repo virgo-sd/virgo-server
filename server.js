@@ -1183,6 +1183,10 @@ async function initDatabase() {
         await pool.query(`ALTER TABLE alliance_relationships ADD COLUMN IF NOT EXISTS requested_by INTEGER;`);
         await pool.query(`ALTER TABLE alliance_relationships ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;`);
 
+        // NEU 24.12.2026 (Altan, Beziehungen): Schonfrist nach einer Kuendigung, Verlaengerung mit Zustimmung beider Seiten, Erinnerung vor dem Ablauf
+        await pool.query(`ALTER TABLE player_relationships ADD COLUMN IF NOT EXISTS truce_until TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS renew_by INTEGER, ADD COLUMN IF NOT EXISTS expiry_warned_at TIMESTAMPTZ;`);
+        await pool.query(`ALTER TABLE alliance_relationships ADD COLUMN IF NOT EXISTS truce_until TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS renew_by INTEGER, ADD COLUMN IF NOT EXISTS renew_type TEXT, ADD COLUMN IF NOT EXISTS expiry_warned_at TIMESTAMPTZ;`);
+
         // NEU (22.08.): Bewerbungssystem — echte Zustimmungspflicht statt
         // direktem Beitritt. UNIQUE(alliance_id, commander_id) verhindert
         // doppelte Bewerbungen bei derselben Allianz (erneutes Bewerben
@@ -2519,6 +2523,36 @@ async function combatBlockedByAlliance(attackerId, ownerId) {
     if (!mine) return false;
     const theirs = await getAllianceIdForCommander(ownerId);
     return !!theirs && Number(mine) === Number(theirs);
+}
+
+// NEU 24.12.2026 (Altan, Beziehungen): Darf dieser Spieler den anderen angreifen? '' = ja, sonst der Grund:
+// 'member' eigene Allianz | 'friend' Freundschaft | 'ally' verbuendete Allianz | 'nap' Nichtangriffspakt | 'truce' 24 h Schonfrist nach einer Kuendigung.
+// Rangfolge: eigene Allianz, dann Krieg (persoenlich oder der Allianzen; eine Freundschaft ruht so lange), dann Freundschaft/Buendnis/Pakt.
+async function relationAttackBlock(attackerId, ownerId) {
+    const a = Number(attackerId), b = Number(ownerId);
+    if (!(a >= 1000000) || !(b >= 1000000) || a === b) return '';
+    if (await combatBlockedByAlliance(a, b)) return 'member';
+    if (await combatWarBetween(a, b)) return '';
+    const [x, y] = orderIds(a, b);
+    const pr = (await pool.query('SELECT status, truce_until > now() AS truce FROM player_relationships WHERE commander_id_a = $1 AND commander_id_b = $2', [x, y])).rows[0];
+    if (pr && pr.status === 'friend') return 'friend';
+    const ma = await getAllianceIdForCommander(a), mb = await getAllianceIdForCommander(b);
+    if (ma && mb) {
+        const [p, q] = orderIds(Number(ma), Number(mb));
+        const ar = (await pool.query('SELECT status, truce_until > now() AS truce FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [p, q])).rows[0];
+        if (ar && (ar.status === 'ally' || ar.status === 'nap')) return ar.status;
+        if (ar && ar.truce) return 'truce';
+    }
+    return pr && pr.truce ? 'truce' : '';
+}
+
+function relationBlockText(reason) {
+    if (reason === 'member') return 'Das Ziel gehört einem Mitglied deiner Allianz.';                                          // LOCALIZE
+    if (reason === 'friend') return 'Das Ziel gehört einem deiner Freunde.';                                                   // LOCALIZE
+    if (reason === 'ally') return 'Das Ziel gehört einer verbündeten Allianz.';                                                // LOCALIZE
+    if (reason === 'nap') return 'Mit der Allianz des Ziels besteht ein Nichtangriffspakt.';                                   // LOCALIZE
+    if (reason === 'truce') return 'Nach dem Ende einer Freundschaft oder eines Bündnisses gilt 24 Stunden Schonfrist.';       // LOCALIZE
+    return '';
 }
 
 // -------------------------------------------------------
@@ -3865,9 +3899,92 @@ app.get('/relationships/:commanderId', async (req, res) => {
             'SELECT * FROM player_relationships WHERE commander_id_a = $1 OR commander_id_b = $1 ORDER BY established_at DESC',
             [commanderId]
         );
-        res.json({ success: true, relationships: result.rows });
+        let alliance = null;   // NEU 24.12.2026: Mitglieder, Buendnisse, Pakte und Kriege der eigenen Allianz (nur fuer einen selbst)
+        if (requesterId === commanderId) { try { alliance = await relationAllianceInfo(commanderId); } catch (e) { console.error('[Beziehungen] Allianz-Ebene:', e.message); } }
+        res.json({ success: true, relationships: result.rows, alliance });
     } catch (error) {
         console.error('[Server] relationships GET Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+
+// NEU 24.12.2026 (Altan, Beziehungen): alles, was der Client braucht, um jeden Spieler als freundlich/neutral/feindlich zu zeigen
+async function relationAllianceInfo(me) {
+    const mine = await getAllianceIdForCommander(me);
+    if (!mine) return null;
+    const rows = (await pool.query("SELECT alliance_id_a, alliance_id_b, status, expires_at FROM alliance_relationships WHERE (alliance_id_a = $1 OR alliance_id_b = $1) AND status IN ('war', 'ally', 'nap')", [mine])).rows;
+    const treaties = rows.map(r => ({ allianceId: Number(r.alliance_id_a) === Number(mine) ? Number(r.alliance_id_b) : Number(r.alliance_id_a), status: r.status, expiresAt: r.expires_at ? new Date(r.expires_at).toISOString() : '', tag: '', name: '', members: [] }));
+    const ids = [Number(mine)].concat(treaties.map(t => t.allianceId));
+    const members = (await pool.query('SELECT alliance_id, commander_id FROM alliance_members WHERE alliance_id = ANY($1::int[])', [ids])).rows;
+    const names = (await pool.query('SELECT id, tag, name FROM alliances WHERE id = ANY($1::int[])', [ids])).rows;
+    for (const t of treaties) {
+        const n = names.find(x => Number(x.id) === t.allianceId);
+        if (n) { t.tag = n.tag; t.name = n.name; }
+        t.members = members.filter(m => Number(m.alliance_id) === t.allianceId).map(m => Number(m.commander_id));
+    }
+    return { allianceId: Number(mine), members: members.filter(m => Number(m.alliance_id) === Number(mine)).map(m => Number(m.commander_id)), treaties };
+}
+
+// NEU 24.12.2026 (Altan): zweite Ebene. Ist das Ziel mit einem MEINER Freunde oder Verbuendeten verbunden? Nur ein Hinweis vor dem Angriff, keine Sperre.
+//   allyAlly   = meine verbuendete Allianz ist mit seiner Allianz verbuendet     friendFriend = mein Freund ist mit ihm befreundet
+//   friendMate = mein Freund ist in seiner Allianz                               friendAlly   = die Allianz meines Freundes ist mit seiner verbuendet
+//   mateFriend = ein Mitglied meiner Allianz ist mit ihm befreundet
+async function relationSecondLevel(me, target) {
+    const friendsOf = async id => (await pool.query("SELECT commander_id_a, commander_id_b FROM player_relationships WHERE status = 'friend' AND (commander_id_a = $1 OR commander_id_b = $1)", [id])).rows
+        .map(r => Number(r.commander_id_a) === Number(id) ? Number(r.commander_id_b) : Number(r.commander_id_a));
+    const alliesOf = async al => al ? (await pool.query("SELECT alliance_id_a, alliance_id_b FROM alliance_relationships WHERE status = 'ally' AND (alliance_id_a = $1 OR alliance_id_b = $1)", [al])).rows
+        .map(r => Number(r.alliance_id_a) === Number(al) ? Number(r.alliance_id_b) : Number(r.alliance_id_a)) : [];
+    const mine = Number(await getAllianceIdForCommander(me)) || 0, theirs = Number(await getAllianceIdForCommander(target)) || 0;
+    const [myFriends, hisFriends, myAllies, hisAllies] = [await friendsOf(me), await friendsOf(target), await alliesOf(mine), await alliesOf(theirs)];
+    const people = [...new Set(myFriends.concat(hisFriends))].filter(id => id !== Number(me) && id !== Number(target));
+    const allianceOf = new Map(), nameOf = new Map(), tagOf = new Map();
+    if (people.length) {
+        (await pool.query('SELECT commander_id, alliance_id FROM alliance_members WHERE commander_id = ANY($1::int[])', [people])).rows.forEach(r => allianceOf.set(Number(r.commander_id), Number(r.alliance_id)));
+        (await pool.query('SELECT commander_id, commander_name FROM commander_highscore WHERE commander_id = ANY($1::int[])', [people])).rows.forEach(r => nameOf.set(Number(r.commander_id), r.commander_name));
+    }
+    const bridge = myAllies.filter(id => hisAllies.includes(id));
+    if (bridge.length) (await pool.query('SELECT id, tag, name FROM alliances WHERE id = ANY($1::int[])', [bridge])).rows.forEach(r => tagOf.set(Number(r.id), '[' + r.tag + '] ' + r.name));
+    const out = bridge.map(id => ({ kind: 'allyAlly', id, name: tagOf.get(id) || '' }));
+    for (const id of people) {
+        const al = allianceOf.get(id) || 0, friend = myFriends.includes(id);
+        let kind = '';
+        if (friend && hisFriends.includes(id)) kind = 'friendFriend';
+        else if (friend && theirs && al === theirs) kind = 'friendMate';
+        else if (friend && al && hisAllies.includes(al)) kind = 'friendAlly';
+        else if (!friend && mine && al === mine) kind = 'mateFriend';
+        if (kind) out.push({ kind, id, name: nameOf.get(id) || '' });
+    }
+    return out;
+}
+
+app.get('/relationships/hint/:targetId', async (req, res) => {
+    const caller = await requireCaller(req, res); if (!caller) return;
+    const target = parseInt(req.params.targetId, 10);
+    if (!(target >= 1000000) || target === Number(caller.commanderId)) return res.json({ success: true, block: '', links: [] });
+    try {
+        res.json({ success: true, block: await relationAttackBlock(caller.commanderId, target), links: (await relationSecondLevel(caller.commanderId, target)).slice(0, 3) });
+    } catch (e) {
+        console.error('[Beziehungen] Hinweis:', e.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+
+// NEU 24.12.2026 (Altan): Freundschaften halten 30 Tage. Verlaengern braucht beide: der Erste fragt an, mit dem Klick des Zweiten laufen wieder volle 30 Tage.
+app.post('/relationships/renew', async (req, res) => {
+    const { commanderId, targetCommanderId } = req.body;
+    if (!commanderId || !targetCommanderId) return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
+    const caller = await requireCaller(req, res, { commanderId }); if (!caller) return;
+    const [a, b] = orderIds(Number(commanderId), Number(targetCommanderId));
+    try {
+        const done = await pool.query(
+            `UPDATE player_relationships SET expires_at = now() + interval '30 days', renew_by = NULL, expiry_warned_at = NULL
+             WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' AND renew_by = $3 RETURNING *`, [a, b, Number(targetCommanderId)]);
+        if (done.rows.length) return res.json({ success: true, renewed: true, relationship: done.rows[0] });
+        const asked = await pool.query("UPDATE player_relationships SET renew_by = $3 WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' RETURNING *", [a, b, Number(commanderId)]);
+        if (!asked.rows.length) return res.status(400).json({ success: false, error: 'Ihr seid nicht (mehr) befreundet.' });   // LOCALIZE
+        res.json({ success: true, renewed: false, relationship: asked.rows[0] });
+    } catch (error) {
+        console.error('[Server] relationships/renew Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
     }
 });
@@ -3911,7 +4028,7 @@ app.post('/relationships/friend-request/:id/accept', async (req, res) => {
     try {
         const result = await pool.query(
             `UPDATE player_relationships SET status = 'friend', established_at = now(),
-                expires_at = now() + interval '30 days'
+                expires_at = now() + interval '30 days', renew_by = NULL, expiry_warned_at = NULL, truce_until = NULL
              WHERE id = $1 AND status = 'friend_request_pending' AND requested_by != $2
                AND (commander_id_a = $2 OR commander_id_b = $2)
              RETURNING *`,
@@ -3950,7 +4067,7 @@ app.post('/relationships/end-friendship', async (req, res) => {
 
     try {
         await pool.query(
-            "UPDATE player_relationships SET status = 'neutral' WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend'",
+            "UPDATE player_relationships SET status = 'neutral', expires_at = NULL, renew_by = NULL, truce_until = now() + interval '24 hours' WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend'",   // 24.12.2026: 24 h Schonfrist
             [a, b]
         );
         res.json({ success: true });
@@ -3973,6 +4090,13 @@ app.post('/relationships/declare-war', async (req, res) => {
         // NEU 24.12.2026 (Altan): kein Krieg gegen Mitglieder der eigenen Allianz
         if (await combatBlockedByAlliance(commanderId, targetCommanderId))
             return res.status(400).json({ success: false, error: 'Ihr seid in derselben Allianz. Krieg gegen eigene Mitglieder ist nicht möglich.' });   // LOCALIZE
+
+        // NEU 24.12.2026 (Altan, Beziehungen): Krieg nur aus der Neutralitaet heraus - Buendnis oder Pakt der Allianzen und die Schonfrist gehen vor
+        const warBlock = await relationAttackBlock(commanderId, targetCommanderId);
+        if (warBlock === 'ally' || warBlock === 'nap' || warBlock === 'truce')
+            return res.status(400).json({ success: false, error: warBlock === 'truce' ? relationBlockText('truce') : warBlock === 'ally'
+                ? 'Eure Allianzen sind verbündet. Solange das Bündnis gilt, ist kein Krieg möglich.'                          // LOCALIZE
+                : 'Eure Allianzen haben einen Nichtangriffspakt. Solange er gilt, ist kein Krieg möglich.' });               // LOCALIZE
 
         const warCountResult = await pool.query(
             "SELECT COUNT(*) AS cnt FROM player_relationships WHERE (commander_id_a = $1 OR commander_id_b = $1) AND status = 'war'",
@@ -4044,7 +4168,7 @@ app.get('/alliance-relationships/:allianceId', async (req, res) => {
 
     try {
         const result = await pool.query(
-            'SELECT * FROM alliance_relationships WHERE alliance_id_a = $1 OR alliance_id_b = $1',
+            'SELECT r.*, a.tag AS tag_a, a.name AS name_a, b.tag AS tag_b, b.name AS name_b FROM alliance_relationships r LEFT JOIN alliances a ON a.id = r.alliance_id_a LEFT JOIN alliances b ON b.id = r.alliance_id_b WHERE r.alliance_id_a = $1 OR r.alliance_id_b = $1',
             [allianceId]
         );
         res.json({ success: true, relationships: result.rows });
@@ -4067,21 +4191,54 @@ app.post('/alliance-relationships/declare-war', async (req, res) => {
     const [a, b] = orderIds(allianceId, targetAllianceId);
 
     try {
-        const prevWar = await pool.query('SELECT status FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54): AGI meldet nur NEUE Kriege
+        const prevWar = await pool.query('SELECT status, truce_until > now() AS truce FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54): AGI meldet nur NEUE Kriege
+        // NEU 24.12.2026 (Altan, Beziehungen): Krieg nur aus der Neutralitaet heraus
+        const before = prevWar.rows[0] || {};
+        if (before.status === 'war') return res.status(400).json({ success: false, error: 'Bereits im Krieg.' });
+        if (before.status === 'ally' || before.status === 'nap') return res.status(400).json({ success: false, error: 'Beendet zuerst euer Bündnis oder euren Pakt, bevor ihr Krieg erklärt.' });   // LOCALIZE
+        if (before.truce) return res.status(400).json({ success: false, error: relationBlockText('truce') });
         const result = await pool.query(
-            `INSERT INTO alliance_relationships (alliance_id_a, alliance_id_b, status)
-             VALUES ($1, $2, 'war')
-             ON CONFLICT (alliance_id_a, alliance_id_b) DO UPDATE SET status = 'war', established_at = now()
+            `INSERT INTO alliance_relationships (alliance_id_a, alliance_id_b, status, requested_by)
+             VALUES ($1, $2, 'war', $3)
+             ON CONFLICT (alliance_id_a, alliance_id_b) DO UPDATE SET status = 'war', requested_by = $3, established_at = now(), expires_at = NULL, renew_by = NULL, renew_type = NULL
              RETURNING *`,
-            [a, b]
+            [a, b, allianceId]
         );
-        if (!(prevWar.rows[0] && prevWar.rows[0].status === 'war')) agiAllianceEvent('war', allianceId, targetAllianceId);
+        agiAllianceEvent('war', allianceId, targetAllianceId);
+        relationTellThirdParties(allianceId, targetAllianceId);
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] alliance-relationships/declare-war Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
     }
 });
+
+// NEU 24.12.2026 (Altan, Beziehungen): Meldungen im Allianzchat. Fehler hier beruehren die eigentliche Aktion nie.
+async function relationAllianceNames(ids) {
+    const m = new Map();
+    (await pool.query('SELECT id, tag, name FROM alliances WHERE id = ANY($1::int[])', [ids.map(Number)])).rows.forEach(r => m.set(Number(r.id), '[' + r.tag + '] ' + r.name));
+    return m;
+}
+async function relationTellPartner(fromId, toId, kind) {
+    try {
+        const from = (await relationAllianceNames([fromId])).get(Number(fromId)) || '';
+        const text = kind === 'ally' ? `Diplomatie: Die Allianz ${from} schlägt euch ein Bündnis vor.`                              // LOCALIZE
+            : kind === 'nap' ? `Diplomatie: Die Allianz ${from} schlägt euch einen Nichtangriffspakt vor.`                         // LOCALIZE
+            : kind === 'renew' ? `Diplomatie: Die Allianz ${from} möchte euren Pakt verlängern.`                                   // LOCALIZE
+            : `Diplomatie: Die Allianz ${from} hat euren Pakt beendet. Es gilt 24 Stunden Schonfrist.`;                            // LOCALIZE
+        await allianceChatSystem(Number(toId), null, '', text);
+    } catch (e) { console.error('[Beziehungen] Meldung:', e.message); }
+}
+// Verbuendete der beiden Kriegsparteien bleiben neutral und werden nur informiert.
+async function relationTellThirdParties(attackerId, defenderId) {
+    try {
+        const rows = (await pool.query("SELECT alliance_id_a, alliance_id_b FROM alliance_relationships WHERE status = 'ally' AND (alliance_id_a = ANY($1::int[]) OR alliance_id_b = ANY($1::int[]))", [[Number(attackerId), Number(defenderId)]])).rows;
+        const third = [...new Set(rows.flatMap(r => [Number(r.alliance_id_a), Number(r.alliance_id_b)]))].filter(id => id !== Number(attackerId) && id !== Number(defenderId));
+        const names = await relationAllianceNames([attackerId, defenderId]);
+        for (const id of third) await allianceChatSystem(id, null, '', `Diplomatie: Die Allianz ${names.get(Number(attackerId)) || ''} hat der Allianz ${names.get(Number(defenderId)) || ''} den Krieg erklärt. Ihr bleibt neutral und entscheidet selbst.`);   // LOCALIZE
+        await allianceChatSystem(Number(defenderId), null, '', `Diplomatie: Die Allianz ${names.get(Number(attackerId)) || ''} hat euch den Krieg erklärt.`);   // LOCALIZE
+    } catch (e) { console.error('[Beziehungen] Meldung an Dritte:', e.message); }
+}
 
 app.post('/alliance-relationships/declare-peace', async (req, res) => {
     const { allianceId, targetAllianceId } = req.body;
@@ -4098,11 +4255,13 @@ app.post('/alliance-relationships/declare-peace', async (req, res) => {
     try {
         const prevRel = await pool.query('SELECT status FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54)
         const result = await pool.query(
-            `UPDATE alliance_relationships SET status = 'neutral', established_at = now()
-             WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *`,
+            `UPDATE alliance_relationships SET status = 'neutral', established_at = now(), requested_by = NULL, expires_at = NULL, renew_by = NULL, renew_type = NULL,
+                 truce_until = CASE WHEN status IN ('ally', 'nap') THEN now() + interval '24 hours' ELSE truce_until END
+             WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *`,   // 24.12.2026: 24 h Schonfrist nach einer Kuendigung
             [a, b]
         );
         if (prevRel.rows[0] && prevRel.rows[0].status === 'war') agiAllianceEvent('peace', allianceId, targetAllianceId);
+        else if (prevRel.rows[0] && (prevRel.rows[0].status === 'ally' || prevRel.rows[0].status === 'nap')) relationTellPartner(allianceId, targetAllianceId, 'ended');
         res.json({ success: true, relationship: result.rows[0] || null });
     } catch (error) {
         console.error('[Server] alliance-relationships/declare-peace Fehler:', error.message);
@@ -4326,6 +4485,19 @@ app.post('/alliance-relationships/propose', async (req, res) => {
             return res.status(403).json({ success: false, error: 'Keine Berechtigung, Bündnisse vorzuschlagen.' });
 
         const [a, b] = orderIds(allianceId, targetAllianceId);
+        // NEU 24.12.2026 (Altan, Beziehungen): Ein Vorschlag aendert nie einen bestehenden Zustand (vorher beendete er still Krieg oder Buendnis).
+        const cur = (await pool.query('SELECT * FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b])).rows[0];
+        if (cur && cur.status === 'war') return res.status(400).json({ success: false, error: 'Eure Allianzen sind im Krieg. Schließt zuerst Frieden.' });   // LOCALIZE
+        if (cur && cur.status.endsWith('_pending') && Number(cur.requested_by) !== Number(allianceId))
+            return res.status(400).json({ success: false, error: 'Diese Allianz hat euch schon einen Vorschlag gemacht. Bitte beantwortet ihn.' });   // LOCALIZE
+        if (cur && (cur.status === 'ally' || cur.status === 'nap')) {      // Verlaengern (oder aus dem Pakt ein Buendnis machen): gilt erst, wenn die andere Seite zustimmt
+            if (cur.renew_by && Number(cur.renew_by) !== Number(allianceId))
+                return res.status(400).json({ success: false, error: 'Diese Allianz hat euch schon einen Vorschlag gemacht. Bitte beantwortet ihn.' });
+            if (cur.status === 'ally' && type === 'nap') return res.status(400).json({ success: false, error: 'Ihr seid bereits verbündet.' });   // LOCALIZE
+            const asked = await pool.query('UPDATE alliance_relationships SET renew_by = $3, renew_type = $4 WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *', [a, b, allianceId, type]);
+            if (!cur.renew_by) relationTellPartner(allianceId, targetAllianceId, type === cur.status ? 'renew' : type);
+            return res.json({ success: true, relationship: asked.rows[0] });
+        }
         const result = await pool.query(
             `INSERT INTO alliance_relationships (alliance_id_a, alliance_id_b, status, requested_by, established_at, expires_at)
              VALUES ($1, $2, $3, $4, now(), NULL)
@@ -4334,6 +4506,7 @@ app.post('/alliance-relationships/propose', async (req, res) => {
              RETURNING *`,
             [a, b, `${type}_pending`, allianceId]
         );
+        if (!cur || cur.status !== `${type}_pending`) relationTellPartner(allianceId, targetAllianceId, type);
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] alliance-relationships/propose Fehler:', error.message);
@@ -4355,6 +4528,18 @@ app.post('/alliance-relationships/respond', async (req, res) => {
             'SELECT * FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2',
             [a, b]
         );
+        // NEU 24.12.2026 (Altan, Beziehungen): Antwort auf eine Verlaengerung (der laufende Pakt bleibt bei einer Ablehnung bis zum Ablauf bestehen)
+        const open = existing.rows[0];
+        if (open && (open.status === 'ally' || open.status === 'nap') && open.renew_by) {
+            if (Number(open.renew_by) === Number(allianceId)) return res.status(400).json({ success: false, error: 'Eigene Anfrage kann nicht selbst beantwortet werden.' });
+            const upgraded = accept && open.renew_type !== open.status;
+            const done = accept
+                ? await pool.query("UPDATE alliance_relationships SET status = renew_type, expires_at = now() + interval '30 days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND renew_by IS NOT NULL RETURNING *", [a, b])
+                : await pool.query('UPDATE alliance_relationships SET renew_by = NULL, renew_type = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *', [a, b]);
+            if (!done.rows.length) return res.status(400).json({ success: false, error: 'Keine offene Anfrage gefunden.' });
+            if (upgraded) agiAllianceEvent(open.renew_type, allianceId, targetAllianceId);
+            return res.json({ success: true, relationship: done.rows[0] });
+        }
         if (existing.rows.length === 0 || !existing.rows[0].status.endsWith('_pending'))
             return res.status(400).json({ success: false, error: 'Keine offene Anfrage gefunden.' });
         if (existing.rows[0].requested_by === allianceId)
@@ -4365,7 +4550,7 @@ app.post('/alliance-relationships/respond', async (req, res) => {
         if (accept) {
             const result = await pool.query(
                 `UPDATE alliance_relationships
-                 SET status = $3, established_at = now(), expires_at = now() + interval '30 days'
+                 SET status = $3, established_at = now(), expires_at = now() + interval '30 days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL, truce_until = NULL
                  WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *`,
                 [a, b, type]
             );
@@ -5679,7 +5864,8 @@ async function dmRelations(me, otherIds) {
     for (const id of ids) {
         const p = personal.get(id), oa = allianceOf.get(id) || 0, t = oa ? treaty.get(oa) : undefined;
         let rel = 'none';
-        if (p === 'war' || t === 'war') rel = 'war';
+        if (p !== 'friend' && myAlliance && oa === myAlliance) rel = 'member';   // 24.12.2026: in der eigenen Allianz gibt es keinen Krieg
+        else if (p === 'war' || t === 'war') rel = 'war';
         else if (p === 'friend') rel = 'friend';
         else if (myAlliance && oa === myAlliance) rel = 'member';
         else if (t === 'ally') rel = 'ally';
@@ -6888,18 +7074,58 @@ async function updateAllianceHighscore(log) {
 // serverTick mit (alle 5 Minuten), Ablauf ist also spätestens 5 Minuten
 // nach dem tatsächlichen Ablaufzeitpunkt wirksam.
 // -------------------------------------------------------
+// ERWEITERT 24.12.2026 (Altan: "wer Beziehungen nicht pflegt, faellt in die Neutralitaet"): gilt jetzt auch fuer Buendnisse und Pakte der Allianzen.
+// Rund 3 Tage vorher kommt EINE Erinnerung (Freunde per Mail, Allianzen im Allianzchat). Ohne Erinnerung laeuft nichts ab: laengst ueberfaellige Buendnisse
+// (der Ablauf wurde frueher nie geprueft) bekommen so noch 3 Tage Zeit.
 async function expireOldFriendships(log) {
     try {
-        const result = await pool.query(`
-            UPDATE player_relationships
-            SET status = 'neutral', expires_at = NULL
-            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now()
-            RETURNING commander_id_a, commander_id_b
-        `);
-        if (result.rows.length > 0)
-            log.push(`Freundschaften abgelaufen: ${result.rows.length}`);
+        const warned = (await pool.query(`
+            UPDATE player_relationships SET expiry_warned_at = now()
+            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now() + interval '3 days' AND expiry_warned_at IS NULL
+            RETURNING commander_id_a, commander_id_b`)).rows;
+        const gone = (await pool.query(`
+            UPDATE player_relationships SET status = 'neutral', expires_at = NULL, renew_by = NULL
+            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '70 hours'
+            RETURNING commander_id_a, commander_id_b`)).rows;
+        const ids = [...new Set(warned.concat(gone).flatMap(r => [Number(r.commander_id_a), Number(r.commander_id_b)]))];
+        const names = new Map();
+        if (ids.length) (await pool.query('SELECT commander_id, commander_name FROM commander_highscore WHERE commander_id = ANY($1::int[])', [ids])).rows.forEach(r => names.set(Number(r.commander_id), r.commander_name));
+        const who = id => `${names.get(Number(id)) || 'Commander'} (ID ${id})`;
+        for (const r of warned) for (const [me, other] of [[r.commander_id_a, r.commander_id_b], [r.commander_id_b, r.commander_id_a]])
+            await stationedMailTo(me, 'Freundschaft läuft aus', `Deine Freundschaft mit ${who(other)} läuft in etwa drei Tagen aus. Wenn ihr sie beide im Spielerprofil verlängert, gilt sie weitere 30 Tage. Sonst seid ihr danach wieder neutral.`, 1);   // LOCALIZE
+        for (const r of gone) for (const [me, other] of [[r.commander_id_a, r.commander_id_b], [r.commander_id_b, r.commander_id_a]])
+            await stationedMailTo(me, 'Freundschaft ausgelaufen', `Deine Freundschaft mit ${who(other)} ist ausgelaufen. Ihr seid jetzt neutral zueinander.`, 1);   // LOCALIZE
+        if (gone.length > 0) log.push(`Freundschaften abgelaufen: ${gone.length}`);
     } catch (e) {
         log.push(`Freundschafts-Ablauf Fehler: ${e.message}`);
+    }
+    try {
+        const warned = (await pool.query(`
+            UPDATE alliance_relationships SET expiry_warned_at = now()
+            WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() + interval '3 days' AND expiry_warned_at IS NULL
+            RETURNING alliance_id_a, alliance_id_b`)).rows;
+        const gone = (await pool.query(`
+            UPDATE alliance_relationships SET status = 'neutral', expires_at = NULL, requested_by = NULL, renew_by = NULL, renew_type = NULL
+            WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '70 hours'
+            RETURNING alliance_id_a, alliance_id_b`)).rows;
+        const names = warned.length + gone.length ? await relationAllianceNames([...new Set(warned.concat(gone).flatMap(r => [r.alliance_id_a, r.alliance_id_b]))]) : new Map();
+        for (const r of warned) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]])
+            await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} läuft in etwa drei Tagen aus. Verlängert ihn gemeinsam, sonst seid ihr danach neutral.`);   // LOCALIZE
+        for (const r of gone) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]])
+            await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} ist ausgelaufen. Ihr seid jetzt neutral.`);   // LOCALIZE
+        if (gone.length > 0) log.push(`Buendnisse abgelaufen: ${gone.length}`);
+
+        // Persoenliche Kriege enden, sobald beide in derselben oder in verbuendeten Allianzen sind (Beitritt oder neues Buendnis)
+        const peace = await pool.query(`
+            UPDATE player_relationships r SET status = 'neutral', expires_at = NULL
+            FROM alliance_members m1, alliance_members m2
+            WHERE r.status = 'war' AND m1.commander_id = r.commander_id_a AND m2.commander_id = r.commander_id_b
+              AND (m1.alliance_id = m2.alliance_id OR EXISTS (SELECT 1 FROM alliance_relationships ar WHERE ar.status = 'ally'
+                   AND ar.alliance_id_a = LEAST(m1.alliance_id, m2.alliance_id) AND ar.alliance_id_b = GREATEST(m1.alliance_id, m2.alliance_id)))
+            RETURNING r.id`);
+        if (peace.rows.length > 0) log.push(`Kriege durch gemeinsame Allianz/Buendnis beendet: ${peace.rows.length}`);
+    } catch (e) {
+        log.push(`Buendnis-Ablauf Fehler: ${e.message}`);
     }
 }
 
@@ -8699,9 +8925,12 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // wie der Angreifer, kommt es zu keinem Kampf - die Flotte fliegt unveraendert heim. Kann die Allianz nicht geprueft werden, geht der Angriff weiter (nie blockieren).
     if (!expelMode && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && Number(ownerInfo.ownerCommanderId) !== Number(attackerCommander.commanderId)) {
         try {
-            if (await combatBlockedByAlliance(attackerCommander.commanderId, ownerInfo.ownerCommanderId)) {
+            const relationBlock = await relationAttackBlock(attackerCommander.commanderId, ownerInfo.ownerCommanderId);   // 24.12.2026 (Altan): auch Freunde, Verbuendete, Paktpartner, Schonfrist
+            if (relationBlock) {
                 await upsertAttackTrace(attackerFleet.fleetId, { combat_processed_at: new Date(), combat_success: false });
-                await sendMail(attackerCommander, 'Angriff abgebrochen', `Auf ${destCoord} wohnt ${ownerInfo.ownerName || 'ein Mitglied deiner Allianz'}. Allianzmitglieder greifen einander nicht an - deine Flotte kehrt zurück.`, 1);   // LOCALIZE
+                await sendMail(attackerCommander, 'Angriff abgebrochen', relationBlock === 'member'
+                    ? `Auf ${destCoord} wohnt ${ownerInfo.ownerName || 'ein Mitglied deiner Allianz'}. Allianzmitglieder greifen einander nicht an - deine Flotte kehrt zurück.`
+                    : `Kein Angriff auf ${destCoord}: ${relationBlockText(relationBlock)} Deine Flotte kehrt zurück.`, 1);   // LOCALIZE
                 return buildReturnFleet(attackerFleet, now, [...attackerFleet.warships], attackerFleet.ressources || [0,0,0,0,0]);
             }
         } catch (e) { log.push(`Allianzpruefung nicht moeglich: ${e.message}`); }
@@ -17487,7 +17716,8 @@ async function jointFleetProblem(group, commanderId, fleet, commander, target, n
     if (!Number.isFinite(diff) || Math.abs(diff) > JOINT_ARRIVAL_TOLERANCE_MS) return 'Deine Flotte kommt nicht zur selben Zeit an wie der Verband.';   // LOCALIZE
     if (!arriving && Date.parse(fleet.arrivalUtc) <= now.getTime()) return 'Der Verband ist schon angekommen.';                          // LOCALIZE
     if (target.ownerId === Number(commanderId)) return 'Das Ziel ist dein eigener Planet.';                                               // LOCALIZE
-    if (target.human && await combatBlockedByAlliance(commanderId, target.ownerId)) return 'Das Ziel gehört einem Mitglied deiner Allianz.';   // LOCALIZE
+    const relationBlock = target.human ? await relationAttackBlock(commanderId, target.ownerId) : '';
+    if (relationBlock) return relationBlockText(relationBlock);   // LOCALIZE
     const launch = fleetLaunchProblem(fleet, commander);
     return launch ? launch.text : null;
 }
@@ -17765,7 +17995,7 @@ async function jointView(group, rows, viewerId, target) {
     let reason = '';
     if (group.status !== 'open' || new Date(group.arrival_utc) <= new Date()) reason = 'Dieser Angriff ist schon vorbei.';                      // LOCALIZE
     else if (rows.length >= JOINT_MAX_FLEETS) reason = `Der Verband ist voll (${JOINT_MAX_FLEETS} Flotten).`;                                 // LOCALIZE
-    else if (t.human && await combatBlockedByAlliance(viewerId, t.ownerId)) reason = 'Das Ziel gehört einem Mitglied deiner Allianz.';         // LOCALIZE
+    else if (t.human) reason = relationBlockText(await relationAttackBlock(viewerId, t.ownerId));         // LOCALIZE
     return { flightId: group.flight_id, targetCoord: group.target_coord, targetName: t.planetName, targetOwner: t.ownerName, targetOwnerId: t.ownerId, arrivalUtc: new Date(group.arrival_utc).toISOString(),
         open: group.visibility === 'open', status: group.status, leaderId: Number(group.leader_commander_id), leaderName: group.leader_name || '', iAmLeader: Number(group.leader_commander_id) === Number(viewerId), iAmIn: mine,
         maxFleets: JOINT_MAX_FLEETS, totalShips: fleets.reduce((a, f) => a + f.ships, 0), fleets, canJoin: !reason, reason };
@@ -17876,7 +18106,7 @@ app.get('/verband/list', async (req, res) => {
         const open = [];
         for (const g of seen) {
             const t = await jointTarget(g.target_coord);
-            if (t.ownerId === me || (t.human && await combatBlockedByAlliance(me, t.ownerId))) continue;      // nie dem Ziel (oder seiner Allianz) zeigen
+            if (t.ownerId === me || (t.human && await relationAttackBlock(me, t.ownerId))) continue;      // nie dem Ziel (oder seiner Allianz) zeigen
             open.push(Object.assign(await jointView(g, rows.filter(r => r.flight_id === g.flight_id), me, t), { relation: rel.get(Number(g.leader_commander_id)).rel }));
         }
         res.json({ success: true, enabled: true, mine: await Promise.all(mine.map(view)), open });
