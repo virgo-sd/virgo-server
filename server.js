@@ -2501,17 +2501,18 @@ async function getAllianceIdForCommander(commanderId) {
 }
 
 // NEU 03.12.2026 (K1): herrscht Krieg zwischen beiden Spielern (persoenlich oder ihre Allianzen)? Steht ausserhalb des Kampfblocks, Fehler = false (Frieden).
-async function combatWarBetween(attackerId, ownerId) {
+// since (24.12.2026, optional): nur Kriege zaehlen, die da schon erklaert waren (Startzeit der Flotte)
+async function combatWarBetween(attackerId, ownerId, since = null) {
     try {
         const a = Number(attackerId), b = Number(ownerId);
         if (!(a >= 1000000) || !(b >= 1000000) || a === b) return false;
         const [x, y] = orderIds(a, b);
-        const pr = await pool.query("SELECT 1 FROM player_relationships WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'war'", [x, y]);
+        const pr = await pool.query("SELECT 1 FROM player_relationships WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'war'" + (since ? ' AND established_at <= $3' : ''), since ? [x, y, since] : [x, y]);
         if (pr.rows.length > 0) return true;
         const ma = await getAllianceIdForCommander(a), mb = await getAllianceIdForCommander(b);
         if (!ma || !mb || Number(ma) === Number(mb)) return false;
         const [p, q] = orderIds(Number(ma), Number(mb));
-        const ar = await pool.query("SELECT 1 FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND status = 'war'", [p, q]);
+        const ar = await pool.query("SELECT 1 FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND status = 'war'" + (since ? ' AND established_at <= $3' : ''), since ? [p, q, since] : [p, q]);
         return ar.rows.length > 0;
     } catch (e) { return false; }
 }
@@ -2525,9 +2526,26 @@ async function combatBlockedByAlliance(attackerId, ownerId) {
     return !!theirs && Number(mine) === Number(theirs);
 }
 
+// NEU 24.12.2026 (Altan): "Vernichtung ist im Kriegsfall die einzige Option. Im Kriegsfall werden keine halben Sachen gemacht." Kein Rueckzug, beide Seiten kaempfen bis zum letzten Schiff.
+// Gilt, wenn bei der Ankunft Krieg herrscht UND er beim Start der Flotte schon erklaert war (oder die Flotte als Vernichtung gestartet ist) - ein Ueberfall, waehrend dessen Flug
+// erst der Krieg erklaert wird, behaelt seine Taktik. Endet der Krieg im Flug, wird aus der Vernichtung ein Ueberfall mit Rueckzug ab hoechstens 50 % Verlust.
+// Rueckgabe: { annihilation, downgraded, retreat }
+const WAR_COMBAT = { maxRounds: 300, retreatAfterPeace: 50 };   // 300: gleich starke Flotten brauchen bis ca. 130 Runden, bei 40 endeten sie im Patt
+async function warCombatPlan(attackerId, ownerId, fleet) {
+    const own = Number(fleet.retreatLossPercent), chosen = Number.isFinite(own) ? own : 100;
+    const asked = String(fleet.attackMode || '').toLowerCase() === 'annihilation';
+    const war = await combatWarBetween(attackerId, ownerId);
+    if (!war) return { annihilation: false, downgraded: asked, retreat: asked ? (chosen > 0 ? Math.min(WAR_COMBAT.retreatAfterPeace, chosen) : WAR_COMBAT.retreatAfterPeace) : fleet.retreatLossPercent };
+    const start = new Date(fleet.departureUtc || 0);
+    const before = asked || (!isNaN(start.getTime()) && await combatWarBetween(attackerId, ownerId, start));
+    return before ? { annihilation: true, downgraded: false, retreat: 100 } : { annihilation: false, downgraded: false, retreat: fleet.retreatLossPercent };
+}
+
 // NEU 24.12.2026 (Altan, Beziehungen): Darf dieser Spieler den anderen angreifen? '' = ja, sonst der Grund:
 // 'member' eigene Allianz | 'friend' Freundschaft | 'ally' verbuendete Allianz | 'nap' Nichtangriffspakt | 'truce' 24 h Schonfrist nach einer Kuendigung.
 // Rangfolge: eigene Allianz, dann Krieg (persoenlich oder der Allianzen; eine Freundschaft ruht so lange), dann Freundschaft/Buendnis/Pakt.
+// Laufzeit von Freundschaft, Buendnis und Pakt (Altan, 24.12.2026: "Mach anfangs erst mal 7 Tage daraus, laenger nicht"); im Spiel: RelationshipManager.PactDays
+const RELATION_DAYS = 7, RELATION_REMIND_HOURS = 48;
 async function relationAttackBlock(attackerId, ownerId) {
     const a = Number(attackerId), b = Number(ownerId);
     if (!(a >= 1000000) || !(b >= 1000000) || a === b) return '';
@@ -3969,7 +3987,7 @@ app.get('/relationships/hint/:targetId', async (req, res) => {
     }
 });
 
-// NEU 24.12.2026 (Altan): Freundschaften halten 30 Tage. Verlaengern braucht beide: der Erste fragt an, mit dem Klick des Zweiten laufen wieder volle 30 Tage.
+// NEU 24.12.2026 (Altan): Freundschaften halten RELATION_DAYS Tage. Verlaengern braucht beide: der Erste fragt an, mit dem Klick des Zweiten laeuft wieder die volle Zeit.
 app.post('/relationships/renew', async (req, res) => {
     const { commanderId, targetCommanderId } = req.body;
     if (!commanderId || !targetCommanderId) return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
@@ -3977,7 +3995,7 @@ app.post('/relationships/renew', async (req, res) => {
     const [a, b] = orderIds(Number(commanderId), Number(targetCommanderId));
     try {
         const done = await pool.query(
-            `UPDATE player_relationships SET expires_at = now() + interval '30 days', renew_by = NULL, expiry_warned_at = NULL
+            `UPDATE player_relationships SET expires_at = now() + interval '${RELATION_DAYS} days', renew_by = NULL, expiry_warned_at = NULL
              WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' AND renew_by = $3 RETURNING *`, [a, b, Number(targetCommanderId)]);
         if (done.rows.length) return res.json({ success: true, renewed: true, relationship: done.rows[0] });
         const asked = await pool.query("UPDATE player_relationships SET renew_by = $3 WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' RETURNING *", [a, b, Number(commanderId)]);
@@ -4028,7 +4046,7 @@ app.post('/relationships/friend-request/:id/accept', async (req, res) => {
     try {
         const result = await pool.query(
             `UPDATE player_relationships SET status = 'friend', established_at = now(),
-                expires_at = now() + interval '30 days', renew_by = NULL, expiry_warned_at = NULL, truce_until = NULL
+                expires_at = now() + interval '${RELATION_DAYS} days', renew_by = NULL, expiry_warned_at = NULL, truce_until = NULL
              WHERE id = $1 AND status = 'friend_request_pending' AND requested_by != $2
                AND (commander_id_a = $2 OR commander_id_b = $2)
              RETURNING *`,
@@ -4279,7 +4297,7 @@ app.post('/alliance-relationships/declare-peace', async (req, res) => {
 // (friend_request_pending -> friend).
 //
 // Ablauf: propose -> Status "{type}_pending", requested_by = Antragsteller.
-// respond(accept=true) -> Status wird zu "{type}", expires_at = +30 Tage
+// respond(accept=true) -> Status wird zu "{type}", expires_at = +RELATION_DAYS Tage
 // (Ablauf wird erst in Phase 4 tatsächlich GEPRÜFT, Feld wird aber schon
 // jetzt gesetzt, gleiches Vorgehen wie seinerzeit bei Spieler-Freundschaften).
 // respond(accept=false) -> zurück auf "neutral".
@@ -4534,7 +4552,7 @@ app.post('/alliance-relationships/respond', async (req, res) => {
             if (Number(open.renew_by) === Number(allianceId)) return res.status(400).json({ success: false, error: 'Eigene Anfrage kann nicht selbst beantwortet werden.' });
             const upgraded = accept && open.renew_type !== open.status;
             const done = accept
-                ? await pool.query("UPDATE alliance_relationships SET status = renew_type, expires_at = now() + interval '30 days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND renew_by IS NOT NULL RETURNING *", [a, b])
+                ? await pool.query(`UPDATE alliance_relationships SET status = renew_type, expires_at = now() + interval '${RELATION_DAYS} days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND renew_by IS NOT NULL RETURNING *`, [a, b])
                 : await pool.query('UPDATE alliance_relationships SET renew_by = NULL, renew_type = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *', [a, b]);
             if (!done.rows.length) return res.status(400).json({ success: false, error: 'Keine offene Anfrage gefunden.' });
             if (upgraded) agiAllianceEvent(open.renew_type, allianceId, targetAllianceId);
@@ -4550,7 +4568,7 @@ app.post('/alliance-relationships/respond', async (req, res) => {
         if (accept) {
             const result = await pool.query(
                 `UPDATE alliance_relationships
-                 SET status = $3, established_at = now(), expires_at = now() + interval '30 days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL, truce_until = NULL
+                 SET status = $3, established_at = now(), expires_at = now() + interval '${RELATION_DAYS} days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL, truce_until = NULL
                  WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *`,
                 [a, b, type]
             );
@@ -7075,24 +7093,26 @@ async function updateAllianceHighscore(log) {
 // nach dem tatsächlichen Ablaufzeitpunkt wirksam.
 // -------------------------------------------------------
 // ERWEITERT 24.12.2026 (Altan: "wer Beziehungen nicht pflegt, faellt in die Neutralitaet"): gilt jetzt auch fuer Buendnisse und Pakte der Allianzen.
-// Rund 3 Tage vorher kommt EINE Erinnerung (Freunde per Mail, Allianzen im Allianzchat). Ohne Erinnerung laeuft nichts ab: laengst ueberfaellige Buendnisse
-// (der Ablauf wurde frueher nie geprueft) bekommen so noch 3 Tage Zeit.
+// Rund 2 Tage vorher kommt EINE Erinnerung (Freunde per Mail, Allianzen im Allianzchat). Ohne Erinnerung laeuft nichts ab: laengst ueberfaellige Buendnisse
+// (der Ablauf wurde frueher nie geprueft) bekommen so noch 2 Tage Zeit. Aeltere Beziehungen mit 30 Tagen werden auf RELATION_DAYS gekuerzt.
 async function expireOldFriendships(log) {
     try {
+        for (const [t, st] of [['player_relationships', "status = 'friend'"], ['alliance_relationships', "status IN ('ally', 'nap')"]])
+            await pool.query(`UPDATE ${t} SET expires_at = now() + interval '${RELATION_DAYS} days' WHERE ${st} AND expires_at > now() + interval '${RELATION_DAYS} days'`);
         const warned = (await pool.query(`
             UPDATE player_relationships SET expiry_warned_at = now()
-            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now() + interval '3 days' AND expiry_warned_at IS NULL
+            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now() + interval '${RELATION_REMIND_HOURS} hours' AND expiry_warned_at IS NULL
             RETURNING commander_id_a, commander_id_b`)).rows;
         const gone = (await pool.query(`
             UPDATE player_relationships SET status = 'neutral', expires_at = NULL, renew_by = NULL
-            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '70 hours'
+            WHERE status = 'friend' AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '${RELATION_REMIND_HOURS - 2} hours'
             RETURNING commander_id_a, commander_id_b`)).rows;
         const ids = [...new Set(warned.concat(gone).flatMap(r => [Number(r.commander_id_a), Number(r.commander_id_b)]))];
         const names = new Map();
         if (ids.length) (await pool.query('SELECT commander_id, commander_name FROM commander_highscore WHERE commander_id = ANY($1::int[])', [ids])).rows.forEach(r => names.set(Number(r.commander_id), r.commander_name));
         const who = id => `${names.get(Number(id)) || 'Commander'} (ID ${id})`;
         for (const r of warned) for (const [me, other] of [[r.commander_id_a, r.commander_id_b], [r.commander_id_b, r.commander_id_a]])
-            await stationedMailTo(me, 'Freundschaft läuft aus', `Deine Freundschaft mit ${who(other)} läuft in etwa drei Tagen aus. Wenn ihr sie beide im Spielerprofil verlängert, gilt sie weitere 30 Tage. Sonst seid ihr danach wieder neutral.`, 1);   // LOCALIZE
+            await stationedMailTo(me, 'Freundschaft läuft aus', `Deine Freundschaft mit ${who(other)} läuft in etwa zwei Tagen aus. Wenn ihr sie beide im Spielerprofil verlängert, gilt sie weitere ${RELATION_DAYS} Tage. Sonst seid ihr danach wieder neutral.`, 1);   // LOCALIZE
         for (const r of gone) for (const [me, other] of [[r.commander_id_a, r.commander_id_b], [r.commander_id_b, r.commander_id_a]])
             await stationedMailTo(me, 'Freundschaft ausgelaufen', `Deine Freundschaft mit ${who(other)} ist ausgelaufen. Ihr seid jetzt neutral zueinander.`, 1);   // LOCALIZE
         if (gone.length > 0) log.push(`Freundschaften abgelaufen: ${gone.length}`);
@@ -7102,15 +7122,15 @@ async function expireOldFriendships(log) {
     try {
         const warned = (await pool.query(`
             UPDATE alliance_relationships SET expiry_warned_at = now()
-            WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() + interval '3 days' AND expiry_warned_at IS NULL
+            WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() + interval '${RELATION_REMIND_HOURS} hours' AND expiry_warned_at IS NULL
             RETURNING alliance_id_a, alliance_id_b`)).rows;
         const gone = (await pool.query(`
             UPDATE alliance_relationships SET status = 'neutral', expires_at = NULL, requested_by = NULL, renew_by = NULL, renew_type = NULL
-            WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '70 hours'
+            WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '${RELATION_REMIND_HOURS - 2} hours'
             RETURNING alliance_id_a, alliance_id_b`)).rows;
         const names = warned.length + gone.length ? await relationAllianceNames([...new Set(warned.concat(gone).flatMap(r => [r.alliance_id_a, r.alliance_id_b]))]) : new Map();
         for (const r of warned) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]])
-            await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} läuft in etwa drei Tagen aus. Verlängert ihn gemeinsam, sonst seid ihr danach neutral.`);   // LOCALIZE
+            await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} läuft in etwa zwei Tagen aus. Verlängert ihn gemeinsam, sonst seid ihr danach neutral.`);   // LOCALIZE
         for (const r of gone) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]])
             await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} ist ausgelaufen. Ihr seid jetzt neutral.`);   // LOCALIZE
         if (gone.length > 0) log.push(`Buendnisse abgelaufen: ${gone.length}`);
@@ -9102,11 +9122,18 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     // K1: Regelmodus nur Mensch gegen Mensch, im Krieg strenger (raidWar)
     let rulesMode = getCombatRulesMode();
     let rulesInput = null;
+    // NEU 24.12.2026 (Altan): im Krieg immer Vernichtung (siehe warCombatPlan) - unabhaengig vom Schalter COMBAT_RULES
+    let warPlan = { annihilation: false, downgraded: false, retreat: attackerFleet.retreatLossPercent };
+    if (combatEngine === 'v2' && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && Number(attackerCommander.commanderId) >= 1000000) {
+        warPlan = await warCombatPlan(attackerCommander.commanderId, ownerInfo.ownerCommanderId, attackerFleet);
+        if (warPlan.annihilation) report.attackMode = 'annihilation';
+        else if (warPlan.downgraded) { report.attackMode = 'raid'; report.attackModeDowngraded = true; }
+    }
     if (rulesMode !== 'off' && combatEngine !== 'v1' && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && Number(attackerCommander.commanderId) >= 1000000) {
         const atWar = await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
         // NEU 03.12.2026 (K4): Angriffsart des Spielers (Flottenfeld attackMode). Vernichtung gibt es NUR im Krieg; sonst wird der Angriff ein normaler Raubzug (Mail-Hinweis im Bericht).
         const askedAnnihilation = String(attackerFleet.attackMode || '').toLowerCase() === 'annihilation';
-        const annihilation = askedAnnihilation && atWar;
+        const annihilation = (askedAnnihilation && atWar) || warPlan.annihilation;
         rulesInput = { mode: annihilation ? 'annihilation' : (atWar ? 'raidWar' : 'raid') };
         report.attackMode = annihilation ? 'annihilation' : 'raid';
         if (askedAnnihilation && !atWar) report.attackModeDowngraded = true;
@@ -9127,10 +9154,10 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                 try { stationed = await stationedPrepareCombat(destCoord, ownerInfo.ownerCommanderId, joint ? joint.known : new Map([[attackerPlayFabId, attackerCommander]])); }
                 catch (e) { stationed = null; log.push(`Stationierte Flotten nicht lesbar: ${e.message}`); }
             }
-            let attSpec = { warships: attackerFleet.warships, ships: attackerShipsBefore, research: v2ResearchOf(attackerCommander), retreatLossPercent: attackerFleet.retreatLossPercent };
-            if (joint) attSpec = { retreatLossPercent: attackerFleet.retreatLossPercent, parts: [Object.assign({ tag: '' }, attSpec)].concat(jointMembers.map(m => ({ warships: m.before.w, ships: m.before.s, research: v2ResearchOf(m.commander), tag: m.tag }))) };   // §76: eine Seite, jeder mit eigener Forschung; Taktik = Anfuehrer
+            let attSpec = { warships: attackerFleet.warships, ships: attackerShipsBefore, research: v2ResearchOf(attackerCommander), retreatLossPercent: warPlan.retreat };
+            if (joint) attSpec = { retreatLossPercent: warPlan.retreat, parts: [Object.assign({ tag: '' }, attSpec)].concat(jointMembers.map(m => ({ warships: m.before.w, ships: m.before.s, research: v2ResearchOf(m.commander), tag: m.tag }))) };   // §76: eine Seite, jeder mit eigener Forschung; Taktik = Anfuehrer
             if (stationed && stationed.foreign.length > 0) {
-                phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed, rules: rulesLive ? rulesInput : undefined });
+                phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed, rules: rulesLive ? rulesInput : undefined, maxRounds: warPlan.annihilation ? WAR_COMBAT.maxRounds : 0 });
                 if (joint) attSpec = Object.assign({}, attSpec, { parts: attSpec.parts.map((p, k) => Object.assign({}, p, { warships: phaseA.attackerParts[k].warships, ships: phaseA.attackerParts[k].ships, hpCarry: phaseA.attackerParts[k].hp })) });   // §76: Schaden je Teilnehmer bleibt
                 else attSpec = Object.assign({}, attSpec, { warships: phaseA.attacker.warships, ships: phaseA.attacker.ships, hpCarry: phaseA.attackerHp });   // NEU 21.10.2026: Schaden aus Phase 1 bleibt
                 skipPhaseB = expelMode || phaseA.outcome !== 'win';     // Vertreiben: nie gegen den eigenen Planeten
@@ -9149,7 +9176,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                     attacker: attSpec,
                     defender: stationed && stationed.allied.length > 0 ? { parts: [hostSpec].concat(stationed.allied.map(stationedPartSpec)) } : hostSpec,
                     seed: phaseA ? v2Seed + 1 : v2Seed,
-                    rules: rulesLive ? rulesInput : undefined
+                    rules: rulesLive ? rulesInput : undefined, maxRounds: warPlan.annihilation ? WAR_COMBAT.maxRounds : 0
                 });
                 // Schattenmodus der Regeln: zweite Rechnung mit denselben Daten, nur Log (Ergebnis bleibt unberuehrt)
                 if (rulesMode === 'shadow' && rulesInput) {
@@ -9340,7 +9367,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             try {
                 const warNow = rulesInput ? rulesInput.mode === 'raidWar' : await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
                 lootProt = lootProtectedShare(treasuryLevelOf(defenderPlanet), defenderCommander.wirtschaftslehre);
-                lootShare = lootShareFor(rulesInput && rulesInput.mode === 'annihilation' ? 'annihilation' : (warNow ? 'raidWar' : 'raid'), attackerCommander.militaertechnik);
+                lootShare = lootShareFor(warPlan.annihilation || (rulesInput && rulesInput.mode === 'annihilation') ? 'annihilation' : (warNow ? 'raidWar' : 'raid'), attackerCommander.militaertechnik);
                 report.lootRules = { protectedPercent: Math.round(lootProt * 100), sharePercent: Math.round(lootShare * 100) };
             } catch (e) { lootProt = 0; lootShare = LOOT_MAX_SHARE; log.push(`Beute-Regeln Fehler, alte Regel: ${e.message}`); }
         }
@@ -10025,8 +10052,8 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
             const text = mine.map((n, i) => n > 0 ? n.toLocaleString('de-DE') + ' ' + STATIONED_RESOURCE_NAMES[i] : '').filter(Boolean).join(', ');
             if (text) body += '\nDein Anteil an der Beute: ' + text;   // LOCALIZE
         }
-        if (report.attackMode === 'annihilation') body += '\nAngriffsart: Vernichtung (der Kampf lief, bis eine Flotte zerschlagen war)';   // LOCALIZE
-        else if (report.attackModeDowngraded && isAttackerMail) body += '\nHinweis: Vernichtung ist nur im Krieg möglich - der Angriff lief als normaler Raubzug';   // LOCALIZE
+        if (report.attackMode === 'annihilation') body += '\nAngriffsart: Vernichtung (im Krieg gibt es keinen Rückzug, gekämpft wird bis zum letzten Schiff)';   // LOCALIZE
+        else if (report.attackModeDowngraded && isAttackerMail) body += '\nHinweis: Der Krieg war bei der Ankunft vorbei - aus der Vernichtung wurde ein Überfall mit Rückzug';   // LOCALIZE
         if (report.capitulated) body += isAttackerMail ? '\nDer Verteidiger hat kapituliert.' : '\nDu hast kapituliert, um die Flotte zu retten.';   // LOCALIZE   NEU 03.12.2026 (K1)
         else if (report.attackerRetreated && report.rulesMode) body += isAttackerMail ? '\nDie Flotte hat sich zurückgezogen, bevor der Kampf aussichtslos wurde.' : '\nDer Angreifer hat sich zurückgezogen.';   // LOCALIZE   NEU 03.12.2026 (K1)
         if (report.lootRules && isPlanetOwner && report.lootRules.protectedPercent > 0) body += '\nGeschützt durch Schatzkammer und Wirtschaftslehre: ' + report.lootRules.protectedPercent + ' % deiner Rohstoffe';   // LOCALIZE
@@ -11248,7 +11275,7 @@ function v2ActivateCivil(side) {
 const COMBAT_RULES = {
     raid:         { retreatBelow: 0.6, capitulateBelow: 0.5, lossCap: 0.45, endShare: 0,    civilLossFactor: 0.25 },
     raidWar:      { retreatBelow: 0.5, capitulateBelow: 0.4, lossCap: 0.60, endShare: 0,    civilLossFactor: 0.25 },
-    annihilation: { retreatBelow: 0,   capitulateBelow: 0,   lossCap: 0,    endShare: 0.85, civilLossFactor: 0.25 },
+    annihilation: { retreatBelow: 0,   capitulateBelow: 0,   lossCap: 0,    endShare: 0.9999, civilLossFactor: 1 },   // 24.12.2026 (Altan): bis zum letzten Schiff, vorher Ende bei 85 %
     hpFactor:     80,      // HP-Faktor im Regelkampf (heute 5): mehr Runden, die Wiedergabe dauert ca. 2 s je Runde
     hpGrow:       2,       // je Zehnerpotenz Kriegsschiffe ueber 100 waechst der HP-Faktor um diesen Anteil des Grundwerts (Grossschlachten laufen mehrere Minuten)
     maxRounds:    150
@@ -11551,7 +11578,7 @@ function runCombatV2(input) {
     const startState = { att: v2SideState(att, {}), def: v2SideState(def, {}) }; // Aufstellung vor Runde 1 (fuer den Bericht)
     const roundLog = [];
     let retreated = false, capitulated = false, endedBy = '';
-    const maxRounds = rules ? COMBAT_RULES.maxRounds : COMBAT_V2.maxRounds;
+    const maxRounds = Math.max(rules ? COMBAT_RULES.maxRounds : COMBAT_V2.maxRounds, Math.floor(Number(input.maxRounds) || 0));   // input.maxRounds: nur Vernichtung im Krieg (kein Patt durch die Rundengrenze)
 
     // Regelkampf, Entscheidung VOR dem ersten Schuss: aussichtslose Angriffe/Verteidigungen werden gar nicht erst ausgekaempft
     const rulesDecide = () => {
@@ -14628,7 +14655,7 @@ app.post('/siege/attack', async (req, res) => {
         if (new Date(c.row.ready_at) > now) return res.status(409).json({ success: false, error: 'Der Sturmangriff ist erst ab ' + formatTimestamp(new Date(c.row.ready_at)) + ' möglich.', readyAt: new Date(c.row.ready_at).toISOString() });   // LOCALIZE
         const sg = (await pool.query('SELECT besieged_commander_id FROM sieges WHERE coord = $1', [c.row.coord])).rows[0];
         if (!sg || !(await combatWarBetween(c.commanderId, sg.besieged_commander_id))) return res.status(409).json({ success: false, error: 'Es herrscht kein Krieg mehr - die Belagerung wird aufgehoben.' });   // LOCALIZE
-        const mode = String((req.body && req.body.attackMode) || '').toLowerCase() === 'annihilation' ? 'annihilation' : 'raid';
+        const mode = 'annihilation';   // 24.12.2026 (Altan): im Krieg gibt es nur die Vernichtung
         const claimed = await claimFleetForProcessing(c.fleetId);   // Race-Guard wie beim Rueckruf
         if (!claimed) return res.status(409).json({ success: false, error: 'Die Flotte wird gerade verarbeitet.' });   // LOCALIZE
         const del = await pool.query('DELETE FROM siege_fleets WHERE fleet_id = $1 RETURNING fleet_id', [c.fleetId]);
