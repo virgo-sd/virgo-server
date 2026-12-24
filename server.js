@@ -3970,6 +3970,10 @@ app.post('/relationships/declare-war', async (req, res) => {
     const [a, b] = orderIds(commanderId, targetCommanderId);
 
     try {
+        // NEU 24.12.2026 (Altan): kein Krieg gegen Mitglieder der eigenen Allianz
+        if (await combatBlockedByAlliance(commanderId, targetCommanderId))
+            return res.status(400).json({ success: false, error: 'Ihr seid in derselben Allianz. Krieg gegen eigene Mitglieder ist nicht möglich.' });   // LOCALIZE
+
         const warCountResult = await pool.query(
             "SELECT COUNT(*) AS cnt FROM player_relationships WHERE (commander_id_a = $1 OR commander_id_b = $1) AND status = 'war'",
             [commanderId]
