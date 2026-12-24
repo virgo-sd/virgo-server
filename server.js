@@ -2596,45 +2596,72 @@ async function generateAllianceDisplayId(galaxyId) {
 // beim Kampfbericht/notifyAttack, macht das trotzdem möglich).
 // -------------------------------------------------------
 async function sendAllianceMail(commanderId, coord, subject, body) {
-    if (!coord) {
-        console.warn(`[Server] sendAllianceMail: keine Koordinate für Commander ${commanderId}, Mail übersprungen.`);
-        return;
-    }
     try {
-        const ownerInfo = await getPlanetOwnerInfo(coord);
-        if (!ownerInfo || !ownerInfo.pfid) return;
-
-        const data = await playfabServer('/Server/GetUserData', {
-            PlayFabId: ownerInfo.pfid,
-            Keys: ['commander_data']
-        });
-        if (!data.Data?.['commander_data']) return;
-
-        const commander = JSON.parse(data.Data['commander_data'].Value);
-        if (!commander.inbox) commander.inbox = [];
-
-        const mailSeq = await getNextMailSeq();
-        pushInbox(commander, {
-            mailId: `M-${commander.commanderId}-${mailSeq}`,
-            category: 0, // System
-            subject,
-            body,
-            senderName: 'Allianz-System', // LOCALIZE
-            senderId: 0,
-            isRead: false,
-            isFavorite: false,
-            timestamp: formatTimestamp(new Date()),
-            reportId: ''
-        });
-
-        await playfabServer('/Server/UpdateUserData', {
-            PlayFabId: ownerInfo.pfid,
-            Data: { 'commander_data': JSON.stringify(commander) },
-            Permission: 'Private'
-        });
+        // GEAENDERT 24.12.2026: zuerst ueber die Commander-ID (die Koordinate kann inzwischen jemand anderem gehoeren), sonst wie bisher ueber den Planeten
+        const info = await stationedLookupCommander(commanderId);
+        const owner = info || !coord ? null : await getPlanetOwnerInfo(coord);
+        const pfid = info ? info.playFabId : owner && owner.pfid;
+        if (!pfid) { console.warn(`[Server] sendAllianceMail: Commander ${commanderId} nicht gefunden, Mail übersprungen.`); return; }
+        await diplomacyDeliver(pfid, 5, 'Allianz-System', subject, body);   // LOCALIZE
     } catch (e) {
         console.error(`[Server] sendAllianceMail Fehler (Commander ${commanderId}):`, e.message);
     }
+}
+
+// NEU 24.12.2026 (Altan): Postfach-Reiter "Diplomatie" = Kategorie 4 (Beziehungen zwischen Spielern) und 5 (Allianz, Buendnisse, Kriege).
+// Zustellungen an denselben Spieler laufen nacheinander, sonst ueberschriebe die zweite Mail die erste.
+const diplomacyQueue = new Map();
+function diplomacyDeliver(pfid, category, senderName, subject, body) {
+    const run = async () => {
+        const seq = await getNextMailSeq();
+        const commander = await stationedLoadCommanderData(pfid);
+        if (!commander) return;
+        pushInbox(commander, { mailId: `M-${commander.commanderId}-${seq}`, category, subject, body, senderName, senderId: 0, isRead: false, isFavorite: false, timestamp: formatTimestamp(new Date()), reportId: '' });
+        await stationedSaveCommanderData(pfid, commander);
+    };
+    const job = (diplomacyQueue.get(pfid) || Promise.resolve()).catch(() => {}).then(run);
+    diplomacyQueue.set(pfid, job);
+    const clear = () => { if (diplomacyQueue.get(pfid) === job) diplomacyQueue.delete(pfid); };
+    job.then(clear, clear);
+    return job;
+}
+
+// Mail an toId: Was hat der Commander fromId an der gemeinsamen Beziehung geaendert? Fehler hier beruehren die eigentliche Aktion nie.
+const RELATION_MAILS = {
+    request:  ['Freundschaftsanfrage', w => `${w} möchte mit dir befreundet sein. Antworten kannst du im Commander-Fenster unter Mein Profil.`],                         // LOCALIZE
+    accepted: ['Freundschaft geschlossen', w => `${w} hat deine Freundschaftsanfrage angenommen. Eure Freundschaft hält ${RELATION_DAYS} Tage und lässt sich verlängern.`],   // LOCALIZE
+    renew:    ['Freundschaft verlängern?', w => `${w} möchte eure Freundschaft verlängern. Annehmen kannst du im Profil des Commanders, dann hält sie wieder ${RELATION_DAYS} Tage.`],   // LOCALIZE
+    renewed:  ['Freundschaft verlängert', w => `Deine Freundschaft mit ${w} ist verlängert und hält wieder ${RELATION_DAYS} Tage.`],                                        // LOCALIZE
+    ended:    ['Freundschaft beendet', w => `${w} hat eure Freundschaft beendet. Es gilt 24 Stunden Schonfrist, danach seid ihr neutral zueinander.`],                     // LOCALIZE
+    war:      ['Kriegserklärung', w => `${w} hat dir den Krieg erklärt. Im Krieg gibt es keinen Rückzug: Gekämpft wird bis zum letzten Schiff.`],                          // LOCALIZE
+    peace:    ['Frieden geschlossen', w => `${w} hat den Krieg mit dir beendet. Ihr seid jetzt neutral zueinander.`],                                                     // LOCALIZE
+};
+const relationMailLast = new Map();      // Anfragen an denselben Spieler hoechstens alle 6 Stunden als Mail (Schutz vor Anfragen-Ablehnen-Anfragen)
+async function relationMail(toId, fromId, kind) {
+    try {
+        toId = Number(toId); fromId = Number(fromId);
+        const pair = Math.min(toId, fromId) + '|' + Math.max(toId, fromId);
+        if (kind === 'accepted' || kind === 'renewed') relationMailLast.delete(pair);
+        if (kind === 'request' || kind === 'renew') {
+            if (Date.now() - (relationMailLast.get(pair) || 0) < 6 * 3600 * 1000) return;
+            const blocked = await pool.query('SELECT 1 FROM player_blocks WHERE blocker_commander_id = $1 AND blocked_commander_id = $2', [toId, fromId]);
+            if (blocked.rows.length) return;
+            if (relationMailLast.size > 5000) relationMailLast.clear();
+            relationMailLast.set(pair, Date.now());
+        }
+        const to = await stationedLookupCommander(toId), from = await stationedLookupCommander(fromId);
+        if (!to) return;
+        const [subject, text] = RELATION_MAILS[kind];
+        await diplomacyDeliver(to.playFabId, 4, 'Diplomatie', subject, text(`${(from && cleanDisplayName(from.name)) || 'Commander'} (ID ${fromId})`));   // LOCALIZE
+    } catch (e) { console.error('[Beziehungen] Mail', kind, 'an', toId, ':', e.message); }
+}
+// Mail an eine ganze Allianz; managersOnly = nur wer Beziehungen verwalten darf (Vorschlaege, die eine Antwort brauchen)
+async function allianceMailAll(allianceId, subject, body, managersOnly) {
+    try {
+        const rows = (await pool.query(`SELECT m.commander_id, m.commander_coord FROM alliance_members m LEFT JOIN alliance_ranks r ON r.id = m.rank_id
+            WHERE m.alliance_id = $1 AND ($2 = false OR r.is_founder_rank OR r.can_manage_relationships)`, [Number(allianceId), !!managersOnly])).rows;
+        for (const m of rows) await sendAllianceMail(m.commander_id, m.commander_coord, subject, body);
+    } catch (e) { console.error('[Beziehungen] Allianz-Mail:', e.message); }
 }
 
 // NEU 26.09.2026: RICH-TEXT fuer die oeffentliche Allianz-Beschreibung (Hauptwerbung der Allianz).
@@ -3105,7 +3132,7 @@ app.post('/alliances/:id/leave', async (req, res) => {
             } else {
                 await allianceChatSystem(id, commanderId, memberResult.rows[0].commander_name, 'hat die Allianz verlassen.');   // §49
                 await sendAllianceMail(commanderId, coord,
-                    'Allianz verlassen', // LOCALIZE
+                    'Du hast die Allianz verlassen', // LOCALIZE
                     `Du hast die Allianz "${alliance.name}" [${alliance.tag}] verlassen.`); // LOCALIZE
             }
         }
@@ -3668,7 +3695,7 @@ app.post('/alliances/admin/:displayId/kick-everyone', async (req, res) => {
 
         for (const member of membersToKick.rows) {
             await sendAllianceMail(member.commander_id, member.commander_coord,
-                'Allianz verlassen', // LOCALIZE
+                'Aus der Allianz entfernt', // LOCALIZE
                 `Du wurdest aus der Allianz "${alliance.name}" [${alliance.tag}] entfernt.`); // LOCALIZE
         }
 
@@ -3689,18 +3716,14 @@ app.delete('/alliances/admin/:displayId', async (req, res) => {
         const alliance = await getAllianceByDisplayId(req.params.displayId);
         if (!alliance) return res.status(404).json({ success: false, error: 'Allianz nicht gefunden' });
 
-        const founderResult = await pool.query(
-            "SELECT * FROM alliance_members WHERE alliance_id = $1 AND role = 'founder'",
-            [alliance.id]
-        );
+        const membersResult = await pool.query('SELECT * FROM alliance_members WHERE alliance_id = $1', [alliance.id]);   // 24.12.2026: alle Mitglieder, vorher erfuhr es nur der Gruender
 
         await pool.query('DELETE FROM alliances WHERE id = $1', [alliance.id]); // CASCADE entfernt Mitgliedschaften mit
 
-        if (founderResult.rows.length > 0) {
-            const founder = founderResult.rows[0];
-            await sendAllianceMail(founder.commander_id, founder.commander_coord,
+        for (const m of membersResult.rows) {
+            await sendAllianceMail(m.commander_id, m.commander_coord,
                 'Allianz aufgelöst', // LOCALIZE
-                `Die Allianz mit der ID ${req.params.displayId} wurde heute aufgelöst.`); // LOCALIZE
+                `Die Allianz "${alliance.name}" [${alliance.tag}] wurde aufgelöst.`); // LOCALIZE
         }
 
         res.json({ success: true });
@@ -3997,9 +4020,10 @@ app.post('/relationships/renew', async (req, res) => {
         const done = await pool.query(
             `UPDATE player_relationships SET expires_at = now() + interval '${RELATION_DAYS} days', renew_by = NULL, expiry_warned_at = NULL
              WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' AND renew_by = $3 RETURNING *`, [a, b, Number(targetCommanderId)]);
-        if (done.rows.length) return res.json({ success: true, renewed: true, relationship: done.rows[0] });
+        if (done.rows.length) { relationMail(targetCommanderId, commanderId, 'renewed'); return res.json({ success: true, renewed: true, relationship: done.rows[0] }); }
         const asked = await pool.query("UPDATE player_relationships SET renew_by = $3 WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' RETURNING *", [a, b, Number(commanderId)]);
         if (!asked.rows.length) return res.status(400).json({ success: false, error: 'Ihr seid nicht (mehr) befreundet.' });   // LOCALIZE
+        relationMail(targetCommanderId, commanderId, 'renew');
         res.json({ success: true, renewed: false, relationship: asked.rows[0] });
     } catch (error) {
         console.error('[Server] relationships/renew Fehler:', error.message);
@@ -4029,6 +4053,7 @@ app.post('/relationships/friend-request', async (req, res) => {
         if (result.rows.length === 0)
             return res.status(400).json({ success: false, error: 'Beziehung ist nicht neutral, Anfrage nicht möglich.' });
         await dailyRecord(commanderId, 'friend_request', String(targetCommanderId), new Date());   // NEU 23.10.2026: Tagesaufgabe "Freundschaftsanfrage"
+        relationMail(targetCommanderId, commanderId, 'request');
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] friend-request Fehler:', error.message);
@@ -4054,6 +4079,7 @@ app.post('/relationships/friend-request/:id/accept', async (req, res) => {
         );
         if (result.rows.length === 0)
             return res.status(400).json({ success: false, error: 'Anfrage nicht gefunden oder nicht annehmbar.' });
+        relationMail(result.rows[0].requested_by, commanderId, 'accepted');
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] friend-request/accept Fehler:', error.message);
@@ -4084,10 +4110,11 @@ app.post('/relationships/end-friendship', async (req, res) => {
     const [a, b] = orderIds(commanderId, targetCommanderId);
 
     try {
-        await pool.query(
-            "UPDATE player_relationships SET status = 'neutral', expires_at = NULL, renew_by = NULL, truce_until = now() + interval '24 hours' WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend'",   // 24.12.2026: 24 h Schonfrist
+        const ended = await pool.query(
+            "UPDATE player_relationships SET status = 'neutral', expires_at = NULL, renew_by = NULL, truce_until = now() + interval '24 hours' WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'friend' RETURNING id",   // 24.12.2026: 24 h Schonfrist
             [a, b]
         );
+        if (ended.rows.length) relationMail(targetCommanderId, commanderId, 'ended');
         res.json({ success: true });
     } catch (error) {
         console.error('[Server] end-friendship Fehler:', error.message);
@@ -4145,6 +4172,7 @@ app.post('/relationships/declare-war', async (req, res) => {
              RETURNING *`,
             [a, b, commanderId]
         );
+        relationMail(targetCommanderId, commanderId, 'war');
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] declare-war Fehler:', error.message);
@@ -4170,6 +4198,7 @@ app.post('/relationships/declare-peace', async (req, res) => {
         );
         if (result.rows.length === 0)
             return res.status(400).json({ success: false, error: 'Kein aktiver Krieg zwischen diesen Commandern.' });
+        relationMail(targetCommanderId, commanderId, 'peace');
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] declare-peace Fehler:', error.message);
@@ -4245,6 +4274,8 @@ async function relationTellPartner(fromId, toId, kind) {
             : kind === 'renew' ? `Diplomatie: Die Allianz ${from} möchte euren Pakt verlängern.`                                   // LOCALIZE
             : `Diplomatie: Die Allianz ${from} hat euren Pakt beendet. Es gilt 24 Stunden Schonfrist.`;                            // LOCALIZE
         await allianceChatSystem(Number(toId), null, '', text);
+        const subject = kind === 'ally' ? 'Bündnis vorgeschlagen' : kind === 'nap' ? 'Nichtangriffspakt vorgeschlagen' : kind === 'renew' ? 'Pakt verlängern?' : 'Pakt beendet';   // LOCALIZE
+        await allianceMailAll(toId, subject, text.replace('Diplomatie: ', ''), kind === 'ally' || kind === 'nap' || kind === 'renew');
     } catch (e) { console.error('[Beziehungen] Meldung:', e.message); }
 }
 // Verbuendete der beiden Kriegsparteien bleiben neutral und werden nur informiert.
@@ -4255,7 +4286,20 @@ async function relationTellThirdParties(attackerId, defenderId) {
         const names = await relationAllianceNames([attackerId, defenderId]);
         for (const id of third) await allianceChatSystem(id, null, '', `Diplomatie: Die Allianz ${names.get(Number(attackerId)) || ''} hat der Allianz ${names.get(Number(defenderId)) || ''} den Krieg erklärt. Ihr bleibt neutral und entscheidet selbst.`);   // LOCALIZE
         await allianceChatSystem(Number(defenderId), null, '', `Diplomatie: Die Allianz ${names.get(Number(attackerId)) || ''} hat euch den Krieg erklärt.`);   // LOCALIZE
+        await allianceMailAll(defenderId, 'Kriegserklärung', `Die Allianz ${names.get(Number(attackerId)) || ''} hat euch den Krieg erklärt. Im Krieg gibt es keinen Rückzug: Gekämpft wird bis zum letzten Schiff.`);   // LOCALIZE
     } catch (e) { console.error('[Beziehungen] Meldung an Dritte:', e.message); }
+}
+
+// Beide Allianzen erfahren per Mail, dass ein Buendnis oder Pakt gilt; beim Frieden die andere Seite.
+async function relationMailBoth(kind, fromId, toId) {
+    try {
+        const names = await relationAllianceNames([fromId, toId]), n = id => names.get(Number(id)) || '';
+        if (kind === 'peace') return await allianceMailAll(toId, 'Frieden geschlossen', `Die Allianz ${n(fromId)} hat den Krieg mit euch beendet. Ihr seid jetzt neutral.`);   // LOCALIZE
+        for (const [me, other] of [[fromId, toId], [toId, fromId]])
+            await allianceMailAll(me, kind === 'ally' ? 'Bündnis geschlossen' : 'Nichtangriffspakt geschlossen', kind === 'ally'                                       // LOCALIZE
+                ? `Eure Allianz ist jetzt mit ${n(other)} verbündet. Das Bündnis hält ${RELATION_DAYS} Tage und lässt sich verlängern.`                                // LOCALIZE
+                : `Eure Allianz hat mit ${n(other)} einen Nichtangriffspakt geschlossen. Er hält ${RELATION_DAYS} Tage und lässt sich verlängern.`);                   // LOCALIZE
+    } catch (e) { console.error('[Beziehungen] Allianz-Mail:', e.message); }
 }
 
 app.post('/alliance-relationships/declare-peace', async (req, res) => {
@@ -4278,7 +4322,7 @@ app.post('/alliance-relationships/declare-peace', async (req, res) => {
              WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *`,   // 24.12.2026: 24 h Schonfrist nach einer Kuendigung
             [a, b]
         );
-        if (prevRel.rows[0] && prevRel.rows[0].status === 'war') agiAllianceEvent('peace', allianceId, targetAllianceId);
+        if (prevRel.rows[0] && prevRel.rows[0].status === 'war') { agiAllianceEvent('peace', allianceId, targetAllianceId); relationMailBoth('peace', allianceId, targetAllianceId); }
         else if (prevRel.rows[0] && (prevRel.rows[0].status === 'ally' || prevRel.rows[0].status === 'nap')) relationTellPartner(allianceId, targetAllianceId, 'ended');
         res.json({ success: true, relationship: result.rows[0] || null });
     } catch (error) {
@@ -4555,7 +4599,7 @@ app.post('/alliance-relationships/respond', async (req, res) => {
                 ? await pool.query(`UPDATE alliance_relationships SET status = renew_type, expires_at = now() + interval '${RELATION_DAYS} days', renew_by = NULL, renew_type = NULL, expiry_warned_at = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND renew_by IS NOT NULL RETURNING *`, [a, b])
                 : await pool.query('UPDATE alliance_relationships SET renew_by = NULL, renew_type = NULL WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *', [a, b]);
             if (!done.rows.length) return res.status(400).json({ success: false, error: 'Keine offene Anfrage gefunden.' });
-            if (upgraded) agiAllianceEvent(open.renew_type, allianceId, targetAllianceId);
+            if (upgraded) { agiAllianceEvent(open.renew_type, allianceId, targetAllianceId); relationMailBoth(open.renew_type, allianceId, targetAllianceId); }
             return res.json({ success: true, relationship: done.rows[0] });
         }
         if (existing.rows.length === 0 || !existing.rows[0].status.endsWith('_pending'))
@@ -4573,6 +4617,7 @@ app.post('/alliance-relationships/respond', async (req, res) => {
                 [a, b, type]
             );
             agiAllianceEvent(type, allianceId, targetAllianceId);   // NEU 07.11.2026 (§54): 'ally' oder 'nap'
+            relationMailBoth(type, allianceId, targetAllianceId);
             res.json({ success: true, relationship: result.rows[0] });
         } else {
             const result = await pool.query(
@@ -7112,9 +7157,9 @@ async function expireOldFriendships(log) {
         if (ids.length) (await pool.query('SELECT commander_id, commander_name FROM commander_highscore WHERE commander_id = ANY($1::int[])', [ids])).rows.forEach(r => names.set(Number(r.commander_id), r.commander_name));
         const who = id => `${names.get(Number(id)) || 'Commander'} (ID ${id})`;
         for (const r of warned) for (const [me, other] of [[r.commander_id_a, r.commander_id_b], [r.commander_id_b, r.commander_id_a]])
-            await stationedMailTo(me, 'Freundschaft läuft aus', `Deine Freundschaft mit ${who(other)} läuft in etwa zwei Tagen aus. Wenn ihr sie beide im Spielerprofil verlängert, gilt sie weitere ${RELATION_DAYS} Tage. Sonst seid ihr danach wieder neutral.`, 1);   // LOCALIZE
+            await stationedMailTo(me, 'Freundschaft läuft aus', `Deine Freundschaft mit ${who(other)} läuft in etwa zwei Tagen aus. Wenn ihr sie beide im Spielerprofil verlängert, gilt sie weitere ${RELATION_DAYS} Tage. Sonst seid ihr danach wieder neutral.`, 4);   // LOCALIZE
         for (const r of gone) for (const [me, other] of [[r.commander_id_a, r.commander_id_b], [r.commander_id_b, r.commander_id_a]])
-            await stationedMailTo(me, 'Freundschaft ausgelaufen', `Deine Freundschaft mit ${who(other)} ist ausgelaufen. Ihr seid jetzt neutral zueinander.`, 1);   // LOCALIZE
+            await stationedMailTo(me, 'Freundschaft ausgelaufen', `Deine Freundschaft mit ${who(other)} ist ausgelaufen. Ihr seid jetzt neutral zueinander.`, 4);   // LOCALIZE
         if (gone.length > 0) log.push(`Freundschaften abgelaufen: ${gone.length}`);
     } catch (e) {
         log.push(`Freundschafts-Ablauf Fehler: ${e.message}`);
@@ -7129,10 +7174,16 @@ async function expireOldFriendships(log) {
             WHERE status IN ('ally', 'nap') AND expires_at IS NOT NULL AND expires_at < now() AND expiry_warned_at < now() - interval '${RELATION_REMIND_HOURS - 2} hours'
             RETURNING alliance_id_a, alliance_id_b`)).rows;
         const names = warned.length + gone.length ? await relationAllianceNames([...new Set(warned.concat(gone).flatMap(r => [r.alliance_id_a, r.alliance_id_b]))]) : new Map();
-        for (const r of warned) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]])
-            await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} läuft in etwa zwei Tagen aus. Verlängert ihn gemeinsam, sonst seid ihr danach neutral.`);   // LOCALIZE
-        for (const r of gone) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]])
-            await allianceChatSystem(Number(me), null, '', `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} ist ausgelaufen. Ihr seid jetzt neutral.`);   // LOCALIZE
+        for (const r of warned) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]]) {
+            const text = `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} läuft in etwa zwei Tagen aus. Verlängert ihn gemeinsam, sonst seid ihr danach neutral.`;   // LOCALIZE
+            await allianceChatSystem(Number(me), null, '', text);
+            await allianceMailAll(me, 'Pakt läuft aus', text.replace('Diplomatie: ', ''), true);   // LOCALIZE
+        }
+        for (const r of gone) for (const [me, other] of [[r.alliance_id_a, r.alliance_id_b], [r.alliance_id_b, r.alliance_id_a]]) {
+            const text = `Diplomatie: Euer Pakt mit der Allianz ${names.get(Number(other)) || ''} ist ausgelaufen. Ihr seid jetzt neutral.`;   // LOCALIZE
+            await allianceChatSystem(Number(me), null, '', text);
+            await allianceMailAll(me, 'Pakt ausgelaufen', text.replace('Diplomatie: ', ''));   // LOCALIZE
+        }
         if (gone.length > 0) log.push(`Buendnisse abgelaufen: ${gone.length}`);
 
         // Persoenliche Kriege enden, sobald beide in derselben oder in verbuendeten Allianzen sind (Beitritt oder neues Buendnis)
