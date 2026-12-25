@@ -2612,13 +2612,13 @@ async function sendAllianceMail(commanderId, coord, subject, body) {
 // Zustellungen an denselben Spieler laufen nacheinander, sonst ueberschriebe die zweite Mail die erste.
 const diplomacyQueue = new Map();
 function diplomacyDeliver(pfid, category, senderName, subject, body) {
-    const run = async () => {
+    const run = () => withPlayerLock(pfid, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const seq = await getNextMailSeq();
         const commander = await stationedLoadCommanderData(pfid);
         if (!commander) return;
         pushInbox(commander, { mailId: `M-${commander.commanderId}-${seq}`, category, subject, body, senderName, senderId: 0, isRead: false, isFavorite: false, timestamp: formatTimestamp(new Date()), reportId: '' });
         await stationedSaveCommanderData(pfid, commander);
-    };
+    });
     const job = (diplomacyQueue.get(pfid) || Promise.resolve()).catch(() => {}).then(run);
     diplomacyQueue.set(pfid, job);
     const clear = () => { if (diplomacyQueue.get(pfid) === job) diplomacyQueue.delete(pfid); };
@@ -4682,6 +4682,7 @@ app.post('/reportBug', async (req, res) => {
     if (rateLimited('bugday|' + bugCaller.playFabId, 20, 86400000)) return res.status(429).json({ success: false, error: 'Du hast heute schon sehr viele Berichte gesendet. Bitte versuche es morgen wieder.' });
 
     try {
+    await withPlayerLock(ADMIN_PLAYFAB_ID, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const adminData = await playfabServer('/Server/GetUserData', {
             PlayFabId: ADMIN_PLAYFAB_ID,
             Keys: ['commander_data']
@@ -4718,6 +4719,7 @@ app.post('/reportBug', async (req, res) => {
 
         sendSupportEmail(`[VIRGO Fehlerbericht] ${bugProf.name} (#${bugCaller.commanderId})`, body);   // §46 (d), schlaegt still fehl
         res.json({ success: true });
+    });
     } catch (error) {
         console.error('[Server] reportBug Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -4791,6 +4793,7 @@ app.post('/report-player', async (req, res) => {
     }
 
     try {
+        await withPlayerLock(ADMIN_PLAYFAB_ID, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const adminData = await playfabServer('/Server/GetUserData', {
             PlayFabId: ADMIN_PLAYFAB_ID,
             Keys: ['commander_data']
@@ -4819,6 +4822,7 @@ app.post('/report-player', async (req, res) => {
                 Permission: 'Private'
             });
         }
+        });
     } catch (error) {
         console.error('[Server] report-player Fehler (Admin-Mail, Meldung aber gespeichert):', error.message);
     }
@@ -4854,6 +4858,7 @@ app.post('/admin/giveAccountResource', async (req, res) => {
             return res.status(404).json({ success: false, error: `Kein Account für Commander ${targetCommanderId} gefunden` });
 
         const targetPlayFabId = pfidResult.rows[0].playfab_id;
+        await withPlayerLock(targetPlayFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
 
         const dataResult = await playfabServer('/Server/GetUserData', {
             PlayFabId: targetPlayFabId,
@@ -4877,6 +4882,7 @@ app.post('/admin/giveAccountResource', async (req, res) => {
         if (ressIndex === 4) await iccTrustSet(targetPlayFabId, commander.accountResources[4]);
 
         res.json({ success: true, newBalance: commander.accountResources[ressIndex] });
+        });
     } catch (error) {
         console.error('[Server] admin/giveAccountResource Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -5035,6 +5041,7 @@ function supportKeyOk(req) { return adminKeyOk(adminKeyFrom(req)); }
 async function supportMailTo(commanderId, subject, body) {
     const info = await stationedLookupCommander(commanderId);
     if (!info) throw new Error('Commander nicht gefunden');
+    await withPlayerLock(info.playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
     const commander = await stationedLoadCommanderData(info.playFabId);
     if (!commander) throw new Error('Keine Spielerdaten');
     const mailSeq = await getNextMailSeq();
@@ -5050,6 +5057,7 @@ async function supportMailTo(commanderId, subject, body) {
         reportId: ''
     });
     await stationedSaveCommanderData(info.playFabId, commander);
+    });
 }
 
 app.get('/admin/support', async (req, res) => {
@@ -6405,6 +6413,7 @@ app.post('/shop/purchase', async (req, res) => {
         return res.status(400).json({ success: false, error: `Ungültige Menge (1 bis ${SHOP_MAX_QUANTITY}).` });
 
     try {
+    await withPlayerLock(playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const itemResult = await pool.query(
             'SELECT * FROM shop_items WHERE item_id = $1 AND active = true',
             [itemId]
@@ -6482,6 +6491,7 @@ app.post('/shop/purchase', async (req, res) => {
         }
 
         res.json({ success: true, newIccBalance: commander.accountResources[4] });
+    });
     } catch (error) {
         console.error('[Server] shop/purchase Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -6561,6 +6571,7 @@ app.post('/giftbox/claim', async (req, res) => {
     if (!(await requireCaller(req, res, { playFabId }))) return; // NEU 07.10.2026
 
     try {
+    await withPlayerLock(playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const { windowStart, nextResetUtc } = currentGiftBoxWindow();
 
         // Atomar: nur der erste INSERT fuer dieses (playfab_id, window_start)
@@ -6641,6 +6652,7 @@ app.post('/giftbox/claim', async (req, res) => {
             newIccBalance: commander.accountResources[4],
             nextResetUtc: nextResetUtc.toISOString()
         });
+    });
     } catch (error) {
         console.error('[Server] giftbox/claim Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -6661,6 +6673,7 @@ app.post('/promo/redeem', async (req, res) => {
     if (!(await requireCaller(req, res, { playFabId, commanderId }))) return; // NEU 07.10.2026
 
     try {
+    await withPlayerLock(playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const codeResult = await pool.query(
             'SELECT * FROM promo_codes WHERE LOWER(public_code) = LOWER($1) AND active = true',
             [code.trim()]
@@ -6715,6 +6728,7 @@ app.post('/promo/redeem', async (req, res) => {
             crateImageIndex: promo.crate_image_index,
             newBalance: commander.accountResources[promo.reward_index]
         });
+    });
     } catch (error) {
         console.error('[Server] promo/redeem Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -6770,6 +6784,7 @@ app.post('/notifyAttack', async (req, res) => {
         }
 
         const radar = await radarForLaunch(attackCaller.playFabId, fleetId, destinationCoord);   // NEU 23.12.2026: VOR dem Lesen des Verteidigers (kann ein paar Sekunden dauern)
+        await withPlayerLock(ownerInfo.pfid, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const defenderData = await playfabServer('/Server/GetUserData', {
             PlayFabId: ownerInfo.pfid,
             Keys: ['commander_data']
@@ -6812,6 +6827,7 @@ app.post('/notifyAttack', async (req, res) => {
         });
 
         res.json({ success: true, notified: true });
+        });
     } catch (error) {
         console.error('[Server] notifyAttack Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -6958,15 +6974,76 @@ async function playfabServer(endpoint, data, prio) {
 // Wird von Unity aufgerufen, sobald eine Flotte (clientseitig
 // erkannt) angekommen ist.
 // -------------------------------------------------------
-// NEU 23.12.2026 (Browsertest Altano: zwei Rueckfluege im selben Augenblick gemeldet -> beide lasen denselben Planeten/Commander, der zweite
-// Schreibvorgang ueberschrieb den ersten: Rueckkehr-Mail weg, Schiffe danach falsch). Je Spieler eine Ankunft nach der anderen.
-const fleetArrivalLocks = new Map();
-function withFleetArrivalLock(key, fn) {
-    const previous = fleetArrivalLocks.get(key) || Promise.resolve();
-    const next = previous.catch(() => {}).then(fn);
-    fleetArrivalLocks.set(key, next);
-    next.finally(() => { if (fleetArrivalLocks.get(key) === next) fleetArrivalLocks.delete(key); }).catch(() => {});
-    return next;
+// =========================================================
+// REIHENFOLGE JE SPIELER (NEU 25.12.2026, Altan: "die Flotten der Spieler müssen korrekt gezählt und behandelt werden")
+//   PlayFab kennt kein "nur schreiben, wenn unveraendert": Lesen zwei Vorgaenge denselben Commander oder Planeten und schreiben beide zurueck,
+//   gewinnt der letzte - Schiffe, Rohstoffe oder Mails des anderen sind weg (oder doppelt). Bisher gab es dafuer nur eine Reihe fuer Client-Meldungen
+//   (/processFleet) und eine zweite fuer Handel/Inventar; der Server-Tick und alle Mails an andere Spieler liefen daneben her.
+//   Jetzt gibt es EINE Reihe je Spieler. Wer Spielerdaten liest, aendert und zurueckschreibt, tut das innerhalb von withPlayerLock.
+//   - Mehrere Spieler (Kampf: Angreifer, Verteidiger, Gaeste, Mitangreifer) werden in EINEM Schritt angemeldet. Damit gibt es eine eindeutige Reihenfolge
+//     und zwei Kaempfe koennen nie gegenseitig aufeinander warten.
+//   - Aufrufe innerhalb eines Vorgangs, der den Spieler schon haelt, laufen direkt weiter (kein Warten auf sich selbst).
+//   - Niemand wartet ewig: nach PLAYER_LOCK_WAIT_MS geht es mit einer Warnung im Log weiter (dann wie vor dieser Aenderung).
+//   Gilt fuer EINEN Server-Prozess (Render: eine Instanz).
+// =========================================================
+const { AsyncLocalStorage } = require('async_hooks');
+const PLAYER_LOCK_WAIT_MS = 60000, PLAYER_LOCK_NESTED_WAIT_MS = 15000;
+const playerLocks = new Map();               // PlayFabId -> Promise, erfuellt wenn der letzte angemeldete Vorgang fertig ist
+const playerLockScope = new AsyncLocalStorage();
+let playerLockSerial = 0;                    // zaehlt jede Anmeldung (der Tick erkennt daran, ob sich seit dem Lesen etwas getan haben kann)
+function withPlayerLock(keys, fn) {
+    const outer = playerLockScope.getStore();
+    const held = outer && outer.active ? outer.keys : null;
+    const want = [...new Set((Array.isArray(keys) ? keys : [keys]).filter(Boolean).map(String))].filter(k => !(held && held.has(k)));
+    if (want.length === 0) return Promise.resolve().then(fn);
+    playerLockSerial++;
+    const before = want.map(k => playerLocks.get(k)).filter(Boolean);
+    let release;
+    const done = new Promise(resolve => { release = resolve; });
+    for (const k of want) playerLocks.set(k, done);
+    const scope = { active: true, keys: new Set([...(held || []), ...want]), after: held ? outer.after : [] };
+    const run = async () => {
+        try {
+            if (before.length > 0) {
+                let timer;
+                const late = new Promise(resolve => { timer = setTimeout(() => resolve('late'), held ? PLAYER_LOCK_NESTED_WAIT_MS : PLAYER_LOCK_WAIT_MS); });
+                if (await Promise.race([Promise.all(before), late]) === 'late') console.warn('[Reihenfolge] zu lange gewartet auf ' + want.join(', ') + ' - weiter ohne Warten');
+                clearTimeout(timer);
+            }
+            return await playerLockScope.run(scope, fn);
+        } finally {
+            scope.active = false;
+            for (const k of want) if (playerLocks.get(k) === done) playerLocks.delete(k);
+            release();
+        }
+    };
+    if (held) return run();
+    return run().finally(async () => { for (const task of scope.after) { try { await task(); } catch (e) { console.error('[Reihenfolge] Nacharbeit:', e.message); } } });
+}
+// Laeuft gerade ein Vorgang, der diesen Spieler NICHT haelt? Dann die Arbeit (z.B. Mail an ihn) zurueckstellen, bis alle Sperren frei sind.
+// So haelt nie jemand einen Spieler fest, waehrend er auf einen anderen wartet. true = zurueckgestellt.
+function playerLockAfter(key, task) {
+    const scope = playerLockScope.getStore();
+    if (!scope || !scope.active || scope.keys.has(String(key))) return false;
+    scope.after.push(task);
+    return true;
+}
+
+// Wessen Daten kann die Ankunft dieser Flotten veraendern? Immer der Besitzer; bei allem ausser Rueckfluegen auch der Besitzer des Ziels, die dort
+// stationierten Gaeste und alle Mitglieder eines gemeinsamen Angriffs. Fehlt etwas (Datenbank kurz weg), sperrt der Vorgang eben weniger.
+async function arrivalLockKeys(playFabId, fleets) {
+    const keys = new Set([playFabId]);
+    for (const f of fleets) {
+        if (!f || classifyFleetMission(f.mission) === 'return') continue;
+        try {
+            const owner = await getPlanetOwnerInfo(String(f.destinationCoord));
+            if (owner && owner.pfid) keys.add(owner.pfid);
+            const guests = await pool.query('SELECT owner_playfab_id FROM stationed_fleets WHERE host_coord = $1', [String(f.destinationCoord)]);
+            for (const g of guests.rows) if (g.owner_playfab_id) keys.add(g.owner_playfab_id);
+            if (classifyFleetMission(f.mission) === 'combat') for (const k of await jointLockKeys(f.fleetId, f.jointId)) keys.add(k);
+        } catch (e) { console.error('[Reihenfolge] Beteiligte von', f.fleetId, 'nicht lesbar:', e.message); }
+    }
+    return [...keys];
 }
 
 app.post('/processFleet', async (req, res) => {
@@ -6975,7 +7052,13 @@ app.post('/processFleet', async (req, res) => {
         return res.status(400).json({ error: 'playFabId und fleetId erforderlich' });
     if (!(await requireCaller(req, res, { playFabId }))) return; // NEU 07.10.2026: nur eigene Flotten
 
-    await withFleetArrivalLock(playFabId, async () => {   // NEU 23.12.2026: eine Ankunft nach der anderen
+    // NEU 23.12.2026: eine Ankunft nach der anderen. GEAENDERT 25.12.2026: alle Beteiligten (auch Verteidiger, Gaeste, Mitangreifer) in einer Reihe
+    let lockKeys = [playFabId];
+    try {
+        const seen = await stationedLoadCommanderData(playFabId);
+        lockKeys = await arrivalLockKeys(playFabId, ((seen && seen.activeFleets) || []).filter(f => f && f.fleetId === fleetId).slice(0, 1));
+    } catch (e) { console.error('[Reihenfolge] /processFleet:', e.message); }
+    await withPlayerLock(lockKeys, async () => {
     let colonizeClaim = null;   // NEU 08.12.2026 (§32b): Kolonisierung ist wiederholbar -> bei Fehler den Claim sofort freigeben
     try {
         const userData = await playfabServer('/Server/GetUserData', {
@@ -7507,19 +7590,30 @@ async function serverTickHandler(req, res) {
         // Jeden Spieler verarbeiten
         for (const playFabId of activeIds) {
             try {
-                const userData = await playfabServer('/Server/GetUserData', {
+                // NEU 25.12.2026: Der Durchlauf eines Spielers laeuft in derselben Reihe wie seine Client-Meldungen. Erst lesen (wer ist beteiligt?), dann
+                // anmelden; hat sich seitdem irgendein Vorgang angemeldet, wird in der Reihe frisch gelesen.
+                const lockSerial = playerLockSerial, lockBusy = playerLocks.size > 0;
+                let userData = await playfabServer('/Server/GetUserData', {
                     PlayFabId: playFabId,
                     Keys: ['commander_data']
                 });
 
                 if (!userData.Data?.['commander_data']) continue;
 
+                const due = (JSON.parse(userData.Data['commander_data'].Value).activeFleets || []).filter(f => f && f.arrivalUtc && !f.hasArrived && new Date(f.arrivalUtc) <= now && classifyFleetMission(f.mission) !== 'client');
+                const lockKeys = await arrivalLockKeys(playFabId, due);
+                await withPlayerLock(lockKeys, async () => {
+                if (lockBusy || playerLockSerial !== lockSerial + 1) {
+                    userData = await playfabServer('/Server/GetUserData', { PlayFabId: playFabId, Keys: ['commander_data'] });
+                    if (!userData.Data?.['commander_data']) return;
+                }
+
                 const commander = JSON.parse(userData.Data['commander_data'].Value);
                 // NEU 03.12.2026 (Admin-Absicherung Stufe 2): Identitaet des Spielstands gegen PlayFab pruefen (siehe tickIdentityMode)
                 if (tickIdentityMode() !== 'off') {
                     const idProblem = await tickIdentityProblem(playFabId, commander);
                     if (idProblem) {
-                        if (tickIdentityMode() === 'on') { console.warn(`[Identitaet] Konto ${playFabId}: ${idProblem} - Spieler in diesem Tick uebersprungen`); log.push(`Identitaet abweichend: ${playFabId}`); continue; }
+                        if (tickIdentityMode() === 'on') { console.warn(`[Identitaet] Konto ${playFabId}: ${idProblem} - Spieler in diesem Tick uebersprungen`); log.push(`Identitaet abweichend: ${playFabId}`); return; }
                         console.warn(`[Identitaet Schatten] Konto ${playFabId}: ${idProblem} - noch verarbeitet`);
                     }
                 }
@@ -7765,6 +7859,7 @@ async function serverTickHandler(req, res) {
                     });
                     log.push(`Commander gespeichert: ${playFabId}`);
                 }
+                });
 
             } catch(e) {
                 log.push(`Fehler bei ${playFabId}: ${e.message}`);
@@ -7996,6 +8091,7 @@ app.post('/planets/repair-ownership', async (req, res) => {
         if (ownerInfo.ownerCommanderId !== commanderId)
             return res.status(403).json({ success: false, error: 'Dieser Planet gehört laut öffentlichen Daten nicht dir — keine Reparatur möglich.' });
 
+        await withPlayerLock(ownerInfo.pfid, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const data = await playfabServer('/Server/GetUserData', {
             PlayFabId: ownerInfo.pfid,
             Keys: ['commander_data']
@@ -8019,6 +8115,7 @@ app.post('/planets/repair-ownership', async (req, res) => {
         });
 
         res.json({ success: true, repaired: true, message: `Planet ${coord} wurde wieder in deine Kolonie-Liste eingetragen.` });
+        });
     } catch (error) {
         console.error('[Server] planets/repair-ownership Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -12436,14 +12533,8 @@ function marketDeliveryHours(kind, sellerCoord, targetCoord) {
     return MARKET_DELIVERY_BASE_HOURS + MARKET_DELIVERY_PER_SECTOR_HOURS * marketSectorDistance(sellerCoord, targetCoord);
 }
 
-const marketLocks = new Map();
-function withMarketLock(key, fn) {
-    const previous = marketLocks.get(key) || Promise.resolve();
-    const next = previous.catch(() => {}).then(fn);
-    marketLocks.set(key, next);
-    next.finally(() => { if (marketLocks.get(key) === next) marketLocks.delete(key); }).catch(() => {});
-    return next;
-}
+// GEAENDERT 25.12.2026: Handel, Inventar, Werft usw. teilen sich die Reihe mit Ankuenften und Server-Tick (vorher eine eigene Reihe daneben)
+function withMarketLock(key, fn) { return withPlayerLock(key, fn); }
 
 // Identitaet ausschliesslich aus dem Ticket (unabhaengig von AUTH_MODE). null = nicht angemeldet.
 async function marketIdentity(req) {
@@ -12579,7 +12670,8 @@ function marketOfferOut(r) {
 
 // Mail an den Verkaeufer nach einem Verkauf (landet im Posteingang seines Spielstands, der Client holt ihn ueber den
 // Poller ab - gleicher Weg wie die Allianz-/Kampfmails). Ein Fehler hier darf den Handel NIE kippen.
-async function marketSendSaleMail(offer, buyerName, payout, tax) {
+function marketSendSaleMail(offer, buyerName, payout, tax) { return withPlayerLock(offer.seller_playfab_id, () => marketSendSaleMailInner(offer, buyerName, payout, tax)); }   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler
+async function marketSendSaleMailInner(offer, buyerName, payout, tax) {
     try {
         const result = await playfabServer('/Server/GetUserData', { PlayFabId: offer.seller_playfab_id, Keys: ['commander_data'] });
         const entry = result && result.Data && result.Data['commander_data'];
@@ -14637,7 +14729,8 @@ async function processSiegeArrival(playFabId, commander, fleet, now) {
 }
 
 // Flotte aus der Belagerung -> Angriff (Mission 3) bzw. Rueckflug in die Kommandodaten des Besitzers schreiben
-async function siegeReleaseFleet(row, asAttack, attackMode, now) {
+function siegeReleaseFleet(row, asAttack, attackMode, now) { return withPlayerLock(row.owner_playfab_id, () => siegeReleaseFleetInner(row, asAttack, attackMode, now)); }   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
+async function siegeReleaseFleetInner(row, asAttack, attackMode, now) {
     const stored = typeof row.fleet === 'string' ? JSON.parse(row.fleet) : row.fleet;
     const commander = await stationedLoadCommanderData(row.owner_playfab_id);
     if (!commander) throw new Error('Kommandodaten nicht lesbar');
@@ -16747,7 +16840,7 @@ function terraformPlanetKey(coord) { return 'planet_' + String(coord).replace(/:
 // Schliesst das Terraforming eines Planeten ab, wenn die Zeit um ist. Aendert `planet` (frisch aus PlayFab geladen) und speichert ihn.
 // Rueckgabe { completed } - completed = true nur beim ERSTEN Abschluss (Mail + Gutschrift passieren genau dieses eine Mal).
 async function terraformCompleteForPlanet(playFabId, coord, planet, now) {
-    return terraformExclusive(coord, async () => {
+    return withPlayerLock(playFabId, () => terraformExclusive(coord, async () => {
         const key = terraformPlanetKey(coord);
         const res = await playfabServer('/Server/GetUserData', { PlayFabId: playFabId, Keys: [key] });
         const fresh = res && res.Data && res.Data[key] ? JSON.parse(res.Data[key].Value) : null;
@@ -16779,7 +16872,7 @@ async function terraformCompleteForPlanet(playFabId, coord, planet, now) {
         }
         if (planet) Object.assign(planet, fresh);
         return { completed: grant };
-    });
+    }));
 }
 
 // Naechster eigener Planet (kuerzeste Flugzeit), ausser dem genannten
@@ -16861,6 +16954,7 @@ app.post('/planet/terraform-complete', async (req, res) => {
     const caller = await requireCaller(req, res, { commanderId });
     if (!caller) return;
     try {
+    await withPlayerLock(caller.playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const own = await marketLoadPlayer(caller.playFabId, [coord]);
         if (!own || !own.commander.colonies.includes(coord)) return res.status(403).json({ success: false, error: 'Dieser Planet gehört dir nicht.' });
         const planet = own.planets[coord];
@@ -16873,6 +16967,7 @@ app.post('/planet/terraform-complete', async (req, res) => {
             await marketSaveEntries(caller.playFabId, { commander_data: own.commander });
         }
         res.json({ success: true, completed: !!r.completed, pending: !!planet.terraformUntilUtc, remainingSeconds: r.remainingSeconds || 0 });
+    });
     } catch (error) {
         console.error('[Terraforming] complete Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Abschluss gerade nicht möglich.' });
@@ -16887,7 +16982,7 @@ app.post('/planet/terraform-abort', async (req, res) => {
     const caller = await requireCaller(req, res, { commanderId });
     if (!caller) return;
     try {
-        const result = await terraformExclusive(coord, async () => {
+        const result = await withPlayerLock(caller.playFabId, () => terraformExclusive(coord, async () => {
             const own = await marketLoadPlayer(caller.playFabId, [coord]);
             if (!own || !own.commander.colonies.includes(coord)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
             const planet = own.planets[coord];
@@ -16896,7 +16991,7 @@ app.post('/planet/terraform-abort', async (req, res) => {
             if (!r.ok) return { status: 409, body: { success: false, error: r.error } };
             await marketSaveEntries(caller.playFabId, { commander_data: own.commander, [terraformPlanetKey(coord)]: planet });
             return { status: 200, body: { success: true, destCoord: r.destCoord, fleetId: r.fleet ? r.fleet.fleetId : '', fleet: r.fleet || null } };
-        });
+        }));
         res.status(result.status).json(result.body);
     } catch (error) {
         console.error('[Terraforming] abort Fehler:', error.message);
@@ -16940,10 +17035,13 @@ async function stationedMailTo(commanderId, subject, body, category) {
     try {
         const info = await stationedLookupCommander(commanderId);
         if (!info) return;
+        if (playerLockAfter(info.playFabId, () => stationedMailTo(commanderId, subject, body, category))) return;   // NEU 25.12.2026: erst nach dem laufenden Vorgang
+        await withPlayerLock(info.playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const commander = await stationedLoadCommanderData(info.playFabId);
         if (!commander) return;
         await sendMail(commander, subject, body, category || 1);
         await stationedSaveCommanderData(info.playFabId, commander);
+        });
     } catch (e) { console.error('[Stationieren] Mail an', commanderId, 'fehlgeschlagen:', e.message); }
 }
 
@@ -17430,7 +17528,13 @@ async function processStationingArrival(playFabId, commander, fleet, now) {
 }
 
 // ---- Abziehen (Besitzer) und Ausweisen (Gastgeber) ----
+// GEAENDERT 25.12.2026: erst in die Reihe des Besitzers, dann die Zeile entfernen. Ein Kampf am selben Planeten haelt den Besitzer auch - sonst flog die
+// Flotte vollzaehlig heim, waehrend derselbe Kampf ihre Verluste ausrechnete.
 async function stationedEnd(fleetId, byOwnerId, byHostId, now) {
+    const o = (await pool.query('SELECT owner_playfab_id FROM stationed_fleets WHERE fleet_id = $1', [fleetId])).rows[0];
+    return withPlayerLock(o ? o.owner_playfab_id : [], () => stationedEndInner(fleetId, byOwnerId, byHostId, now));
+}
+async function stationedEndInner(fleetId, byOwnerId, byHostId, now) {
     // NEU 22.10.2026 (Nutzer): Ausweisen geht NUR bei Freunden und Verbuendeten (im Einvernehmen). Neutrale und feindliche Gaeste stehen aus
     // taktischen/diplomatischen Gruenden da; wer sie loswerden will, greift den EIGENEN Planeten an (resolveCombat, "Vertreiben").
     if (byHostId && !byOwnerId) {
@@ -17531,6 +17635,18 @@ function fleetRecallBuild(commander, fleet, now) {
     return { home };
 }
 
+// NEU 25.12.2026 (Altan: "3 Angriffe werden angekündigt, aber denen folgt kein Kampfbericht"): Wird ein angekuendigter Angriff zurueckgerufen, bekommt der
+// Verteidiger eine Entwarnung. Nur wenn er fuer genau diese Flotte gewarnt wurde. Fehler hier beruehren den Rueckruf nie.
+async function attackCalledOffMail(fleetId, fleet, attacker) {
+    try {
+        if (!fleet || classifyFleetMission(fleet.mission) !== 'combat') return;
+        const t = (await pool.query('SELECT defender_commander_id FROM attack_traces WHERE fleet_id = $1 AND notify_attack_success = true', [String(fleetId)])).rows[0];
+        if (!t || !(Number(t.defender_commander_id) >= 1000000)) return;
+        await stationedMailTo(Number(t.defender_commander_id), `Entwarnung für ${fleet.destinationCoord}`,   // LOCALIZE
+            `${attacker.visibleName} (#${attacker.commanderId}) hat die Angriffsflotte auf ${fleet.destinationCoord} zurückgerufen. Diese Flotte greift nicht mehr an.`, 2);   // LOCALIZE
+    } catch (e) { console.error('[Entwarnung]', fleetId, e.message); }
+}
+
 app.post('/fleets/recall', async (req, res) => {
     const commanderId = parseInt(req.body && req.body.commanderId, 10);
     const fleetId = String(req.body && req.body.fleetId || '').slice(0, 80);
@@ -17538,6 +17654,8 @@ app.post('/fleets/recall', async (req, res) => {
     const caller = await requireCaller(req, res, { commanderId });
     if (!caller) return;
     try {
+    let calledOff = null;
+    await withPlayerLock([caller.playFabId, ...await jointLockKeys(fleetId)], async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const commander = await stationedLoadCommanderData(caller.playFabId);
         if (!commander) return res.status(500).json({ success: false, error: 'Deine Daten sind nicht lesbar.' });
         const fleet = (commander.activeFleets || []).find(f => f && f.fleetId === fleetId && f.commanderId === commander.commanderId);
@@ -17560,6 +17678,9 @@ app.post('/fleets/recall', async (req, res) => {
         await fleetJournalAdd(commander.commanderId, fleet, 'aktion', 'zurueckgerufen', null, {});   // NEU 08.12.2026 (§73)
         await fleetJournalStart(commander, r.home, fleetId, 'rueckflug');   // 22.12.2026: war 'heimflug' ("Heimflug von der Stationierung") - falscher Name fuer einen zurueckgerufenen Angriff
         res.json({ success: true, oldFleetId: fleetId, fleet: r.home });
+        calledOff = [fleetId, fleet, commander];
+    });
+    if (calledOff) await attackCalledOffMail(...calledOff);   // NEU 25.12.2026: Entwarnung, erst wenn die eigene Reihe wieder frei ist
     } catch (error) {
         console.error('[Flotte] recall Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Zurückrufen gerade nicht möglich.' });
@@ -17936,7 +18057,16 @@ async function jointHomeFull(commander, fleet, now, reason, silent) {
 }
 
 // ---- Heimschicken im Flug (Anfuehrer schickt einen Helfer heim / Verband aufgeloest) ----
-async function jointSendHome(row, now, subject, body) {
+function jointSendHome(row, now, subject, body) { return withPlayerLock(row.playfab_id, () => jointSendHomeInner(row, now, subject, body)); }   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
+// Alle Spieler eines gemeinsamen Angriffs (PlayFabIds); leer = Einzelangriff
+async function jointLockKeys(fleetId, jointId) {
+    if (!jointEnabled()) return [];
+    const row = await jointRowOf(fleetId), flightId = row ? row.flight_id : jointCleanId(jointId);
+    if (!flightId) return [];
+    const g = await jointGroup(flightId);
+    return [g && g.leader_playfab_id, ...(await jointRows([flightId])).map(r => r.playfab_id)].filter(Boolean);
+}
+async function jointSendHomeInner(row, now, subject, body) {
     const acc = await jointLoad(row.playfab_id);
     const fleet = acc ? jointFleetIn(acc.commander, row.fleet_id) : null;
     if (!fleet) { await pool.query("UPDATE attack_group_members SET state = 'withdrawn' WHERE fleet_id = $1", [row.fleet_id]); return true; }
