@@ -4308,7 +4308,12 @@ app.get('/alliance-relationships/:allianceId', async (req, res) => {
             'SELECT r.*, a.tag AS tag_a, a.name AS name_a, b.tag AS tag_b, b.name AS name_b FROM alliance_relationships r LEFT JOIN alliances a ON a.id = r.alliance_id_a LEFT JOIN alliances b ON b.id = r.alliance_id_b WHERE r.alliance_id_a = $1 OR r.alliance_id_b = $1',
             [allianceId]
         );
-        res.json({ success: true, relationships: result.rows });
+        // NEU 25.12.2026: das Allianzprofil zeigt Buendnisse und Kriege jedem - offene Vorschlaege, Verlaengerungen und Friedensangebote sehen nur die beiden Allianzen selbst
+        const viewer = await marketIdentity(req).catch(() => null), own = viewer ? Number(await getAllianceIdForCommander(viewer.commanderId)) || 0 : 0;
+        const mine = r => own > 0 && (Number(r.alliance_id_a) === own || Number(r.alliance_id_b) === own);
+        const rows = result.rows.filter(r => mine(r) || !String(r.status).endsWith('_pending'))
+            .map(r => mine(r) ? r : Object.assign({}, r, { renew_by: null, renew_type: null, peace_by: null, peace_at: null, peace_declined_at: null, truce_until: null }));
+        res.json({ success: true, relationships: rows });
     } catch (error) {
         console.error('[Server] alliance-relationships GET Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
