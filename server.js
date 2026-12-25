@@ -4221,7 +4221,7 @@ app.post('/relationships/declare-war', async (req, res) => {
             if (rel.status === 'war')
                 return res.status(400).json({ success: false, error: 'Bereits im Krieg.' });
             if (rel.peace_cooldown_until && new Date(rel.peace_cooldown_until) > new Date())
-                return res.status(400).json({ success: false, error: 'Friedens-Cooldown noch aktiv, kein erneuter Krieg möglich.' });
+                return res.status(400).json({ success: false, error: `Ihr habt gerade erst Frieden geschlossen. Ein neuer Krieg ist frühestens in ${Math.max(1, Math.ceil((new Date(rel.peace_cooldown_until) - Date.now()) / 3600000))} Std. möglich.` });   // LOCALIZE
         }
 
         const problem = await warDeclareProblem('player', commanderId, targetCommanderId);
