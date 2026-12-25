@@ -496,7 +496,7 @@ app.use(async (req, res, next) => {
                 req.auth.playFabId = playFabId;
                 noteLang(req, playFabId);   // 04.11.2026 (Mehrsprachigkeit): Sprache des Kontos merken (Header X-Lang), nie blockierend
                 // NEU 13.11.2026 (§59): EIN Geraet je Konto - wurde das Konto inzwischen auf einem anderen Geraet angemeldet, ist dieses Ticket abgeloest
-                if (!/^\/session\//.test(req.path) && await sessionIsReplaced(playFabId, ticket)) problem = { reason: 'SESSION-ERSETZT' };
+                if (!/^\/session\//.test(req.path) && await sessionIsReplaced(playFabId, ticket)) problem = { reason: 'SESSION-ERSETZT', kicked: await sessionIsKicked(playFabId, ticket) };
                 else problem = await authCheckClaims(req, playFabId, group);
             }
         }
@@ -511,7 +511,7 @@ app.use(async (req, res, next) => {
     if (!enforcing) return next();
     const unauthenticated = problem.reason === 'KEIN-TICKET' || problem.reason === 'TICKET-UNGUELTIG' || problem.reason === 'SESSION-ERSETZT';
     return res.status(unauthenticated ? 401 : 403)
-        .json({ success: false, error: problem.reason === 'SESSION-ERSETZT' ? 'Dein Konto wurde auf einem anderen Gerät angemeldet.' : 'Nicht autorisiert.', code: problem.reason });
+        .json({ success: false, error: problem.reason === 'SESSION-ERSETZT' ? 'Dein Konto wurde auf einem anderen Gerät angemeldet.' : 'Nicht autorisiert.', code: problem.reason, kicked: problem.kicked || undefined });
 });
 console.log(`[Auth] Modus: ${AUTH_MODE}, erzwungene Gruppen: ${AUTH_ENFORCE_GROUPS.length ? AUTH_ENFORCE_GROUPS.join(',') : '(keine)'}`);
 // SR-023 (27.11.2026): laute Warnung, falls die Identitaetspruefung nicht voll erzwungen wird (z.B. Variable versehentlich geloescht/veraendert).
@@ -849,7 +849,7 @@ setInterval(() => {
 async function requireCaller(req, res, claimed = {}) {
     const caller = await marketIdentity(req);
     if (!caller) {
-        if (req.sessionReplaced) { res.status(401).json({ success: false, error: 'Dein Konto wurde auf einem anderen Gerät angemeldet.', code: 'SESSION-ERSETZT' }); return null; }
+        if (req.sessionReplaced) { res.status(401).json({ success: false, error: 'Dein Konto wurde auf einem anderen Gerät angemeldet.', code: 'SESSION-ERSETZT', kicked: req.sessionKicked || undefined }); return null; }
         try { authLog(req, 'CALLER-KEIN-TICKET', '', true); } catch (e) { /* nur Diagnose */ }
         res.status(401).json({ success: false, error: 'Nicht angemeldet.', code: 'KEIN-TICKET' });
         return null;
@@ -12730,7 +12730,7 @@ async function marketIdentity(req) {
     }
     if (!playFabId) return null;
     // NEU 13.11.2026 (§59): abgeloeste Sitzung (Konto ist auf einem anderen Geraet angemeldet) -> keine Identitaet; requireCaller antwortet mit code SESSION-ERSETZT
-    if (ticketHeader && await sessionIsReplaced(playFabId, ticketHeader)) { req.sessionReplaced = true; return null; }
+    if (ticketHeader && await sessionIsReplaced(playFabId, ticketHeader)) { req.sessionReplaced = true; req.sessionKicked = await sessionIsKicked(playFabId, ticketHeader); return null; }
     const commanderId = await authCommanderIdFor(playFabId);
     if (commanderId === null || commanderId === undefined) return null;
     return { playFabId, commanderId: Number(commanderId) };
@@ -21373,6 +21373,8 @@ app.get('/account/email-status', async (req, res) => {
 //      PlayFabs Standard-Mail zum Passwort-Wechsel; gibt es keins -> "Rekrutierungs-Mail" (Einladung zur Registrierung, Deutsch/Englisch nach X-Lang) ueber den Mail-Dienst
 //      (Render-Variablen BREVO_API_KEY + MAIL_FROM, siehe sendExternalMail). Ohne Mail-Dienst passiert fuer unbekannte Adressen nichts. Missbrauchsschutz: je IP, je Adresse
 //      (nur als Pruefsumme im Speicher) und insgesamt je Tag begrenzt.
+//      NEU 25.12.2026 (Altan): "Hier angemeldet bleiben" (claim mit { stay: true }) meldet alle anderen Anmeldungen ENDGUELTIG ab: ihr Ticket steht mit "!" davor in der Liste,
+//      bekommt kicked = true (Client meldet sich ohne Rueckfrage ab) und kann die Sitzung nicht mehr zurueckholen (401, SESSION-BEENDET). Eine NEUE Anmeldung geht immer.
 // #####################################################################
 // SESSION59-START
 const sessionCache = new Map();   // playFabId -> { hash, replaced: [hash...], at }
@@ -21405,19 +21407,28 @@ async function sessionIsReplaced(playFabId, ticket) {
     const s = await sessionActive(playFabId);
     if (!s.hash || s.replaced.length === 0) return false;   // kein Eintrag / nichts abgeloest: nie sperren (ohne Pruefsumme zu rechnen)
     const h = sessionTicketHash(ticket);
-    return s.hash !== h && s.replaced.includes(h);
+    return s.hash !== h && (s.replaced.includes(h) || s.replaced.includes('!' + h));
+}
+// true = von einem anderen Geraet mit "Hier angemeldet bleiben" abgemeldet (kein Zurueckholen, nur neu anmelden)
+async function sessionIsKicked(playFabId, ticket) {
+    if (!playFabId || !ticket) return false;
+    const s = await sessionActive(playFabId);
+    return s.replaced.some(x => x[0] === '!') && s.replaced.includes('!' + sessionTicketHash(ticket));
 }
 
-async function sessionClaim(playFabId, ticket) {
+async function sessionClaim(playFabId, ticket, stay) {
     const hash = sessionTicketHash(ticket);
     const old = await sessionReadRow(playFabId);
+    if (old.replaced.includes('!' + hash)) return false;          // endgueltig abgemeldet: nicht zurueckholen
     let replaced = old.replaced.filter(x => x !== hash);          // holt sich ein abgeloestes Geraet die Sitzung zurueck, gilt es wieder
     if (old.hash && old.hash !== hash) replaced.push(old.hash);   // das bisher aktive Geraet ist ab jetzt abgeloest
+    if (stay) replaced = replaced.map(x => x[0] === '!' ? x : '!' + x);   // "Hier angemeldet bleiben": alle anderen sind abgemeldet
     replaced = replaced.slice(-SESSION_REPLACED_KEEP);
     await pool.query(
         `INSERT INTO active_sessions (playfab_id, ticket_hash, replaced_hashes, claimed_at) VALUES ($1, $2, $3, now())
          ON CONFLICT (playfab_id) DO UPDATE SET ticket_hash = EXCLUDED.ticket_hash, replaced_hashes = EXCLUDED.replaced_hashes, claimed_at = now()`, [playFabId, hash, replaced.join(',')]);
     sessionCache.set(playFabId, { hash, replaced, at: Date.now() });
+    return true;
 }
 
 async function sessionCaller(req, res) {
@@ -21431,7 +21442,10 @@ app.post('/session/claim', async (req, res) => {
     const c = await sessionCaller(req, res);
     if (!c) return;
     if (rateLimited('sessclaim|' + c.playFabId, 30, 600000)) return res.status(429).json({ success: false, error: 'Zu viele Anmeldungen. Bitte warte einen Moment.' });
-    try { await sessionClaim(c.playFabId, c.ticket); res.json({ success: true }); }
+    try {
+        if (!(await sessionClaim(c.playFabId, c.ticket, !!(req.body && req.body.stay === true)))) return res.status(401).json({ success: false, error: 'Diese Anmeldung wurde auf einem anderen Gerät beendet. Bitte melde dich neu an.', code: 'SESSION-BEENDET', kicked: true });   // LOCALIZE
+        res.json({ success: true });
+    }
     catch (e) { console.error('[Session] claim:', e.message); res.status(500).json({ success: false, error: 'Gerade nicht möglich.' }); }
 });
 
@@ -21439,7 +21453,7 @@ app.get('/session/check', async (req, res) => {
     const c = await sessionCaller(req, res);
     if (!c) return;
     if (rateLimited('sesscheck|' + c.playFabId, 120, 600000)) return res.json({ success: true, valid: true });   // zu haeufig gefragt: nicht aussperren
-    res.json({ success: true, valid: !(await sessionIsReplaced(c.playFabId, c.ticket)) });
+    res.json({ success: true, valid: !(await sessionIsReplaced(c.playFabId, c.ticket)), kicked: await sessionIsKicked(c.playFabId, c.ticket) });
 });
 
 // ---- Mail-Dienst (nur HTTPS, Render sperrt SMTP). Brevo: Absenderadresse einmal bestaetigen, dann kostenlos bis 300 Mails/Tag. Gibt true/false zurueck. ----
