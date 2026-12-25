@@ -1187,6 +1187,12 @@ async function initDatabase() {
         await pool.query(`ALTER TABLE player_relationships ADD COLUMN IF NOT EXISTS truce_until TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS renew_by INTEGER, ADD COLUMN IF NOT EXISTS expiry_warned_at TIMESTAMPTZ;`);
         await pool.query(`ALTER TABLE alliance_relationships ADD COLUMN IF NOT EXISTS truce_until TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS renew_by INTEGER, ADD COLUMN IF NOT EXISTS renew_type TEXT, ADD COLUMN IF NOT EXISTS expiry_warned_at TIMESTAMPTZ;`);
 
+        // NEU 25.12.2026 (Altan): Frieden braucht beide Seiten (peace_by = wer ihn angeboten hat), Kriegstagebuch fuer die Beobachtung
+        await pool.query(`ALTER TABLE player_relationships ADD COLUMN IF NOT EXISTS peace_by INTEGER, ADD COLUMN IF NOT EXISTS peace_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS peace_declined_at TIMESTAMPTZ;`);
+        await pool.query(`ALTER TABLE alliance_relationships ADD COLUMN IF NOT EXISTS peace_by INTEGER, ADD COLUMN IF NOT EXISTS peace_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS peace_declined_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS peace_cooldown_until TIMESTAMPTZ;`);
+        await pool.query(`CREATE TABLE IF NOT EXISTS war_log (id SERIAL PRIMARY KEY, kind TEXT NOT NULL, side_a INTEGER NOT NULL, side_b INTEGER NOT NULL, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), ended_at TIMESTAMPTZ, end_reason TEXT);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_war_log_start ON war_log (kind, side_a, started_at);`);
+
         // NEU (22.08.): Bewerbungssystem — echte Zustimmungspflicht statt
         // direktem Beitritt. UNIQUE(alliance_id, commander_id) verhindert
         // doppelte Bewerbungen bei derselben Allianz (erneutes Bewerben
@@ -2634,8 +2640,19 @@ const RELATION_MAILS = {
     renewed:  ['Freundschaft verlängert', w => `Deine Freundschaft mit ${w} ist verlängert und hält wieder ${RELATION_DAYS} Tage.`],                                        // LOCALIZE
     ended:    ['Freundschaft beendet', w => `${w} hat eure Freundschaft beendet. Es gilt 24 Stunden Schonfrist, danach seid ihr neutral zueinander.`],                     // LOCALIZE
     war:      ['Kriegserklärung', w => `${w} hat dir den Krieg erklärt. Im Krieg gibt es keinen Rückzug: Gekämpft wird bis zum letzten Schiff.`],                          // LOCALIZE
-    peace:    ['Frieden geschlossen', w => `${w} hat den Krieg mit dir beendet. Ihr seid jetzt neutral zueinander.`],                                                     // LOCALIZE
+    peace:    ['Frieden geschlossen', w => `${w} hat dein Friedensangebot angenommen. Der Krieg ist vorbei, ihr seid jetzt neutral zueinander.`],
+    offer:    ['Friedensangebot', w => `${w} bietet dir Frieden an. Im Profil des Commanders kannst du annehmen oder ablehnen. Ohne Antwort endet der Krieg nach ${WAR_RULES.peaceHours} Stunden.`],
+    declined: ['Frieden abgelehnt', w => `${w} hat dein Friedensangebot abgelehnt. Der Krieg geht weiter.`],
+    silent:   ['Krieg beendet', w => `Der Krieg mit ${w} ist vorbei: Auf das Friedensangebot kam keine Antwort. Ihr seid jetzt neutral zueinander.`],
+    over:     ['Krieg beendet', w => `Der Krieg mit ${w} ist nach ${WAR_RULES.maxDays} Tagen zu Ende gegangen. Ihr seid jetzt neutral zueinander.`],                                                     // LOCALIZE
 };
+// NEU 25.12.2026 (Altan): Ein Krieg endet immer irgendwann, und niemand soll grosse Allianzen mit Kriegserklaerungen zuspammen koennen.
+//   peaceHours   ein Friedensangebot ohne Antwort beendet den Krieg          maxDays        laengste Dauer eines Krieges
+//   pauseHours   Pause nach einem Allianzkrieg (gleiche Gegner)              reofferHours   nach einer Ablehnung erst spaeter neu anbieten
+//   minStrength  wer erklaert, braucht mindestens diesen Anteil der Punkte des Gegners (Zweitkonten); Ueberfaelle ohne Krieg bleiben moeglich
+//   perDay / alliancePerDay  Erklaerungen in 24 Stunden   maxIncoming  so viele Kriege kann man einem Gegner aufzwingen (gilt nicht fuer Gegner mit mindestens halber Staerke)
+//   allianceWars  so viele selbst erklaerte Kriege darf eine Allianz gleichzeitig fuehren   minAllianceDays  Mindestalter der erklaerenden Allianz
+const WAR_RULES = { peaceHours: 48, maxDays: 14, pauseHours: 72, reofferHours: 24, minStrength: 0.1, perDay: 3, alliancePerDay: 2, allianceWars: 3, maxIncoming: 5, minAllianceDays: 3 };
 const relationMailLast = new Map();      // Anfragen an denselben Spieler hoechstens alle 6 Stunden als Mail (Schutz vor Anfragen-Ablehnen-Anfragen)
 async function relationMail(toId, fromId, kind) {
     try {
@@ -4123,12 +4140,55 @@ app.post('/relationships/end-friendship', async (req, res) => {
 });
 
 const MAX_SIMULTANEOUS_WARS = 3;
+// NEU 25.12.2026: Kriegstagebuch. Fehler hier beruehren die eigentliche Aktion nie; was fehlt, traegt der Tick nach (expireWars).
+async function warLogStart(kind, by, against) {
+    try { await pool.query('INSERT INTO war_log (kind, side_a, side_b) VALUES ($1, $2, $3)', [kind, Number(by), Number(against)]); }
+    catch (e) { console.error('[Krieg] Tagebuch Beginn:', e.message); }
+}
+async function warLogEnd(kind, x, y, reason) {
+    try { await pool.query('UPDATE war_log SET ended_at = now(), end_reason = $4 WHERE kind = $1 AND ended_at IS NULL AND ((side_a = $2 AND side_b = $3) OR (side_a = $3 AND side_b = $2))', [kind, Number(x), Number(y), reason]); }
+    catch (e) { console.error('[Krieg] Tagebuch Ende:', e.message); }
+}
+// Darf diese Seite der anderen den Krieg erklaeren? '' = ja, sonst Klartext (Schutz vor Kriegs-Spam, WAR_RULES)
+async function warDeclareProblem(kind, by, against) {
+    const al = kind === 'alliance', t = al ? 'alliance_relationships' : 'player_relationships', a = al ? 'alliance_id_a' : 'commander_id_a', b = al ? 'alliance_id_b' : 'commander_id_b';
+    const rows = (await pool.query(al ? `SELECT id, points, created_at > now() - interval '${WAR_RULES.minAllianceDays} days' AS young FROM alliances WHERE id = ANY($1::int[])`
+        : 'SELECT commander_id AS id, total_points AS points FROM commander_highscore WHERE commander_id = ANY($1::int[])', [[Number(by), Number(against)]])).rows;
+    const me = rows.find(r => Number(r.id) === Number(by)), he = rows.find(r => Number(r.id) === Number(against));
+    if (al && !he) return 'Diese Allianz gibt es nicht mehr.';                                                                                               // LOCALIZE
+    if (al && me && me.young) return `Eure Allianz ist noch zu jung. Krieg erklären könnt ihr ${WAR_RULES.minAllianceDays} Tage nach der Gründung.`;           // LOCALIZE
+    const mine = Number(me && me.points) || 0, his = Number(he && he.points) || 0;
+    if (mine < his * WAR_RULES.minStrength) return al
+        ? `Eure Allianz ist für diesen Krieg zu klein: Ihr braucht mindestens ${WAR_RULES.minStrength * 100} % der Punkte des Gegners.`                       // LOCALIZE
+        : `Du bist für diesen Krieg zu klein: Du brauchst mindestens ${WAR_RULES.minStrength * 100} % der Punkte des Gegners.`;                               // LOCALIZE
+    const limit = al ? WAR_RULES.alliancePerDay : WAR_RULES.perDay;
+    const today = Number((await pool.query("SELECT COUNT(*)::int AS n FROM war_log WHERE kind = $1 AND side_a = $2 AND started_at > now() - interval '24 hours'", [kind, Number(by)])).rows[0].n) || 0;
+    if (today >= limit) return `Mehr als ${limit} Kriegserklärungen in 24 Stunden sind nicht möglich.`;                                                        // LOCALIZE
+    if (al) {
+        const open = Number((await pool.query(`SELECT COUNT(*)::int AS n FROM ${t} WHERE status = 'war' AND (${a} = $1 OR ${b} = $1) AND requested_by = $1`, [Number(by)])).rows[0].n) || 0;
+        if (open >= WAR_RULES.allianceWars) return `Eure Allianz führt schon ${WAR_RULES.allianceWars} selbst erklärte Kriege.`;                                // LOCALIZE
+    }
+    if (mine < his * 0.5) {
+        const forced = Number((await pool.query(`SELECT COUNT(*)::int AS n FROM ${t} WHERE status = 'war' AND (${a} = $1 OR ${b} = $1) AND requested_by <> $1`, [Number(against)])).rows[0].n) || 0;
+        if (forced >= WAR_RULES.maxIncoming) return 'Diesem Gegner wurden schon zu viele Kriege gleichzeitig erklärt.';                                       // LOCALIZE
+    }
+    return '';
+}
+// Friedensangebot auswerten: 'offer' = jetzt anbieten | 'accept' = die andere Seite hatte angeboten | sonst Klartext
+function peaceStep(rel, me) {
+    if (rel.peace_by && Number(rel.peace_by) !== Number(me)) return { act: 'accept' };
+    if (rel.peace_by) return { error: `Das Friedensangebot läuft schon. Ohne Antwort endet der Krieg spätestens ${WAR_RULES.peaceHours} Stunden nach dem Angebot.` };   // LOCALIZE
+    if (rel.peace_declined_at && Date.now() - new Date(rel.peace_declined_at).getTime() < WAR_RULES.reofferHours * 3600000)
+        return { error: `Das letzte Friedensangebot wurde abgelehnt. Ein neues ist erst ${WAR_RULES.reofferHours} Stunden danach möglich.` };                       // LOCALIZE
+    return { act: 'offer' };
+}
 
 app.post('/relationships/declare-war', async (req, res) => {
     const { commanderId, targetCommanderId } = req.body;
     if (!commanderId || !targetCommanderId) return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
     if (commanderId === targetCommanderId) return res.status(400).json({ success: false, error: 'Krieg gegen sich selbst nicht möglich.' });
 
+    if (!(await requireCaller(req, res, { commanderId }))) return;   // NEU 25.12.2026: nur fuer das eigene Konto
     const [a, b] = orderIds(commanderId, targetCommanderId);
 
     try {
@@ -4144,11 +4204,11 @@ app.post('/relationships/declare-war', async (req, res) => {
                 : 'Eure Allianzen haben einen Nichtangriffspakt. Solange er gilt, ist kein Krieg möglich.' });               // LOCALIZE
 
         const warCountResult = await pool.query(
-            "SELECT COUNT(*) AS cnt FROM player_relationships WHERE (commander_id_a = $1 OR commander_id_b = $1) AND status = 'war'",
+            "SELECT COUNT(*) AS cnt FROM player_relationships WHERE (commander_id_a = $1 OR commander_id_b = $1) AND status = 'war' AND requested_by = $1"   /* 25.12.2026: nur selbst erklaerte - sonst koennte man jemanden durch drei Kriege wehrlos machen */,
             [commanderId]
         );
         if (parseInt(warCountResult.rows[0].cnt, 10) >= MAX_SIMULTANEOUS_WARS)
-            return res.status(400).json({ success: false, error: `Maximal ${MAX_SIMULTANEOUS_WARS} gleichzeitige Kriege erlaubt.` });
+            return res.status(400).json({ success: false, error: `Maximal ${MAX_SIMULTANEOUS_WARS} selbst erklärte Kriege gleichzeitig möglich.` });
 
         const existing = await pool.query(
             'SELECT * FROM player_relationships WHERE commander_id_a = $1 AND commander_id_b = $2',
@@ -4164,14 +4224,18 @@ app.post('/relationships/declare-war', async (req, res) => {
                 return res.status(400).json({ success: false, error: 'Friedens-Cooldown noch aktiv, kein erneuter Krieg möglich.' });
         }
 
+        const problem = await warDeclareProblem('player', commanderId, targetCommanderId);
+        if (problem) return res.status(400).json({ success: false, error: problem });
+
         const result = await pool.query(
             `INSERT INTO player_relationships (commander_id_a, commander_id_b, status, requested_by, established_at)
              VALUES ($1, $2, 'war', $3, now())
              ON CONFLICT (commander_id_a, commander_id_b)
-             DO UPDATE SET status = 'war', requested_by = $3, established_at = now(), expires_at = NULL
+             DO UPDATE SET status = 'war', requested_by = $3, established_at = now(), expires_at = NULL, renew_by = NULL, peace_by = NULL, peace_at = NULL, peace_declined_at = NULL
              RETURNING *`,
             [a, b, commanderId]
         );
+        await warLogStart('player', commanderId, targetCommanderId);
         relationMail(targetCommanderId, commanderId, 'war');
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
@@ -4180,28 +4244,54 @@ app.post('/relationships/declare-war', async (req, res) => {
     }
 });
 
-// Alpha-Vereinfachung: sofortiger, einseitig auslösbarer Frieden (kein
-// Tribut-System, keine Zustimmung der Gegenseite noetig) — spaeter
-// ausbaubar zu einem echten Angebot/Annahme-Fluss.
+// GEAENDERT 25.12.2026 (Altan): Frieden braucht beide Seiten. Der erste Aufruf bietet an, der Aufruf der anderen Seite nimmt an; ohne Antwort endet der Krieg
+// nach WAR_RULES.peaceHours im Tick (expireWars). Ablehnen: /relationships/decline-peace.
 app.post('/relationships/declare-peace', async (req, res) => {
     const { commanderId, targetCommanderId } = req.body;
     if (!commanderId || !targetCommanderId) return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
+    if (!(await requireCaller(req, res, { commanderId }))) return;   // NEU 25.12.2026: nur fuer das eigene Konto
     const [a, b] = orderIds(commanderId, targetCommanderId);
 
     try {
+        const rel = (await pool.query('SELECT * FROM player_relationships WHERE commander_id_a = $1 AND commander_id_b = $2', [a, b])).rows[0];
+        if (!rel || rel.status !== 'war') return res.status(400).json({ success: false, error: 'Kein aktiver Krieg zwischen diesen Commandern.' });
+        const step = peaceStep(rel, commanderId);
+        if (step.error) return res.status(400).json({ success: false, error: step.error });
+        if (step.act === 'offer') {
+            const offered = await pool.query("UPDATE player_relationships SET peace_by = $3, peace_at = now() WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'war' AND peace_by IS NULL RETURNING *", [a, b, commanderId]);
+            if (offered.rows.length) relationMail(targetCommanderId, commanderId, 'offer');
+            return res.json({ success: true, offered: true, relationship: offered.rows[0] || rel });
+        }
         const result = await pool.query(
             `UPDATE player_relationships
-             SET status = 'neutral', peace_cooldown_until = now() + interval '24 hours', expires_at = NULL
+             SET status = 'neutral', peace_cooldown_until = now() + interval '24 hours', expires_at = NULL, peace_by = NULL, peace_at = NULL, peace_declined_at = NULL
              WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'war'
              RETURNING *`,
             [a, b]
         );
         if (result.rows.length === 0)
             return res.status(400).json({ success: false, error: 'Kein aktiver Krieg zwischen diesen Commandern.' });
+        await warLogEnd('player', a, b, 'vereinbart');
         relationMail(targetCommanderId, commanderId, 'peace');
         res.json({ success: true, relationship: result.rows[0] });
     } catch (error) {
         console.error('[Server] declare-peace Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+
+app.post('/relationships/decline-peace', async (req, res) => {
+    const { commanderId, targetCommanderId } = req.body;
+    if (!commanderId || !targetCommanderId) return res.status(400).json({ success: false, error: 'Fehlende Parameter' });
+    if (!(await requireCaller(req, res, { commanderId }))) return;
+    const [a, b] = orderIds(commanderId, targetCommanderId);
+    try {
+        const r = await pool.query("UPDATE player_relationships SET peace_by = NULL, peace_at = NULL, peace_declined_at = now() WHERE commander_id_a = $1 AND commander_id_b = $2 AND status = 'war' AND peace_by = $3 RETURNING *", [a, b, targetCommanderId]);
+        if (r.rows.length === 0) return res.status(400).json({ success: false, error: 'Es gibt kein offenes Friedensangebot.' });   // LOCALIZE
+        relationMail(targetCommanderId, commanderId, 'declined');
+        res.json({ success: true, relationship: r.rows[0] });
+    } catch (error) {
+        console.error('[Server] decline-peace Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
     }
 });
@@ -4238,19 +4328,23 @@ app.post('/alliance-relationships/declare-war', async (req, res) => {
     const [a, b] = orderIds(allianceId, targetAllianceId);
 
     try {
-        const prevWar = await pool.query('SELECT status, truce_until > now() AS truce FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54): AGI meldet nur NEUE Kriege
+        const prevWar = await pool.query('SELECT status, truce_until > now() AS truce, peace_cooldown_until > now() AS pause FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54): AGI meldet nur NEUE Kriege
         // NEU 24.12.2026 (Altan, Beziehungen): Krieg nur aus der Neutralitaet heraus
         const before = prevWar.rows[0] || {};
         if (before.status === 'war') return res.status(400).json({ success: false, error: 'Bereits im Krieg.' });
         if (before.status === 'ally' || before.status === 'nap') return res.status(400).json({ success: false, error: 'Beendet zuerst euer Bündnis oder euren Pakt, bevor ihr Krieg erklärt.' });   // LOCALIZE
         if (before.truce) return res.status(400).json({ success: false, error: relationBlockText('truce') });
+        if (before.pause) return res.status(400).json({ success: false, error: `Nach einem Krieg gilt zwischen denselben Allianzen eine Pause von ${WAR_RULES.pauseHours} Stunden.` });   // LOCALIZE
+        const problem = await warDeclareProblem('alliance', allianceId, targetAllianceId);   // NEU 25.12.2026: Schutz vor Kriegs-Spam
+        if (problem) return res.status(400).json({ success: false, error: problem });
         const result = await pool.query(
             `INSERT INTO alliance_relationships (alliance_id_a, alliance_id_b, status, requested_by)
              VALUES ($1, $2, 'war', $3)
-             ON CONFLICT (alliance_id_a, alliance_id_b) DO UPDATE SET status = 'war', requested_by = $3, established_at = now(), expires_at = NULL, renew_by = NULL, renew_type = NULL
+             ON CONFLICT (alliance_id_a, alliance_id_b) DO UPDATE SET status = 'war', requested_by = $3, established_at = now(), expires_at = NULL, renew_by = NULL, renew_type = NULL, peace_by = NULL, peace_at = NULL, peace_declined_at = NULL
              RETURNING *`,
             [a, b, allianceId]
         );
+        await warLogStart('alliance', allianceId, targetAllianceId);
         agiAllianceEvent('war', allianceId, targetAllianceId);
         relationTellThirdParties(allianceId, targetAllianceId);
         res.json({ success: true, relationship: result.rows[0] });
@@ -4272,10 +4366,12 @@ async function relationTellPartner(fromId, toId, kind) {
         const text = kind === 'ally' ? `Diplomatie: Die Allianz ${from} schlägt euch ein Bündnis vor.`                              // LOCALIZE
             : kind === 'nap' ? `Diplomatie: Die Allianz ${from} schlägt euch einen Nichtangriffspakt vor.`                         // LOCALIZE
             : kind === 'renew' ? `Diplomatie: Die Allianz ${from} möchte euren Pakt verlängern.`                                   // LOCALIZE
+            : kind === 'offer' ? `Diplomatie: Die Allianz ${from} bietet euch Frieden an. Ohne Antwort endet der Krieg nach ${WAR_RULES.peaceHours} Stunden.`   // LOCALIZE
+            : kind === 'declined' ? `Diplomatie: Die Allianz ${from} hat euer Friedensangebot abgelehnt. Der Krieg geht weiter.`   // LOCALIZE
             : `Diplomatie: Die Allianz ${from} hat euren Pakt beendet. Es gilt 24 Stunden Schonfrist.`;                            // LOCALIZE
         await allianceChatSystem(Number(toId), null, '', text);
-        const subject = kind === 'ally' ? 'Bündnis vorgeschlagen' : kind === 'nap' ? 'Nichtangriffspakt vorgeschlagen' : kind === 'renew' ? 'Pakt verlängern?' : 'Pakt beendet';   // LOCALIZE
-        await allianceMailAll(toId, subject, text.replace('Diplomatie: ', ''), kind === 'ally' || kind === 'nap' || kind === 'renew');
+        const subject = kind === 'ally' ? 'Bündnis vorgeschlagen' : kind === 'nap' ? 'Nichtangriffspakt vorgeschlagen' : kind === 'renew' ? 'Pakt verlängern?' : kind === 'offer' ? 'Friedensangebot' : kind === 'declined' ? 'Frieden abgelehnt' : 'Pakt beendet';   // LOCALIZE
+        await allianceMailAll(toId, subject, text.replace('Diplomatie: ', ''), kind === 'ally' || kind === 'nap' || kind === 'renew' || kind === 'offer');
     } catch (e) { console.error('[Beziehungen] Meldung:', e.message); }
 }
 // Verbuendete der beiden Kriegsparteien bleiben neutral und werden nur informiert.
@@ -4294,7 +4390,7 @@ async function relationTellThirdParties(attackerId, defenderId) {
 async function relationMailBoth(kind, fromId, toId) {
     try {
         const names = await relationAllianceNames([fromId, toId]), n = id => names.get(Number(id)) || '';
-        if (kind === 'peace') return await allianceMailAll(toId, 'Frieden geschlossen', `Die Allianz ${n(fromId)} hat den Krieg mit euch beendet. Ihr seid jetzt neutral.`);   // LOCALIZE
+        if (kind === 'peace') return await allianceMailAll(toId, 'Frieden geschlossen', `Die Allianz ${n(fromId)} hat euer Friedensangebot angenommen. Der Krieg ist vorbei, ihr seid jetzt neutral.`);   // LOCALIZE
         for (const [me, other] of [[fromId, toId], [toId, fromId]])
             await allianceMailAll(me, kind === 'ally' ? 'Bündnis geschlossen' : 'Nichtangriffspakt geschlossen', kind === 'ally'                                       // LOCALIZE
                 ? `Eure Allianz ist jetzt mit ${n(other)} verbündet. Das Bündnis hält ${RELATION_DAYS} Tage und lässt sich verlängern.`                                // LOCALIZE
@@ -4315,18 +4411,48 @@ app.post('/alliance-relationships/declare-peace', async (req, res) => {
     const [a, b] = orderIds(allianceId, targetAllianceId);
 
     try {
-        const prevRel = await pool.query('SELECT status FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54)
+        const prevRel = await pool.query('SELECT * FROM alliance_relationships WHERE alliance_id_a = $1 AND alliance_id_b = $2', [a, b]);   // NEU 07.11.2026 (§54)
+        const war = prevRel.rows[0] && prevRel.rows[0].status === 'war';
+        if (war) {   // NEU 25.12.2026 (Altan): Frieden braucht beide Allianzen, ohne Antwort endet der Krieg nach WAR_RULES.peaceHours
+            const step = peaceStep(prevRel.rows[0], allianceId);
+            if (step.error) return res.status(400).json({ success: false, error: step.error });
+            if (step.act === 'offer') {
+                const offered = await pool.query("UPDATE alliance_relationships SET peace_by = $3, peace_at = now() WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND status = 'war' AND peace_by IS NULL RETURNING *", [a, b, allianceId]);
+                if (offered.rows.length) relationTellPartner(allianceId, targetAllianceId, 'offer');
+                return res.json({ success: true, offered: true, relationship: offered.rows[0] || prevRel.rows[0] });
+            }
+        }
         const result = await pool.query(
-            `UPDATE alliance_relationships SET status = 'neutral', established_at = now(), requested_by = NULL, expires_at = NULL, renew_by = NULL, renew_type = NULL,
+            `UPDATE alliance_relationships SET status = 'neutral', established_at = now(), requested_by = NULL, expires_at = NULL, renew_by = NULL, renew_type = NULL, peace_by = NULL, peace_at = NULL, peace_declined_at = NULL,
+                 peace_cooldown_until = CASE WHEN status = 'war' THEN now() + interval '${WAR_RULES.pauseHours} hours' ELSE peace_cooldown_until END,
                  truce_until = CASE WHEN status IN ('ally', 'nap') THEN now() + interval '24 hours' ELSE truce_until END
              WHERE alliance_id_a = $1 AND alliance_id_b = $2 RETURNING *`,   // 24.12.2026: 24 h Schonfrist nach einer Kuendigung
             [a, b]
         );
-        if (prevRel.rows[0] && prevRel.rows[0].status === 'war') { agiAllianceEvent('peace', allianceId, targetAllianceId); relationMailBoth('peace', allianceId, targetAllianceId); }
+        if (war) { await warLogEnd('alliance', a, b, 'vereinbart'); agiAllianceEvent('peace', allianceId, targetAllianceId); relationMailBoth('peace', allianceId, targetAllianceId); }
         else if (prevRel.rows[0] && (prevRel.rows[0].status === 'ally' || prevRel.rows[0].status === 'nap')) relationTellPartner(allianceId, targetAllianceId, 'ended');
         res.json({ success: true, relationship: result.rows[0] || null });
     } catch (error) {
         console.error('[Server] alliance-relationships/declare-peace Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+
+app.post('/alliance-relationships/decline-peace', async (req, res) => {
+    const { allianceId, targetAllianceId } = req.body;
+    if (!Number.isInteger(allianceId) || !Number.isInteger(targetAllianceId) || allianceId === targetAllianceId) return res.status(400).json({ success: false, error: 'Ungueltige Allianz.' });
+    const relCaller = await requireCaller(req, res);
+    if (!relCaller) return;
+    if (!(await allianceHasPermission(relCaller.commanderId, allianceId, 'can_manage_relationships')))
+        return res.status(403).json({ success: false, error: 'Keine Berechtigung, Beziehungen zu verwalten.' });
+    const [a, b] = orderIds(allianceId, targetAllianceId);
+    try {
+        const r = await pool.query("UPDATE alliance_relationships SET peace_by = NULL, peace_at = NULL, peace_declined_at = now() WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND status = 'war' AND peace_by = $3 RETURNING *", [a, b, targetAllianceId]);
+        if (r.rows.length === 0) return res.status(400).json({ success: false, error: 'Es gibt kein offenes Friedensangebot.' });   // LOCALIZE
+        relationTellPartner(allianceId, targetAllianceId, 'declined');
+        res.json({ success: true, relationship: r.rows[0] });
+    } catch (error) {
+        console.error('[Server] alliance-relationships/decline-peace Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
     }
 });
@@ -7283,6 +7409,44 @@ async function expireOldFriendships(log) {
     }
 }
 
+// NEU 25.12.2026 (Altan: "ein Krieg muss auch irgendwann enden"): Friedensangebot ohne Antwort oder Hoechstdauer erreicht -> neutral. Danach Kriegstagebuch abgleichen.
+async function expireWars(log) {
+    const due = `status = 'war' AND ((peace_by IS NOT NULL AND peace_at < now() - interval '${WAR_RULES.peaceHours} hours') OR established_at < now() - interval '${WAR_RULES.maxDays} days')`;
+    const clear = "expires_at = NULL, peace_by = NULL, peace_at = NULL, peace_declined_at = NULL";
+    try {
+        const open = (await pool.query(`SELECT commander_id_a AS a, commander_id_b AS b, peace_by FROM player_relationships WHERE ${due}`)).rows;
+        for (const r of open) {
+            const done = await pool.query(`UPDATE player_relationships SET status = 'neutral', peace_cooldown_until = now() + interval '24 hours', ${clear} WHERE commander_id_a = $1 AND commander_id_b = $2 AND ${due} RETURNING id`, [r.a, r.b]);
+            if (!done.rows.length) continue;
+            await warLogEnd('player', r.a, r.b, r.peace_by ? 'keine Antwort' : 'Hoechstdauer');
+            for (const [me, other] of [[r.a, r.b], [r.b, r.a]]) await relationMail(me, other, r.peace_by ? 'silent' : 'over');
+            log.push(`Krieg beendet: ${r.a} / ${r.b}`);
+        }
+        const wars = (await pool.query(`SELECT alliance_id_a AS a, alliance_id_b AS b, peace_by FROM alliance_relationships WHERE ${due}`)).rows;
+        for (const r of wars) {
+            const done = await pool.query(`UPDATE alliance_relationships SET status = 'neutral', requested_by = NULL, peace_cooldown_until = now() + interval '${WAR_RULES.pauseHours} hours', ${clear} WHERE alliance_id_a = $1 AND alliance_id_b = $2 AND ${due} RETURNING id`, [r.a, r.b]);
+            if (!done.rows.length) continue;
+            await warLogEnd('alliance', r.a, r.b, r.peace_by ? 'keine Antwort' : 'Hoechstdauer');
+            agiAllianceEvent('peace', r.a, r.b);
+            const names = await relationAllianceNames([r.a, r.b]);
+            for (const [me, other] of [[r.a, r.b], [r.b, r.a]]) {
+                const text = r.peace_by ? `Der Krieg mit der Allianz ${names.get(Number(other)) || ''} ist vorbei: Auf das Friedensangebot kam keine Antwort. Ihr seid jetzt neutral.`   // LOCALIZE
+                    : `Der Krieg mit der Allianz ${names.get(Number(other)) || ''} ist nach ${WAR_RULES.maxDays} Tagen zu Ende gegangen. Ihr seid jetzt neutral.`;                            // LOCALIZE
+                await allianceChatSystem(Number(me), null, '', 'Diplomatie: ' + text);
+                await allianceMailAll(me, 'Krieg beendet', text);   // LOCALIZE
+            }
+            log.push(`Allianzkrieg beendet: ${r.a} / ${r.b}`);
+        }
+        // Tagebuch: laufende Kriege ohne Eintrag nachtragen, Eintraege ohne laufenden Krieg schliessen (Beitritt, Buendnis, geloeschtes Konto)
+        for (const [kind, t, a, b] of [['player', 'player_relationships', 'commander_id_a', 'commander_id_b'], ['alliance', 'alliance_relationships', 'alliance_id_a', 'alliance_id_b']]) {
+            await pool.query(`INSERT INTO war_log (kind, side_a, side_b, started_at) SELECT '${kind}', CASE WHEN r.requested_by = r.${b} THEN r.${b} ELSE r.${a} END, CASE WHEN r.requested_by = r.${b} THEN r.${a} ELSE r.${b} END, r.established_at
+                FROM ${t} r WHERE r.status = 'war' AND NOT EXISTS (SELECT 1 FROM war_log w WHERE w.kind = '${kind}' AND w.ended_at IS NULL AND LEAST(w.side_a, w.side_b) = r.${a} AND GREATEST(w.side_a, w.side_b) = r.${b})`);
+            await pool.query(`UPDATE war_log w SET ended_at = now(), end_reason = 'andere Gruende' WHERE w.kind = '${kind}' AND w.ended_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM ${t} r WHERE r.status = 'war' AND r.${a} = LEAST(w.side_a, w.side_b) AND r.${b} = GREATEST(w.side_a, w.side_b))`);
+        }
+    } catch (e) { log.push(`Kriegsende Fehler: ${e.message}`); console.error('[Krieg] Ablauf:', e.message); }
+}
+
 // -------------------------------------------------------
 // NEU (22.08.): Abgelaufene Allianz-Bewerbungen (24h ohne Reaktion)
 // STILL löschen — BEWUSST KEINE MAIL, siehe Chat vom 22.08.: Ignorieren
@@ -7881,6 +8045,7 @@ async function serverTickHandler(req, res) {
     try { await pool.query('DELETE FROM wreck_fields WHERE expires_at < now()'); await pool.query("DELETE FROM wreck_ops WHERE ends_at < now() - interval '1 hour'"); } catch (e) { console.error('[Wrackteile] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§69)
     await updateAllianceHighscore(log);
     await expireOldFriendships(log);
+    await expireWars(log);   // NEU 25.12.2026
     await expireOldApplications(log);
     // NEU 21.10.2026 (§36): Piratenclans - neue Sektoren, Stufen-Chronik, Uebernahmen verlassener Planeten (Fehler hier beruehren den Tick nie)
     try { await npcStageResetOnce(log); } catch (e) { console.error('[Piraten] Stufen-Neuberechnung:', e.message); }                      // NEU 05.12.2026: einmalig ohne Admin-Konto
@@ -10898,6 +11063,7 @@ async function buildPlayerInspectionReport(rawQuery) {
         return await buildBuildGuardAdminReport(String(rawQuery).trim());
 
     // NEU 08.11.2026: Geschenk-Anteil-Werkzeug (§58) — Befehle mit "#gift" am Anfang
+    if (/^#kriege\b/i.test(String(rawQuery || '').trim())) return await buildWarAdminReport();   // NEU 25.12.2026
     if (/^\s*#gift\b/i.test(String(rawQuery || '')))
         return await buildGiftAdminReport(String(rawQuery).trim());
 
@@ -13478,6 +13644,20 @@ async function pirateCrateClaim(playFabId, returnFleetId, atCoord) {
     return got.length > 0 ? got[0] : null;
 }
 // Admin-Werkzeug (Spieler-Info-Feld): #gift | #gift <ID> | #gift reset <ID> [Art Index] | #gift add <ID> <Art> <Index> <Menge>    (Art: resource | warship | ship)
+// NEU 25.12.2026 (Altan: "müssen wir beobachten, wer wem kriege erklärt und wie diese so ablaufen"): #kriege im Admin-Suchfeld
+async function buildWarAdminReport() {
+    const rows = (await pool.query(`SELECT w.*, ha.commander_name AS pa, hb.commander_name AS pb, xa.tag AS ta, xb.tag AS tb FROM war_log w
+        LEFT JOIN commander_highscore ha ON w.kind = 'player' AND ha.commander_id = w.side_a LEFT JOIN commander_highscore hb ON w.kind = 'player' AND hb.commander_id = w.side_b
+        LEFT JOIN alliances xa ON w.kind = 'alliance' AND xa.id = w.side_a LEFT JOIN alliances xb ON w.kind = 'alliance' AND xb.id = w.side_b
+        WHERE w.ended_at IS NULL OR w.started_at > now() - interval '30 days' ORDER BY w.started_at DESC LIMIT 60`)).rows;
+    const who = (r, s) => r.kind === 'player' ? `${r['p' + s] || '?'} #${r['side_' + s]}` : `[${r['t' + s] || '?'}]`;
+    const days = r => Math.max(0, ((r.ended_at ? new Date(r.ended_at) : new Date()) - new Date(r.started_at)) / 86400000).toFixed(1).replace('.', ',');
+    const line = r => `  ${r.kind === 'player' ? 'Commander' : 'Allianz  '} | ${who(r, 'a')} -> ${who(r, 'b')} | seit ${formatTimestamp(new Date(r.started_at))} | ${days(r)} Tage${r.ended_at ? ' | Ende: ' + r.end_reason : ''}`;
+    const open = rows.filter(r => !r.ended_at), past = rows.filter(r => r.ended_at), count = new Map();
+    for (const r of rows) count.set(who(r, 'a'), (count.get(who(r, 'a')) || 0) + 1);
+    const top = [...count].sort((x, y) => y[1] - x[1]).slice(0, 5).map(([n, c]) => `  ${c} x ${n}`);
+    return [`Kriege (letzte 30 Tage)`, `Laufend: ${open.length}`, ...open.map(line), `Beendet: ${past.length}`, ...past.map(line), 'Wer erklaert am haeufigsten:', ...top].join('\n');
+}
 async function buildGiftAdminReport(raw) {
     const t = raw.split(/\s+/).slice(1);
     const help = 'Geschenk-Anteil (Menge je Ware, die aus Server-Geschenken stammt und nicht gehandelt/verschickt werden darf):\n  #gift <Commander-ID>                       Anteil anzeigen\n  #gift reset <Commander-ID>                 alles auf 0 (z. B. Test-Konto)\n  #gift reset <Commander-ID> <Art> <Index>   eine Ware auf 0 (Art: resource | warship | ship, Index ab 0)\n  #gift add <Commander-ID> <Art> <Index> <Menge>   Anteil erhoehen (negativ = senken)';
