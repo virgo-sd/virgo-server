@@ -2530,7 +2530,7 @@ async function combatBlockedByAlliance(attackerId, ownerId) {
 // Gilt, wenn bei der Ankunft Krieg herrscht UND er beim Start der Flotte schon erklaert war (oder die Flotte als Vernichtung gestartet ist) - ein Ueberfall, waehrend dessen Flug
 // erst der Krieg erklaert wird, behaelt seine Taktik. Endet der Krieg im Flug, wird aus der Vernichtung ein Ueberfall mit Rueckzug ab hoechstens 50 % Verlust.
 // Rueckgabe: { annihilation, downgraded, retreat }
-const WAR_COMBAT = { maxRounds: 300, retreatAfterPeace: 50 };   // 300: gleich starke Flotten brauchen bis ca. 130 Runden, bei 40 endeten sie im Patt
+const WAR_COMBAT = { maxRounds: 300, retreatAfterPeace: 50, raidRounds: 120 };   // 300: gleich starke Flotten brauchen bis ca. 130 Runden, bei 40 endeten sie im Patt
 async function warCombatPlan(attackerId, ownerId, fleet) {
     const own = Number(fleet.retreatLossPercent), chosen = Number.isFinite(own) ? own : 100;
     const asked = String(fleet.attackMode || '').toLowerCase() === 'annihilation';
@@ -9272,8 +9272,10 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
     let rulesInput = null;
     // NEU 24.12.2026 (Altan): im Krieg immer Vernichtung (siehe warCombatPlan) - unabhaengig vom Schalter COMBAT_RULES
     let warPlan = { annihilation: false, downgraded: false, retreat: attackerFleet.retreatLossPercent };
+    let raidRetreat = false;   // NEU 25.12.2026 (Altan): Ueberfall auf einen Spieler ohne Krieg -> kluger Rueckzug (COMBAT_V2.raid)
     if (combatEngine === 'v2' && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000 && Number(attackerCommander.commanderId) >= 1000000) {
         warPlan = await warCombatPlan(attackerCommander.commanderId, ownerInfo.ownerCommanderId, attackerFleet);
+        raidRetreat = !warPlan.annihilation;
         if (warPlan.annihilation) report.attackMode = 'annihilation';
         else if (warPlan.downgraded) { report.attackMode = 'raid'; report.attackModeDowngraded = true; }
     }
@@ -9305,7 +9307,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             let attSpec = { warships: attackerFleet.warships, ships: attackerShipsBefore, research: v2ResearchOf(attackerCommander), retreatLossPercent: warPlan.retreat };
             if (joint) attSpec = { retreatLossPercent: warPlan.retreat, parts: [Object.assign({ tag: '' }, attSpec)].concat(jointMembers.map(m => ({ warships: m.before.w, ships: m.before.s, research: v2ResearchOf(m.commander), tag: m.tag }))) };   // §76: eine Seite, jeder mit eigener Forschung; Taktik = Anfuehrer
             if (stationed && stationed.foreign.length > 0) {
-                phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed, rules: rulesLive ? rulesInput : undefined, maxRounds: warPlan.annihilation ? WAR_COMBAT.maxRounds : 0 });
+                phaseA = runCombatV2({ attacker: attSpec, defender: { parts: stationed.foreign.map(stationedPartSpec) }, seed: v2Seed, rules: rulesLive ? rulesInput : undefined, raid: raidRetreat, maxRounds: warPlan.annihilation ? WAR_COMBAT.maxRounds : raidRetreat ? WAR_COMBAT.raidRounds : 0 });
                 if (joint) attSpec = Object.assign({}, attSpec, { parts: attSpec.parts.map((p, k) => Object.assign({}, p, { warships: phaseA.attackerParts[k].warships, ships: phaseA.attackerParts[k].ships, hpCarry: phaseA.attackerParts[k].hp })) });   // §76: Schaden je Teilnehmer bleibt
                 else attSpec = Object.assign({}, attSpec, { warships: phaseA.attacker.warships, ships: phaseA.attacker.ships, hpCarry: phaseA.attackerHp });   // NEU 21.10.2026: Schaden aus Phase 1 bleibt
                 skipPhaseB = expelMode || phaseA.outcome !== 'win';     // Vertreiben: nie gegen den eigenen Planeten
@@ -9324,7 +9326,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                     attacker: attSpec,
                     defender: stationed && stationed.allied.length > 0 ? { parts: [hostSpec].concat(stationed.allied.map(stationedPartSpec)) } : hostSpec,
                     seed: phaseA ? v2Seed + 1 : v2Seed,
-                    rules: rulesLive ? rulesInput : undefined, maxRounds: warPlan.annihilation ? WAR_COMBAT.maxRounds : 0
+                    rules: rulesLive ? rulesInput : undefined, raid: raidRetreat, maxRounds: warPlan.annihilation ? WAR_COMBAT.maxRounds : raidRetreat ? WAR_COMBAT.raidRounds : 0
                 });
                 // Schattenmodus der Regeln: zweite Rechnung mit denselben Daten, nur Log (Ergebnis bleibt unberuehrt)
                 if (rulesMode === 'shadow' && rulesInput) {
@@ -11207,6 +11209,12 @@ const COMBAT_V2 = {
     //   Mit Traegern: R1 nur die Traeger fliegen an (sie bekommen die erste Salve, schiessen selbst noch nicht), R2 feuern die Traeger, ab R3 werden die Jaeger nach und nach
     //   freigesetzt (launchShares = kumulierter Anteil je Runde, danach alle). Ohne Traeger: eine Runde schneller - R1 Anflug der Jaeger (nur der Verteidiger feuert), R2 feuern alle.
     entry:              { carrierFireRound: 2, launchStartRound: 3, launchShares: [0.5, 1], directFireRound: 2 },
+    // NEU 25.12.2026 (Altan): Tuerme haben die groesste Reichweite. Stehen welche, beginnt der Kampf mit so vielen Anflugrunden, in denen NUR die Tuerme schiessen.
+    towerLeadRounds:    1,
+    // NEU 25.12.2026 (Altan): Ueberfall auf einen Spieler ausserhalb eines Krieges (input.raid). Die erste Salve bekommt der Angreifer immer ab, danach entscheidet das Kraefteverhaeltnis
+    // (v2Ratio, 1 = gleich stark): unter hopeless ist ein Sieg nicht mehr moeglich -> sofortiger Rueckzug samt Containern; ist er unterlegen, Rueckzug ab lossShare Verlust.
+    // Wer gerade gewinnt, bricht nicht wegen der eigenen Verluste ab (ausser beim "Kleinen Ueberfall", dessen niedrige Grenze gilt immer).
+    raid:               { hopeless: 0.5, lossShare: 0.4 },
     civilHp:            100,   // HP je Zivilschiff (wie bisher in der alten Formel)
     civilJoinLossShare: 0.5,   // Zivile treten ein, wenn so viel der Kriegsschiff-HP-Werte zerstoert ist
     mixPerGroup:        0.10,  // Flottenbonus je Gruppe (max. 4 Gruppen = 40 %)
@@ -11723,6 +11731,8 @@ function runCombatV2(input) {
     if (att.warHp0 <= 0) v2ActivateCivil(att);
     if (def.warHp0 <= 0) v2ActivateCivil(def);
 
+    const raid = input.raid && !rules ? COMBAT_V2.raid : null;                       // Ueberfall mit klugem Rueckzug (25.12.2026)
+    const lead = !input.noEntry && att.entry && def.groups.some(g => g.kind === 'tower' && g.list.length > 0) ? COMBAT_V2.towerLeadRounds : 0;   // Anflugrunden der Tuerme
     const startState = { att: v2SideState(att, {}), def: v2SideState(def, {}) }; // Aufstellung vor Runde 1 (fuer den Bericht)
     const roundLog = [];
     let retreated = false, capitulated = false, endedBy = '';
@@ -11745,13 +11755,14 @@ function runCombatV2(input) {
     if (!retreated && !capitulated && v2Alive(att) > 0 && v2Alive(def) > 0) {
         for (let r = 1; r <= maxRounds; r++) {
             const logA = {}, logD = {};
-            v2EntryStep(att, r);   // gestaffelter Anflug des Angreifers (COMBAT_V2.entry)
+            v2EntryStep(att, r - lead);   // gestaffelter Anflug des Angreifers (COMBAT_V2.entry)
+            if (lead > 0) for (const g of def.groups) if (g.kind !== 'tower') g.holdFire = r <= lead;   // Anflug: nur die Tuerme reichen so weit
             const dAtt = v2CapFire(v2FirePower(att), def);
             const dDef = v2CapFire(v2FirePower(def), att);
             v2Attack(dAtt, def, att.fired ? 2 : 1, logA, rng);   // 1 = Eroeffnungssalve (erste eigene Salve der Seite)
             v2Attack(dDef, att, def.fired ? 2 : 1, logD, rng);
             if (dAtt[0] + dAtt[1] + dAtt[2] > 0) att.fired = true;
-            if (dDef[0] + dDef[1] + dDef[2] > 0) def.fired = true;
+            if (r > lead && dDef[0] + dDef[1] + dDef[2] > 0) def.fired = true;
 
             const events = [];
             const aAlive = v2Alive(att), dAlive = v2Alive(def);
@@ -11768,8 +11779,11 @@ function runCombatV2(input) {
                 }
                 // NEU 23.12.2026 (Altan: "wenn alles andere kaputt ist, kaempfen in letzter Linie auch die Container mit"): "Bis zum Tod" schickt der Client als 100 -
                 // vorher flohen die Container dann unversehrt, sobald das letzte Kriegsschiff zerstoert war.
-                if (!rules && !att.civilActive && retreatPct >= 100 && v2WarAlive(att) === 0) { v2ActivateCivil(att); events.push('att:civilJoin'); }
-                if (!rules && retreatPct > 0 && retreatPct < 100 && v2DestroyedShare(att) * 100 >= retreatPct) {
+                if (!rules && !raid && !att.civilActive && retreatPct >= 100 && v2WarAlive(att) === 0) { v2ActivateCivil(att); events.push('att:civilJoin'); }
+                const odds = raid ? v2Ratio(att, def) : 0, lost = v2DestroyedShare(att);
+                const giveUp = raid ? r > lead && (odds < raid.hopeless || (odds < 1 && lost >= raid.lossShare) || (retreatPct > 0 && retreatPct < raid.lossShare * 100 && lost * 100 >= retreatPct))
+                    : !rules && retreatPct > 0 && retreatPct < 100 && lost * 100 >= retreatPct;
+                if (giveUp) {
                     retreated = true;
                     events.push('att:retreat');
                 }
