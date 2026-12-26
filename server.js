@@ -16075,7 +16075,7 @@ const TOWER_B = {
     importUntil: Date.parse('2026-12-13T00:00:00Z'),
     lossShareMin: 0.30, lossShareMax: 0.50     // je Kampf zufaellig: so viel Anteil der zerstoerten Tuerme geht endgueltig verloren (nie mehr als die Haelfte)
 };
-const TOWER_SLOTS_BY_LEVEL = [0, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 50000, 100000, 500000, 1000000, 5000000, 10000000, 50000000, 100000000, 500000000];
+const TOWER_SLOTS_BY_LEVEL = [0, 1, 3, 5, 8, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000, 25000, 50000, 75000, 100000, 250000, 500000, 750000, 1000000];   // 26.12.2026 (Altan): bis Stufe 25, hoechstens 1.000.000; schon gebaute Tuerme darueber bleiben stehen (= TowerRules.SlotsByLevel)
 // Datenblaetter (Kopie von Assets/Resources/Towers/Tower01-03.asset; w/s = [kinetisch/Waffe01, chemisch/Waffe02, Energie/Waffe03] wie bei den Schiffen; cost = Ress01-05 je Turm)
 const TOWER_DEFS = [
     { id: 'Tower01', kind: 'kinetic',  slotCost: 1, buildSeconds: 18000, reqLevel: 1, w: [20, 0, 0],  s: [4, 4, 2],    cost: [440, 660, 6160, 660, 0],       reqW: [1, 1, 0], reqS: [1, 1, 0] },
