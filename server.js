@@ -7974,14 +7974,10 @@ async function serverTickHandler(req, res) {
                 // Forschung prüfen
                 if (commander.activeResearch?.endTimeUtc &&
                     new Date(commander.activeResearch.endTimeUtc) <= now) {
-                    // NEU 18.10.2026 (§31): Verwaltung (18) und Habitatentwicklung (17) sind gekoppelt - Stufe L braucht Stufe L-1 der anderen.
-                    // Verletzt der Abschluss das (z.B. durch einen manipulierten Client), wird die Forschung verworfen statt angewendet.
+                    // 26.12.2026 (Altan): die Kopplung Verwaltung/Habitatentwicklung ist aufgehoben, fuer beide gilt der Techtree aus §62
                     const rType = commander.activeResearch.type, rLevel = commander.activeResearch.targetLevel;
-                    const coupledOther = rType === 18 ? commander.terraforming : rType === 17 ? commander.verwaltung : null;
                     if (rLevel > RESEARCH_MAX_LEVEL) {   // NEU 13.11.2026 (Nutzer): Forschungen enden bei Stufe 18 (Alpha), auch gegen manipulierte Clients
                         console.warn(`[Forschung] Obergrenze: Commander ${commander.commanderId} Typ ${rType} Stufe ${rLevel} - verworfen`);
-                    } else if (coupledOther !== null && !colResearchAllowed(rLevel, coupledOther)) {
-                        console.warn(`[Forschung] Kopplung verletzt: Commander ${commander.commanderId} Typ ${rType} Stufe ${rLevel} bei Gegenstueck ${coupledOther} - verworfen`);
                     } else {
                         // NEU 15.11.2026 (§62): Techtree, in der Alpha gesperrte Forschung, Mindest-Forschungszeit
                         const p62 = research62Problem(commander, commander.activeResearch);
@@ -10249,7 +10245,9 @@ function treasuryProtectedCrates(crates, level, economicsLevel) { return Math.fl
 // #####################################################################
 // §62  FORSCHUNGS-BAUM (NEU 15.11.2026, Nutzer: Forschungs-Umbau; Vault: "Forschung - Techtree-Umbau (15.11.2026)")
 //      Spiegel von Assets/Skripts/ResearchRules.cs (Test research62_test.js vergleicht beide). Geprueft wird beim ABSCHLUSS im Tick (der Client startet die Forschung):
-//       - Baum: abhaengige Forschung nie hoeher als ihre Voraussetzung (Stufe N braucht die Voraussetzung auf N; Habitatentwicklung braucht Verwaltung N-1, mindestens 1)
+//       - Baum (NEU 26.12.2026, Altan): Tier 1 auf Stufe 1 schaltet Tier 2 frei, Tier 2 auf 3 -> Tier 3, Tier 3 auf 5 -> Tier 4, Tier 4 auf 7 -> Tier 5.
+//         Eine Forschung darf hoechstens 3 Stufen ueber ihrer Voraussetzung liegen. Forschungen, die vor RESEARCH62_OLD_TREE_UNTIL gestartet wurden,
+//         gelten auch dann als richtig, wenn sie nur den alten Baum vom 15.11.2026 erfuellen (alte Spiel-Clients).
 //       - gesperrt in der Alpha: Raumfaltung (Typ 14) - erst mit Galaxie 2
 //       - Mindestzeit: Dauer (Ende - Start) mindestens 95 % der kuerzest moeglichen Zeit (Antriebe: fester Fahrplan ohne Labor-Bonus; sonst mit dem
 //         groesstmoeglichen Labor-Bonus -50 %), damit ein veraenderter Client die Zeit nicht abkuerzen kann.
@@ -10266,8 +10264,21 @@ const RESEARCH62_NAMES = { 0: 'Fusionsmeiler', 1: 'Kryo-Extraktion', 2: 'Erzschm
     7: 'Plasma-Optik', 8: 'Verbundpanzerung', 9: 'Abfangsysteme', 10: 'Schildmatrix', 11: 'Orbitalantrieb', 12: 'Fusionsantrieb', 13: 'Aether-Antrieb', 14: 'Raumfaltung',
     15: 'Trümmerbergung', 16: 'Feldreparatur', 17: 'Habitatentwicklung', 18: 'Verwaltung', 19: 'Architektur', 20: 'Ingenieurswesen', 21: 'Wirtschaftslehre',
     22: 'Militärtechnik', 23: 'Zivile Raumfahrt' };
-// Typ -> [[Voraussetzung, Versatz]]  (Versatz 0: Voraussetzung >= Zielstufe; 1: >= Zielstufe - 1, mindestens 1)
+// Typ -> [[Voraussetzung, Stufe der Voraussetzung, die freischaltet]]
 const RESEARCH62_PARENTS = {
+    0: [[21, 1]], 1: [[21, 1]], 2: [[21, 1]], 3: [[21, 1]],
+    4: [[0, 3], [1, 3], [2, 3], [3, 3]],
+    17: [[18, 1]], 19: [[17, 3]],
+    5: [[22, 1]], 6: [[5, 3]], 7: [[6, 5]],
+    8: [[22, 1]], 9: [[8, 3]], 10: [[9, 5]],
+    20: [[22, 1]], 15: [[20, 3]], 16: [[15, 5]],
+    11: [[23, 1]], 12: [[11, 3]], 13: [[12, 5]], 14: [[13, 7]]
+};
+const RESEARCH62_MAX_AHEAD = 3;   // hoechstens so viele Stufen ueber der Voraussetzung
+// UEBERGANG 26.12.2026: alter Baum (15.11.2026), nur noch fuer Forschungen, die vor diesem Zeitpunkt gestartet wurden. Danach kann der Block RESEARCH62_OLD_* weg.
+const RESEARCH62_OLD_TREE_UNTIL = '2027-01-05T00:00:00Z';
+// Typ -> [[Voraussetzung, Versatz]]  (Versatz 0: Voraussetzung >= Zielstufe; 1: >= Zielstufe - 1, mindestens 1)
+const RESEARCH62_OLD_PARENTS = {
     0: [[21, 0]], 1: [[21, 0]], 2: [[21, 0]], 3: [[21, 0]], 18: [[21, 0]],
     4: [[0, 0], [1, 0], [2, 0], [3, 0]],
     17: [[18, 1]], 19: [[18, 0]],
@@ -10276,7 +10287,7 @@ const RESEARCH62_PARENTS = {
     11: [[23, 0]], 12: [[11, 0]], 13: [[12, 0]], 14: [[13, 0]]
 };
 // Zugang (Nutzer 15.11.2026): ohne Kernforschung des Reiters auf mindestens Stufe 1 keine andere Forschung des Reiters (auch bei alten Stufen)
-const RESEARCH62_CORE_OF = { 0: 21, 1: 21, 2: 21, 3: 21, 4: 21, 18: 21, 17: 21, 19: 21,
+const RESEARCH62_OLD_CORE_OF = { 0: 21, 1: 21, 2: 21, 3: 21, 4: 21, 18: 21, 17: 21, 19: 21,
     5: 22, 6: 22, 7: 22, 8: 22, 9: 22, 10: 22, 16: 22, 15: 22, 20: 22,
     11: 23, 12: 23, 13: 23, 14: 23 };
 const RESEARCH62_LOCKED = [14];
@@ -10304,18 +10315,37 @@ function research62Seconds(type, level, labBonus) {
     if (l >= 18) t *= RESEARCH62_CAPSTONE;
     return t;
 }
+// Freigeschaltet: jede Voraussetzung ist selbst freigeschaltet und auf ihrer Freischalt-Stufe. Rueckgabe: null oder [Typ, noetige Stufe] der ersten fehlenden
+function research62LockedBy(commander, type) {
+    for (const [p, unlock] of (RESEARCH62_PARENTS[type] || [])) {
+        const deeper = research62LockedBy(commander, p);
+        if (deeper) return deeper;
+        if (research62Level(commander, p) < unlock) return [p, unlock];
+    }
+    return null;
+}
+function research62TreeProblem(commander, type, level) {
+    let miss = research62LockedBy(commander, type);
+    if (!miss)
+        for (const [p, unlock] of (RESEARCH62_PARENTS[type] || [])) {
+            const need = Math.max(unlock, level - RESEARCH62_MAX_AHEAD);
+            if (research62Level(commander, p) < need) { miss = [p, need]; break; }
+        }
+    return miss ? { code: 'baum', text: (RESEARCH62_NAMES[miss[0]] || 'die Voraussetzung') + ' braucht mindestens Stufe ' + miss[1] } : null;
+}
+function research62OldTreeOk(commander, type, level) {
+    const core = RESEARCH62_OLD_CORE_OF[type];
+    if (core !== undefined && research62Level(commander, core) < 1) return false;
+    return (RESEARCH62_OLD_PARENTS[type] || []).every(([p, off]) => research62Level(commander, p) >= Math.max(1, level - off));
+}
 // null = in Ordnung, sonst { code, text }
 function research62Problem(commander, ar) {
     if (!ar) return null;
     const type = Number(ar.type), level = Math.floor(Number(ar.targetLevel) || 0);
     if (RESEARCH62_LOCKED.includes(type)) return { code: 'gesperrt', text: (RESEARCH62_NAMES[type] || 'diese Forschung') + ' ist in der Alpha noch gesperrt' };
-    const core = RESEARCH62_CORE_OF[type];
-    if (core !== undefined && research62Level(commander, core) < 1) return { code: 'baum', text: (RESEARCH62_NAMES[core] || 'die Kernforschung') + ' braucht mindestens Stufe 1' };
-    for (const [p, off] of (RESEARCH62_PARENTS[type] || [])) {
-        const need = Math.max(1, level - off);
-        if (research62Level(commander, p) < need) return { code: 'baum', text: (RESEARCH62_NAMES[p] || 'die Voraussetzung') + ' braucht mindestens Stufe ' + need };
-    }
     const start = Date.parse(ar.startTimeUtc), end = Date.parse(ar.endTimeUtc);
+    const tree = research62TreeProblem(commander, type, level);
+    if (tree && !(start < Date.parse(RESEARCH62_OLD_TREE_UNTIL) && research62OldTreeOk(commander, type, level))) return tree;
     if (Number.isFinite(start) && Number.isFinite(end)) {
         const min = research62Seconds(type, level, RESEARCH62_MAX_LAB_BONUS);
         if ((end - start) / 1000 < min * 0.95) return { code: 'zeit', text: 'die Forschungszeit war zu kurz' };
@@ -16944,7 +16974,7 @@ app.post('/admin/galaxy/text', async (req, res) => {
 //      Spiegel von Assets/Skripts/ColonizationRules.cs (Pruefvorlage: Tools/Galaxie-Tests/galaxylore.js, Test: Tools/Server-Tests/colonization_test.js).
 //      Verwaltung (commander.verwaltung)  -> maximale Zahl Kolonien: Stufe 0..7 = 2, 3, 5, 8, 13, 20, 31, 44, danach weiter mit Primzahlen
 //      Habitatentwicklung (commander.terraforming) -> Stufe 1 = Kolonisieren erlaubt, Planeten 4-9; ab 5: +10, 6: +3, 7: +11, 8: +2, 9: +12, 10: +1, 11: alle
-//      Kopplung: Stufe L der einen braucht Stufe L-1 der anderen (Pruefung beim Abschluss im Server-Tick).
+//      Die fruehere Kopplung (Stufe L der einen braucht Stufe L-1 der anderen) ist seit 26.12.2026 aufgehoben, es gilt der Techtree aus §62.
 //      Durchgesetzt wird beim Besiedeln (/planet/claim): wer schon eine Kolonie hat, muss die Regeln erfuellen (Registrierung/Startplaetze sind ausgenommen).
 // #####################################################################
 
@@ -16976,7 +17006,6 @@ function colIsPlanetAllowed(habitatLevel, n) {
 }
 function colHabitatLevelRequired(n) { for (let l = 1; l <= 11; l++) if (colIsPlanetAllowed(l, n)) return l; return 11; }
 function colTerraformHours(habitatLevel) { const h = 24 - (Math.max(1, habitatLevel | 0) - 1); return h < 6 ? 6 : h; }
-function colResearchAllowed(targetLevel, otherLevel) { return (otherLevel | 0) >= targetLevel - 1; }
 const RESEARCH_MAX_LEVEL = 18;   // NEU 13.11.2026 (Nutzer): Alpha-Obergrenze fuer Forschungen, gleich wie ECON_MAX_BUILDING_LEVEL
 function colShipCostPercent(v, h, colonies) { return 100 + 2 * Math.max(0, v | 0) + 2 * Math.max(0, h | 0) + 10 * Math.max(0, (colonies | 0) - 2); }
 
