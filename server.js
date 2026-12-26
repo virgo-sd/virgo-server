@@ -11511,6 +11511,7 @@ function v2BuildSide(spec, isAttacker, mix, tag) {
     // frueheren Gefecht (z. B. Phase 1 gegen fremde stationierte Flotten), Schluessel 'w<idx>' / 'c<idx>'. Passt die Anzahl nicht, gilt voller Schutz.
     const carry = spec.hpCarry || null;
     for (const g of groups) {
+        if (g.kind === 'tower') continue;   // BUGFIX 26.12.2026: Tuerme stehen schon oben in der Liste; hier wurden sie ein zweites Mal eingetragen und kaempften doppelt
         const saved = carry ? carry[(g.kind === 'war' ? 'w' : 'c') + g.idx] : null;
         if (Array.isArray(saved) && saved.length === g.n0) {
             for (const hp of saved) g.list.push({ hp: Math.max(0.0001, Math.min(Number(hp) || g.hp0, g.hp0)) });
