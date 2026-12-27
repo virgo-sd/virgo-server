@@ -2093,7 +2093,7 @@ async function initDatabase() {
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_market_offers_open ON market_offers (status, expires_at);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_market_offers_seller ON market_offers (seller_commander_id, created_at DESC);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_market_offers_buyer ON market_offers (buyer_commander_id, sold_at DESC);`);
-        // 27.12.2026 (Altan): laufende Angebote gesperrter Arten (Rohstoffe, Rohstoffkisten) laufen sofort ab; die Verkaeufer bekommen ihre Ware beim naechsten Abholen zurueck
+        // 27.12.2026 (Altan): laufende Angebote gesperrter Arten (Rohstoffe) laufen sofort ab; die Verkaeufer bekommen ihre Ware beim naechsten Abholen zurueck
         await pool.query(`UPDATE market_offers SET expires_at = now() WHERE status = 'active' AND expires_at > now() AND item_kind = ANY($1::text[])`, [marketClosedKinds()]);
 
         console.log('[DB] Tabelle combat_reports + Sequenz + Flotten-Sperre + Angriffs-Verfolgung bereit.');
@@ -12640,7 +12640,7 @@ async function buildRegistryAdminReport(query) {
 //      werden aber pro Angebot in tax_amount festgehalten). Nach jedem Verkauf bekommt der Verkaeufer eine
 //      Mail mit Kaeufer, Preis, Steuer und Erloes.
 //
-//      27.12.2026 (Altan): ROHSTOFFE sind KEINE Ware mehr (auch keine Rohstoffkisten) - wer Metalle direkt kaufen kann, haette keinen Grund, Schiffe zu handeln.
+//      27.12.2026 (Altan): ROHSTOFFE sind KEINE direkte Ware mehr (alle Kisten und Plunder bleiben handelbar) - wer Metalle direkt kaufen kann, haette keinen Grund, Schiffe zu handeln.
 //      Rohstoffe sind nur noch die Bezahlung. Gesperrte Arten tragen closed: true (MARKET_KINDS); laufende Angebote beendet der Serverstart, die Ware kommt per Abholen zurueck.
 //
 //      PLANETEN-BEZUG: Verkauft wird von einem bestimmten Planeten (dort wird die Ware abgezogen), der
@@ -12707,7 +12707,7 @@ const MARKET_KINDS = {
     ship:     { indices: [1, 3],          minAmount: 1,   maxAmount: 1000000,    field: 'ships',      length: 6 },
     // NEU 08.11.2026: handelbare KISTEN (liegen im Inventar, nicht auf dem Planeten). crate_res: Kleine Kiste Ress01-05 (Index 0-4);
     // crate_ship: Schiffskiste, Index 0-3 = Warship01-04, 11 = Container (Ship01), 13 = Kolonisationsschiff (Ship03). Gehandelt wird nur die handelbare Variante (_t).
-    crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true, closed: true },   // 27.12.2026: waere sonst der Umweg fuer Rohstoffhandel
+    crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true },   // bleiben handelbar (Altan 27.12.2026: Kisten muss man sich besorgen)
     crate_ship: { indices: [0, 1, 2, 3, 11, 13],   minAmount: 1, maxAmount: 1000000, inventory: true },
     // NEU 06.12.2026 (§71): PLUNDER aus dem Inventar (ortlos). Index 0-4 = allgemeine Sorten, 10-17 = Clan-Sorten (Waffenkiste/Siegel je Sektor 1-4), siehe PLUNDER_ITEMS[].market.
     // Preisband 100-400 % des Haendlerpreises (PLUNDER.band), nur bei eingeschaltetem Schalter PLUNDER.
@@ -12717,7 +12717,7 @@ const MARKET_KINDS = {
 // 27.12.2026 (Altan): Arten, die nicht mehr angeboten und gekauft werden koennen (Rueckgabe und Lieferung alter Angebote laufen weiter)
 function marketClosedKinds() { return Object.keys(MARKET_KINDS).filter(k => MARKET_KINDS[k].closed); }
 function marketKindClosed(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].closed); }
-const MARKET_CLOSED_TEXT = 'Ressourcen können nicht mehr zwischen Commandern gehandelt werden. Verkaufe stattdessen Schiffe.';   // LOCALIZE
+const MARKET_CLOSED_TEXT = 'Ressourcen können nicht mehr zwischen Commandern gehandelt werden. Verkaufe stattdessen Schiffe oder Kisten.';   // LOCALIZE
 
 function marketIsCrate(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].inventory); }
 // Plunder: Markt-Index -> Inventar-Kennung (z. B. 0 -> plunder_c1, 12 -> plunder_s2_w)
