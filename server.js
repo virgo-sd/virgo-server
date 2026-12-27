@@ -9632,7 +9632,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             const defLoss = expelMode ? new Array(10).fill(0) : lossOf(defWarships, defenderAfterWarships);
             // GEAENDERT 23.12.2026 (Altan): Wrackteile traegt nur, wer nach dem Kampf noch Containerschiffe hat - gleiche Regel fuer Anfuehrer, Helfer, Gaeste und Besitzer
             const carriers = attackFleets.map(a => ({ commanderId: a.commanderId, leader: a.leader, power: a.power, fleetId: a.fleet.fleetId, coord: a.fleet.originCoord, loss: lossOf(a.before, a.w), capacity: wreckSalvageCapacity(a.s, null),
-                arriveAt: new Date(now.getTime() + calculateFlightTime(destCoord, a.fleet.originCoord, a.fleet.engineLevel || 1, a.fleet.fuelFactor || 1) * 1000) }));
+                arriveAt: new Date(now.getTime() + calculateFlightTime(destCoord, a.fleet.originCoord, a.fleet.engineLevel || 1, a.fleet.fuelFactor || 1, a.fleet.engineBonus) * 1000) }));
             const guests = [];
             if (useV2 && stationed && expelMode) for (let i = 0; i < 10; i++) defLoss[i] += stationedLostWarships(stationed, i) || 0;   // Vertreiben: wie bisher alles auf den eigenen Planeten
             else if (useV2 && stationed) for (const g of stationedAllParts(stationed)) {
@@ -9706,7 +9706,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
         // NEU 02.12.2026 (§65 Schritt 3): nach den Rohstoffen auch handelbare KISTEN des Planeten (nur gegen echte Spieler, Schalter CRATE_RAID_ENFORCE)
         if (defenderPfid && defenderCommander && !npcCtx && !expelMode && crateRaidEnabled() && remaining >= TREASURY_CRATE_CARGO) {
             try {
-                const flightSec = calculateFlightTime(destCoord, haulFleet.originCoord, haulFleet.engineLevel || 1, haulFleet.fuelFactor || 1);
+                const flightSec = calculateFlightTime(destCoord, haulFleet.originCoord, haulFleet.engineLevel || 1, haulFleet.fuelFactor || 1, haulFleet.engineBonus);
                 const raid = await crateRaid(defenderPfid, defenderCommander, defenderPlanet, destCoord, attackerCommander.commanderId,
                     { fleetId: haulFleet.fleetId + '-R', destCoord: haulFleet.originCoord, arriveAt: new Date(now.getTime() + flightSec * 1000) }, now, remaining);
                 if (raid) {
@@ -10059,7 +10059,7 @@ function jointLootShares(looted, fleets) {
 // §76-TEILEN-ENDE
 
 function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
-    const flightTime = calculateFlightTime(fleet.destinationCoord, fleet.originCoord, fleet.engineLevel || 1, fleet.fuelFactor || 1);
+    const flightTime = calculateFlightTime(fleet.destinationCoord, fleet.originCoord, fleet.engineLevel || 1, fleet.fuelFactor || 1, fleet.engineBonus);
     return {
         fleetId:          fleet.fleetId + '-R',
         commanderId:      fleet.commanderId,
@@ -10075,7 +10075,8 @@ function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
         isReturnFlight:   true,
         hasArrived:       false,
         engineLevel:      fleet.engineLevel || 1,
-        fuelFactor:       fleet.fuelFactor  || 1
+        fuelFactor:       fleet.fuelFactor  || 1,
+        engineBonus:      flightBonusPercent(fleet.engineBonus)
     };
 }
 
@@ -10088,6 +10089,7 @@ function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
 //        3. Mindestens ein Schiff fliegt den Antrieb selbst, die Traeger-Plaetze (Slots) reichen
 //        4. Treibstoff (Wasserstoff) + Ladung passen in den Laderaum der Flotte
 //        5. Flugzeit: Ankunft - Abflug mindestens 75 % der Soll-Flugzeit (Toleranz fuer geaenderte Galaxiegroesse)
+//      Treibstoff und Flugzeit rechnen mit der Antriebsforschung (flightEngineBonus); 1 Einheit Spielraum beim Laderaum fuer die Rundung im Client.
 //      Verstoss: kein Kampf, die Flotte kehrt unveraendert heim, Mail "Flottenstart ungueltig", Eintrag im Server-Log. Im Zweifel (unlesbare Daten) wird NICHT blockiert.
 //      NICHT geprueft (eigene Etappe "Besitz serverseitig"): ob die Schiffe auf dem Startplaneten wirklich vorhanden waren.
 //      Zahlen = Spiegel von FlightModel.cs und den Schiffs-Assets (Ship Assets/*.asset). Aenderungen immer an BEIDEN Stellen.
@@ -10126,17 +10128,29 @@ function flightFuelPerPoint(table, idx, engine) {
 }
 function flightCanFly(table, idx, engine) { const r = table[idx]; return !!r && engine >= 1 && engine <= 4 && r[engine - 1] > 0; }
 
+// NEU 27.12.2026 (Altan): ANTRIEBSFORSCHUNG - je Stufe 1 % kuerzere Fluege und 1 % weniger Treibstoff, nur fuer Fluege mit diesem Antrieb, hoechstens 50 %.
+// Der Client schreibt den Bonus beim Start in die Flotte (Fleet.engineBonus); alte Spiel-Clients schreiben nichts = 0. Spiegel: FlightModel.EngineBonusPercent
+const FLIGHT_ENGINE_BONUS_MAX = 50;
+function flightBonusPercent(v) { const n = Math.floor(Number(v)); return Number.isFinite(n) ? Math.min(FLIGHT_ENGINE_BONUS_MAX, Math.max(0, n)) : 0; }
+// Bonus der Flotte, hoechstens die Forschungsstufe des Besitzers. Zu hohe Angaben werden in der Flotte berichtigt, damit auch der Rueckflug stimmt.
+function flightEngineBonus(fleet, commander) {
+    const engine = Math.floor(Number(fleet.engineLevel) || 1);
+    const bonus = Math.min(flightBonusPercent(fleet.engineBonus), flightBonusPercent(commander && commander['engine0' + engine]));
+    if (fleet.engineBonus !== undefined && fleet.engineBonus !== bonus) fleet.engineBonus = bonus;
+    return bonus;
+}
+
 // Treibstoffbedarf (Wasserstoff) einer Flotte fuer die Strecke; w/s = Schiffszahlen (10 Kriegsschiffe, 6 Zivilschiffe), points = Entfernung in Punkten
-function fleetFuelNeed(w, s, engine, points, fuelFactor) {
+function fleetFuelNeed(w, s, engine, points, fuelFactor, engineBonus) {
     let fuel = 0;
     for (let i = 0; i < 10; i++) fuel += w[i] * flightFuelPerPoint(FLIGHT_WARSHIP_FUEL, i, engine);
     for (let i = 0; i < 6; i++)  fuel += s[i] * flightFuelPerPoint(FLIGHT_SHIP_FUEL, i, engine);
     const speedFactor = Math.min(1, Math.max(FLIGHT_MIN_FUEL_SPEED, Number(fuelFactor) || 1));   // Client: 100 % ... 25 % (langsamer = weniger Treibstoff, aber laengere Flugzeit)
-    return Math.round(fuel * points * speedFactor);
+    return Math.round(fuel * points * speedFactor * (100 - flightBonusPercent(engineBonus)) / 100);
 }
 
 // NEU 02.12.2026 (T5 Schritt 2, Kisten-Transport): freier Laderaum der Flotte nach Treibstoff und Rohstoff-Ladung (0, wenn nichts passt)
-function fleetCargoFree(fleet) {
+function fleetCargoFree(fleet, commander) {
     try {
         const engine = Math.floor(Number(fleet.engineLevel) || 1);
         if (engine < 1 || engine > 4) return 0;
@@ -10145,17 +10159,17 @@ function fleetCargoFree(fleet) {
         if (points === null) return 0;
         const cargo = v2CargoCapacity(w, s);
         const load = (Array.isArray(fleet.ressources) ? fleet.ressources : []).reduce((a, b) => a + (Number(b) > 0 ? Number(b) : 0), 0);
-        return Math.max(0, cargo - fleetFuelNeed(w, s, engine, points, fleet.fuelFactor) - load);
+        return Math.max(0, cargo - fleetFuelNeed(w, s, engine, points, fleet.fuelFactor, flightEngineBonus(fleet, commander)) - load);
     } catch (e) { return 0; }
 }
 
 // NEU 02.12.2026 (T5 Schritt 2): passen Abflug und Ankunft der Flotte zur Soll-Flugzeit? (gleiche Toleranz wie beim Flottenstart, Punkt 5)
-function fleetFlightTimeOk(fleet) {
+function fleetFlightTimeOk(fleet, commander) {
     try {
         const dep = Date.parse(fleet.departureUtc), arr = Date.parse(fleet.arrivalUtc);
         if (!Number.isFinite(dep) || !Number.isFinite(arr) || arr < dep) return false;
-        const engine = Math.floor(Number(fleet.engineLevel) || 1);
-        const expected = calculateFlightTime(fleet.originCoord, fleet.destinationCoord, engine, fleet.fuelFactor || 1);
+        const engine = Math.floor(Number(fleet.engineLevel) || 1), bonus = flightEngineBonus(fleet, commander);
+        const expected = calculateFlightTime(fleet.originCoord, fleet.destinationCoord, engine, fleet.fuelFactor || 1, bonus);
         return (arr - dep) / 1000 >= expected * FLIGHT_TIME_TOLERANCE;
     } catch (e) { return false; }
 }
@@ -10167,6 +10181,7 @@ function fleetLaunchProblem(fleet, commander) {
         if (engine < 1 || engine > 4) return { code: 'engine', text: 'ungültiger Antrieb' };
         const w = flightCounts(fleet.warships, 10), s = flightCounts(fleet.ships, 6);
         if (w.reduce((a, b) => a + b, 0) + s.reduce((a, b) => a + b, 0) <= 0) return null;     // leere Flotte: nichts zu pruefen
+        const bonus = flightEngineBonus(fleet, commander);   // zuerst: berichtigt auch den Rueckflug
         // 1) Antrieb erforscht?
         const researched = [1, commander && commander.engine02, commander && commander.engine03, commander && commander.engine04];
         if (engine >= 2 && !(Number(researched[engine - 1]) > 0)) return { code: 'engine', text: `Antrieb ${engine} ist nicht erforscht` };
@@ -10187,14 +10202,14 @@ function fleetLaunchProblem(fleet, commander) {
             if (w[2] * FLIGHT_WARSHIP_SLOTS.use[2] > room) return { code: 'slots', text: 'zu wenig Dockplätze für die mitfliegenden Schiffe' };
         }
         // 4) Treibstoff + Ladung im Laderaum
-        const fuel = fleetFuelNeed(w, s, engine, points, fleet.fuelFactor);
+        const fuel = fleetFuelNeed(w, s, engine, points, fleet.fuelFactor, bonus);
         const cargo = v2CargoCapacity(w, s);
         const load = (Array.isArray(fleet.ressources) ? fleet.ressources : []).reduce((a, b) => a + (Number(b) > 0 ? Number(b) : 0), 0);
-        if (fuel + load > cargo) return { code: 'cargo', text: `Treibstoff (${fuel}) und Ladung (${load}) passen nicht in den Laderaum (${cargo})` };
+        if (fuel + load > cargo + 1 + fuel * 1e-6) return { code: 'cargo', text: `Treibstoff (${fuel}) und Ladung (${load}) passen nicht in den Laderaum (${cargo})` };
         // 5) Flugzeit
         const dep = Date.parse(fleet.departureUtc), arr = Date.parse(fleet.arrivalUtc);
         if (!Number.isFinite(dep) || !Number.isFinite(arr) || arr < dep) return { code: 'time', text: 'ungültige Abflug- oder Ankunftszeit' };
-        const expected = calculateFlightTime(fleet.originCoord, fleet.destinationCoord, engine, fleet.fuelFactor || 1);
+        const expected = calculateFlightTime(fleet.originCoord, fleet.destinationCoord, engine, fleet.fuelFactor || 1, bonus);
         if ((arr - dep) / 1000 < expected * FLIGHT_TIME_TOLERANCE) return { code: 'time', text: `Flugzeit zu kurz (${Math.round((arr - dep) / 1000)} s statt mindestens ${Math.round(expected * FLIGHT_TIME_TOLERANCE)} s)` };
         return null;
     } catch (e) {
@@ -10278,17 +10293,20 @@ const RESEARCH62_OLD_CORE_OF = { 0: 21, 1: 21, 2: 21, 3: 21, 4: 21, 18: 21, 17: 
     5: 22, 6: 22, 7: 22, 8: 22, 9: 22, 10: 22, 16: 22, 15: 22, 20: 22,
     11: 23, 12: 23, 13: 23, 14: 23 };
 const RESEARCH62_LOCKED = [14];
-// NEU 27.12.2026 (Altan): Reiter Wirtschaft bis Stufe 50 mit eigenen Preisen und Zeiten (Spiegel: ResearchRules.HasTable / ResearchTable.cs). Tier 1 (Wirtschaftslehre, Verwaltung): Stufe N dauert N Stunden.
-const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 17, 18, 19, 21], RESEARCH62_TABLE_ROOTS = [18, 21], RESEARCH62_TABLE_MAX = 50;
+// NEU 27.12.2026 (Altan): Reiter Wirtschaft und Technologie (ohne Raumfaltung) bis Stufe 50 mit eigenen Preisen und Zeiten (Spiegel: ResearchRules.HasTable / ResearchTable.cs).
+// Tier 1 (Wirtschaftslehre, Verwaltung, Zivile Raumfahrt): Stufe N dauert N Stunden. Die Antriebe 11-13 haben feste Zeiten (RESEARCH62_ENGINE_SECONDS).
+const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 17, 18, 19, 21, 23], RESEARCH62_TABLE_ROOTS = [18, 21, 23], RESEARCH62_TABLE_MAX = 50;
 // FORSCHUNG-ZEITEN-START (erzeugt von Tools/Wirtschaft/sync_forschung.js - NICHT von Hand aendern)
 const RESEARCH62_TABLE_SECONDS = [7200, 10800, 14400, 18000, 21600, 27000, 54000, 81000, 108000, 216000, 238500, 261000, 283500, 306000, 328500, 351000, 373500, 396000, 418500, 441000, 463500, 486000, 508500, 531000, 553500, 576000, 598500, 621000, 643500, 666000, 688500, 711000, 733500, 756000, 778500, 801000, 823500, 846000, 868500, 891000, 913500, 936000, 958500, 981000, 1003500, 1026000, 1048500, 1071000, 1093500, 1116000];   // Zielstufe 1-50, ohne Labor
+const RESEARCH62_ENGINE_SECONDS = { 11: [21600, 30540, 43200, 61080, 86400, 99240, 114000, 130980, 150420, 194400, 212280, 229680, 261900, 300840, 345600, 604800, 1209600, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400], 12: [25920, 36660, 51840, 73320, 103680, 119100, 136800, 157140, 180540, 207360, 238200, 273600, 314280, 361020, 414720, 725760, 1451520, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280], 13: [30240, 42780, 60480, 85560, 120960, 138960, 159600, 183360, 210600, 241920, 277920, 319200, 366660, 421200, 483840, 846720, 1693440, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160], 14: [34560, 48900, 69120, 97740, 138240, 158820, 182400, 209520, 240660, 276480, 317580, 364800, 419040, 481380, 552960, 967680, 1935360, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040] };   // Antriebe (Typ 11-14), Zielstufe 1-50, das Labor verkuerzt sie nicht
 // FORSCHUNG-ZEITEN-ENDE
+// UEBERGANG bis RESEARCH62_OLD_TREE_UNTIL: Fahrplan der alten Spiel-Clients (nur Orbitalantrieb 10-12 war kuerzer als heute)
 const RESEARCH62_ENGINE_FACTOR = { 11: 1, 12: 1.2, 13: 1.4, 14: 1.6 };
 const RESEARCH62_ENGINE_ANCHORS = [[1, 6], [5, 24], [10, 48], [15, 96], [16, 168], [17, 336], [18, 504]];   // Zielstufe -> Stunden (Orbitalantrieb)
 const RESEARCH62_CAPSTONE = 2;            // Stufe 18 (ausser Antriebe): doppelte Zeit
 const RESEARCH62_BASE_HOURS = 1, RESEARCH62_FACTOR = 1.5, RESEARCH62_FACTOR5 = 2, RESEARCH62_MAX_LAB_BONUS = 0.5;   // wie die Forschungs-Assets (alle gleich)
 
-function research62MaxLevel(type) { return RESEARCH62_TABLE_TYPES.includes(Number(type)) ? RESEARCH62_TABLE_MAX : 18; }
+function research62MaxLevel(type) { const t = Number(type); return RESEARCH62_TABLE_TYPES.includes(t) || (t >= 11 && t <= 13) ? RESEARCH62_TABLE_MAX : 18; }
 function research62Level(commander, type) { const f = RESEARCH62_FIELDS[type]; const v = f && commander ? Number(commander[f]) : 0; return Number.isFinite(v) ? v : 0; }
 function research62EngineHours(level) {
     const l = Math.min(18, Math.max(1, Math.floor(Number(level) || 1)));
@@ -10301,13 +10319,13 @@ function research62EngineHours(level) {
 }
 // Forschungszeit in Sekunden (wie ResearchRules.TimeSeconds); labBonus 0..0.5
 function research62Seconds(type, level, labBonus) {
-    if (RESEARCH62_ENGINE_FACTOR[type] !== undefined) return Math.round(research62EngineHours(level) * RESEARCH62_ENGINE_FACTOR[type] * 60) * 60;
     const l = Math.max(1, Math.floor(Number(level) || 1));
+    if (RESEARCH62_ENGINE_SECONDS[type]) return RESEARCH62_ENGINE_SECONDS[type][Math.min(l, RESEARCH62_TABLE_MAX) - 1];
     if (RESEARCH62_TABLE_TYPES.includes(type))
         return (RESEARCH62_TABLE_ROOTS.includes(type) ? l * 3600 : RESEARCH62_TABLE_SECONDS[Math.min(l, RESEARCH62_TABLE_MAX) - 1]) * (1 - Math.min(RESEARCH62_MAX_LAB_BONUS, Math.max(0, Number(labBonus) || 0)));
     return research62OldSeconds(l, labBonus);
 }
-// Zeit nach der Formel vom 15.11.2026: Reiter Militaer, und bis RESEARCH62_OLD_TREE_UNTIL auch noch fuer alte Spiel-Clients im Reiter Wirtschaft
+// Zeit nach der Formel vom 15.11.2026: Reiter Militaer, und bis RESEARCH62_OLD_TREE_UNTIL auch noch fuer alte Spiel-Clients im Reiter Wirtschaft und bei der Zivilen Raumfahrt
 function research62OldSeconds(level, labBonus) {
     const l = Math.max(1, Math.floor(Number(level) || 1));
     let t = RESEARCH62_BASE_HOURS * 3600 * Math.pow(RESEARCH62_FACTOR, l - 1) * Math.pow(RESEARCH62_FACTOR5, Math.floor((l - 1) / 5));
@@ -10353,6 +10371,7 @@ function research62Problem(commander, ar) {
     if (tree && !(transition && (research62OldTreeOk(commander, type, level) || research62Tree1226Ok(commander, type, level)))) return tree;
     if (Number.isFinite(start) && Number.isFinite(end)) {
         let min = research62Seconds(type, level, RESEARCH62_MAX_LAB_BONUS);
+        if (transition && RESEARCH62_ENGINE_FACTOR[type]) min = Math.min(min, research62EngineHours(level) * RESEARCH62_ENGINE_FACTOR[type] * 3600);
         if (transition && RESEARCH62_TABLE_TYPES.includes(type)) min = Math.min(min, research62OldSeconds(level, RESEARCH62_MAX_LAB_BONUS));
         if ((end - start) / 1000 < min * 0.95) return { code: 'zeit', text: 'die Forschungszeit war zu kurz' };
     } else return { code: 'zeit', text: 'die Forschungszeit fehlt' };
@@ -10534,7 +10553,8 @@ async function processReturn(playFabId, commander, fleet, log) {
     });
 }
 
-function calculateFlightTime(from, to, engineLevel = 1, fuelFactor = 1) {
+// engineBonus (27.12.2026): Antriebsforschung in Prozent, siehe flightEngineBonus (§60)
+function calculateFlightTime(from, to, engineLevel = 1, fuelFactor = 1, engineBonus = 0) {
     const f = from.split(':').map(Number);
     const t = to.split(':').map(Number);
     // NEU 18.10.2026 (§30): Ringlaenge = Zahl der offenen Sektoren / Systeme (vorher fest 4 und 12); ohne geladene Struktur wie bisher
@@ -10546,6 +10566,7 @@ function calculateFlightTime(from, to, engineLevel = 1, fuelFactor = 1) {
     let total = sectorDist * 60 + systemDist * 30 + planetDist * 10;
     if (total <= 0) total = 10;
     total = Math.max(total - (engineLevel - 1), 10);
+    total *= (100 - flightBonusPercent(engineBonus)) / 100;
     if (fuelFactor < 1 && fuelFactor > 0) total = total / fuelFactor;
     return total;
 }
@@ -14219,9 +14240,9 @@ app.post('/crates/ship', async (req, res) => {
             const dep = Date.parse(fleet.departureUtc), arr = Date.parse(fleet.arrivalUtc), now = Date.now();
             if (!Number.isFinite(dep) || !Number.isFinite(arr)) return { status: 400, body: { success: false, error: 'Ungültige Flugzeiten.' } };
             if (dep < now - CRATE_SHIP_MAX_AGE_MS || dep > now + 5000) return { status: 409, body: { success: false, error: 'Die Kisten müssen beim Start der Flotte geladen werden.' } };   // LOCALIZE
-            if (!fleetFlightTimeOk(fleet)) return { status: 400, body: { success: false, error: 'Die Flugzeit der Flotte ist ungültig.' } };
+            if (!fleetFlightTimeOk(fleet, commander)) return { status: 400, body: { success: false, error: 'Die Flugzeit der Flotte ist ungültig.' } };
 
-            const free = fleetCargoFree(fleet), need = parsed.total * CRATE_CARGO_UNITS;
+            const free = fleetCargoFree(fleet, commander), need = parsed.total * CRATE_CARGO_UNITS;
             if (need > free)
                 return { status: 400, body: { success: false, error: `Der Laderaum reicht nicht: ${marketNum(free)} frei, ${marketNum(need)} nötig (${marketNum(CRATE_CARGO_UNITS)} je Kiste).`, free, need } };   // LOCALIZE
 
@@ -14729,7 +14750,7 @@ async function wreckShipmentsSettleSafe(commanderId) {
 function wreckOwnShipment(ownerCommander, commanderId, fleet, fromCoord, originCoord, loss, reportId, now) {
     const colonies = (ownerCommander && ownerCommander.colonies) || null;
     const coord = !colonies || colonies.includes(originCoord) ? originCoord : terraformNearestOwn(ownerCommander, fromCoord);
-    const sec = coord ? calculateFlightTime(fromCoord, coord, (fleet && fleet.engineLevel) || 1, (fleet && fleet.fuelFactor) || 1) : 0;
+    const sec = coord ? calculateFlightTime(fromCoord, coord, (fleet && fleet.engineLevel) || 1, (fleet && fleet.fuelFactor) || 1, fleet && fleet.engineBonus) : 0;
     return { commanderId: Number(commanderId), shipmentId: String((fleet && fleet.fleetId) || commanderId) + '-W-' + String(reportId), coord, loss, arriveAt: new Date(now.getTime() + sec * 1000) };
 }
 
@@ -14973,7 +14994,7 @@ async function siegeReleaseFleetInner(row, asAttack, attackMode, now) {
     if (!commander) throw new Error('Kommandodaten nicht lesbar');
     let out;
     if (asAttack) {
-        const dist = calculateFlightTime(stored.originCoord, stored.destinationCoord, stored.engineLevel || 1, stored.fuelFactor || 1);
+        const dist = calculateFlightTime(stored.originCoord, stored.destinationCoord, stored.engineLevel || 1, stored.fuelFactor || 1, stored.engineBonus);
         const arrive = new Date(now.getTime() + SIEGE.attackDelaySeconds * 1000);
         out = Object.assign({}, stored, { fleetId: stored.fleetId + '-S' + (now.getTime() % 1000000), mission: 3, departureUtc: new Date(arrive.getTime() - dist * 1000).toISOString(), arrivalUtc: arrive.toISOString(),
             hasArrived: false, isReturnFlight: false, attackMode: attackMode === 'annihilation' ? 'annihilation' : 'raid' });
@@ -17289,7 +17310,7 @@ function stationedTotal(fleet) { return sumArray(fleet.warships) + sumArray(flee
 function stationedBuildHomeFleet(ownerCommander, fromCoord, originCoord, fleet, warships, ships, ressources, now) {
     let dest = (ownerCommander.colonies || []).includes(originCoord) ? originCoord : terraformNearestOwn(ownerCommander, fromCoord);
     if (!dest) return null;
-    const flight = calculateFlightTime(fromCoord, dest, fleet.engineLevel || 1, fleet.fuelFactor || 1);
+    const flight = calculateFlightTime(fromCoord, dest, fleet.engineLevel || 1, fleet.fuelFactor || 1, fleet.engineBonus);
     if (typeof ownerCommander.nextFleetCounter !== 'number') ownerCommander.nextFleetCounter = 1;
     const home = {
         fleetId: `${fleet.fleetId}-H${ownerCommander.nextFleetCounter++}`,
@@ -17297,7 +17318,7 @@ function stationedBuildHomeFleet(ownerCommander, fromCoord, originCoord, fleet, 
         originCoord: fromCoord, destinationCoord: dest,
         departureUtc: now.toISOString(), arrivalUtc: new Date(now.getTime() + flight * 1000).toISOString(),
         mission: 10, warships, ships, ressources: ressources || [0, 0, 0, 0, 0],
-        isReturnFlight: true, hasArrived: false, engineLevel: fleet.engineLevel || 1, fuelFactor: fleet.fuelFactor || 1
+        isReturnFlight: true, hasArrived: false, engineLevel: fleet.engineLevel || 1, fuelFactor: fleet.fuelFactor || 1, engineBonus: flightBonusPercent(fleet.engineBonus)
     };
     if (!Array.isArray(ownerCommander.activeFleets)) ownerCommander.activeFleets = [];
     ownerCommander.activeFleets.push(home);
@@ -17868,7 +17889,7 @@ function fleetRecallBuild(commander, fleet, now) {
         departureUtc: now.toISOString(), arrivalUtc: new Date(now.getTime() + elapsed * 1000).toISOString(),
         mission: 10, warships: (fleet.warships || new Array(10).fill(0)).slice(), ships: (fleet.ships || new Array(6).fill(0)).slice(),
         ressources: (fleet.ressources || [0, 0, 0, 0, 0]).slice(),
-        isReturnFlight: true, hasArrived: false, engineLevel: fleet.engineLevel || 1, fuelFactor: fleet.fuelFactor || 1
+        isReturnFlight: true, hasArrived: false, engineLevel: fleet.engineLevel || 1, fuelFactor: fleet.fuelFactor || 1, engineBonus: flightBonusPercent(fleet.engineBonus)
     };
     return { home };
 }
