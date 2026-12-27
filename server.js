@@ -75,7 +75,7 @@
 //  §32  TERRAFORMING (Wartezeit, Abschluss, Abbruch durch Spieler/Angreifer, /planet/terraform-complete|abort); steht VOR §21
 //  §31  KOLONISATIONS-REGELN (Verwaltung/Habitat/Kosten, Pruefung in /planet/claim und beim Forschungs-Abschluss); steht VOR §21
 //  §30  GALAXIE-STRUKTUR (galaxy_sectors/galaxy_config/galaxy_texts): Sektoren + Systemzahl, Auto-Eroeffnung je 2 Sektoren, Texte, Admin /admin/galaxy/*; steht VOR §21
-//  §27  SPIELERHANDEL (market_offers): TAUSCHHANDEL Spieler -> Spieler (Ress01-05 + Schiffe gegen Ress01-05, Preisband 100-200 % des Werts), 20 % Steuer, Verkaufs-Mail; steht VOR §21
+//  §27  SPIELERHANDEL (market_offers): Spieler -> Spieler (Schiffe gegen Ress01-05; Rohstoffe als Ware seit 27.12.2026 gesperrt, Preisband 100-200 % des Werts), 20 % Steuer, Verkaufs-Mail; steht VOR §21
 //
 //  WICHTIGE ARBEITSREGELN FUER DIESE DATEI
 //  - Laufendes System: NICHT umsortieren, nichts loeschen ohne Pruefung.
@@ -2093,6 +2093,8 @@ async function initDatabase() {
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_market_offers_open ON market_offers (status, expires_at);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_market_offers_seller ON market_offers (seller_commander_id, created_at DESC);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_market_offers_buyer ON market_offers (buyer_commander_id, sold_at DESC);`);
+        // 27.12.2026 (Altan): laufende Angebote gesperrter Arten (Rohstoffe, Rohstoffkisten) laufen sofort ab; die Verkaeufer bekommen ihre Ware beim naechsten Abholen zurueck
+        await pool.query(`UPDATE market_offers SET expires_at = now() WHERE status = 'active' AND expires_at > now() AND item_kind = ANY($1::text[])`, [marketClosedKinds()]);
 
         console.log('[DB] Tabelle combat_reports + Sequenz + Flotten-Sperre + Angriffs-Verfolgung bereit.');
     } catch (e) {
@@ -12638,6 +12640,9 @@ async function buildRegistryAdminReport(query) {
 //      werden aber pro Angebot in tax_amount festgehalten). Nach jedem Verkauf bekommt der Verkaeufer eine
 //      Mail mit Kaeufer, Preis, Steuer und Erloes.
 //
+//      27.12.2026 (Altan): ROHSTOFFE sind KEINE Ware mehr (auch keine Rohstoffkisten) - wer Metalle direkt kaufen kann, haette keinen Grund, Schiffe zu handeln.
+//      Rohstoffe sind nur noch die Bezahlung. Gesperrte Arten tragen closed: true (MARKET_KINDS); laufende Angebote beendet der Serverstart, die Ware kommt per Abholen zurueck.
+//
 //      PLANETEN-BEZUG: Verkauft wird von einem bestimmten Planeten (dort wird die Ware abgezogen), der
 //      Erloes landet auf genau diesem Planeten. Beim Kauf bezahlt der Kaeufer von dem Planeten, auf den
 //      geliefert wird (Vorrat der Gegenleistung dort), die Ware landet ebenfalls dort.
@@ -12697,17 +12702,22 @@ const MARKET_SHIP_NAMES = {
 
 // Handelbare Gueter: Art -> erlaubte Indizes, Mengengrenzen, Feld im Planeten.
 const MARKET_KINDS = {
-    resource: { indices: [0, 1, 2, 3, 4], minAmount: 1000, maxAmount: 1000000000, field: 'ressources', length: 5 },
+    resource: { indices: [0, 1, 2, 3, 4], minAmount: 1000, maxAmount: 1000000000, field: 'ressources', length: 5, closed: true },   // nur noch Bezahlung, keine Ware (27.12.2026)
     warship:  { indices: [0, 1, 2, 3],    minAmount: 1,   maxAmount: 1000000,    field: 'warships',   length: 10 },
     ship:     { indices: [1, 3],          minAmount: 1,   maxAmount: 1000000,    field: 'ships',      length: 6 },
     // NEU 08.11.2026: handelbare KISTEN (liegen im Inventar, nicht auf dem Planeten). crate_res: Kleine Kiste Ress01-05 (Index 0-4);
     // crate_ship: Schiffskiste, Index 0-3 = Warship01-04, 11 = Container (Ship01), 13 = Kolonisationsschiff (Ship03). Gehandelt wird nur die handelbare Variante (_t).
-    crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true },
+    crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true, closed: true },   // 27.12.2026: waere sonst der Umweg fuer Rohstoffhandel
     crate_ship: { indices: [0, 1, 2, 3, 11, 13],   minAmount: 1, maxAmount: 1000000, inventory: true },
     // NEU 06.12.2026 (§71): PLUNDER aus dem Inventar (ortlos). Index 0-4 = allgemeine Sorten, 10-17 = Clan-Sorten (Waffenkiste/Siegel je Sektor 1-4), siehe PLUNDER_ITEMS[].market.
     // Preisband 100-400 % des Haendlerpreises (PLUNDER.band), nur bei eingeschaltetem Schalter PLUNDER.
     plunder:    { indices: [0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17], minAmount: 1, maxAmount: 1000000, inventory: true, plunder: true }
 };
+
+// 27.12.2026 (Altan): Arten, die nicht mehr angeboten und gekauft werden koennen (Rueckgabe und Lieferung alter Angebote laufen weiter)
+function marketClosedKinds() { return Object.keys(MARKET_KINDS).filter(k => MARKET_KINDS[k].closed); }
+function marketKindClosed(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].closed); }
+const MARKET_CLOSED_TEXT = 'Ressourcen können nicht mehr zwischen Commandern gehandelt werden. Verkaufe stattdessen Schiffe.';   // LOCALIZE
 
 function marketIsCrate(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].inventory); }
 // Plunder: Markt-Index -> Inventar-Kennung (z. B. 0 -> plunder_c1, 12 -> plunder_s2_w)
@@ -13002,7 +13012,7 @@ app.get('/market/offers', async (req, res) => {
         if (Number.isNaN(tradeId)) return res.json({ success: true, offers: [] });
 
         const params = [];
-        let where = `status = 'active' AND expires_at > now()`;
+        let where = `status = 'active' AND expires_at > now() AND item_kind NOT IN (${marketClosedKinds().map(k => "'" + k + "'").join(', ')})`;
         if (tradeId !== null) {
             params.push(tradeId); where += ` AND id = $${params.length}`;
         } else if (kindParam === 'resource') {
@@ -13092,7 +13102,7 @@ app.get('/market/mine', async (req, res) => {
         const plunderVisible = plunderEnabled() && String(req.query.plunderAware || '') === '1';   // NEU 06.12.2026 (§71)
         for (const kind of Object.keys(MARKET_KINDS)) {
             const def = MARKET_KINDS[kind];
-            if (def.plunder && !plunderVisible) continue;
+            if (def.closed || (def.plunder && !plunderVisible)) continue;
             for (const idx of def.indices) {
                 const row = { kind, index: idx, valuePerUnit: marketValuePerUnit(kind, idx), minAmount: def.minAmount, maxAmount: def.maxAmount };
                 if (def.plunder) { row.bandMinPercent = marketBandMin(kind); row.bandMaxPercent = marketBandMax(kind); }
@@ -13149,6 +13159,7 @@ app.post('/market/create', async (req, res) => {
     const priceAmount   = marketStrictInt(req.body && req.body.priceAmount);
 
     if (!coord) return marketFail(res, 400, 'Ungültige Kolonie.');
+    if (marketKindClosed(kind)) return marketFail(res, 400, MARKET_CLOSED_TEXT);
     if (!marketItemValid(kind, index)) return marketFail(res, 400, 'Diese Ware kann nicht gehandelt werden.');
     if (kind === 'plunder' && !plunderEnabled()) return marketFail(res, 400, 'Plunder kann gerade nicht gehandelt werden.');   // LOCALIZE (§71)
     if (!(priceResource >= 0 && priceResource <= 4)) return marketFail(res, 400, 'Als Gegenleistung sind nur Energie, H2, Metalle, Werkzeuge und ICC erlaubt.');
@@ -13250,6 +13261,7 @@ app.post('/market/buy', async (req, res) => {
                  WHERE id = $1 AND status = 'active' AND expires_at > now()`, [offerId]);
             if (found.rows.length === 0) return { status: 409, body: { success: false, error: 'Dieses Angebot ist nicht mehr verfügbar.' } };
             const offer = found.rows[0];
+            if (marketKindClosed(offer.item_kind)) return { status: 400, body: { success: false, error: MARKET_CLOSED_TEXT } };
             if (offer.seller_commander_id === who.commanderId)
                 return { status: 400, body: { success: false, error: 'Du kannst dein eigenes Angebot nicht kaufen.' } };
 
@@ -13272,12 +13284,9 @@ app.post('/market/buy', async (req, res) => {
             const buyerName = String(commander.visibleName || ('Commander ' + who.commanderId)).slice(0, 32);
 
             // NEU 07.11.2026: Schiffe haben eine Lieferzeit (mindestens 3 h, je Sektor Entfernung +2 h); Ressourcen kommen sofort (hours = 0)
-            // Uebergang: nur Clients, die "deliveryAware" melden (neuer Build, holt Lieferungen ueber /market/deliver ab), bekommen die Lieferzeit. Aeltere Clients
-            // wuerden gekaufte Schiffe nie abholen -> sie bekommen sie wie bisher sofort. SOBALD ALLE AUF DEM NEUEN BUILD SIND (Mindestversion), diese Bedingung entfernen.
-            const deliveryAware = !!(req.body && req.body.deliveryAware === true);
-            if (marketIsCrate(offer.item_kind) && !deliveryAware)   // Kisten kommen nur ueber die Lieferung ins Inventar - dafuer braucht es den neuen Build
-                return { status: 400, body: { success: false, error: 'Zum Kauf von Kisten bitte das Spiel neu laden (neue Version).' } };
-            const deliveryHours = deliveryAware ? marketDeliveryHours(offer.item_kind, offer.seller_coord, target) : 0;
+            // 27.12.2026 (Fairplay): gilt immer. Die Uebergangsregel fuer Clients von vor dem 07.11.2026 (ohne "deliveryAware" = Sofortlieferung) ist entfallen,
+            // mit ihr haette ein veraenderter Client die Lieferzeit ueberspringen koennen.
+            const deliveryHours = marketDeliveryHours(offer.item_kind, offer.seller_coord, target);
 
             // Nur EIN gleichzeitiger Kaeufer gewinnt (Bedingung steckt im UPDATE selbst).
             const claimed = await pool.query(
@@ -16164,11 +16173,11 @@ const TOWER_B = {
     lossShareMin: 0.30, lossShareMax: 0.50     // je Kampf zufaellig: so viel Anteil der zerstoerten Tuerme geht endgueltig verloren (nie mehr als die Haelfte)
 };
 const TOWER_SLOTS_BY_LEVEL = [0, 1, 3, 5, 8, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000, 25000, 50000, 75000, 100000, 250000, 500000, 750000, 1000000];   // 26.12.2026 (Altan): bis Stufe 25, hoechstens 1.000.000; schon gebaute Tuerme darueber bleiben stehen (= TowerRules.SlotsByLevel)
-// Datenblaetter (Kopie von Assets/Resources/Towers/Tower01-03.asset; w/s = [kinetisch/Waffe01, chemisch/Waffe02, Energie/Waffe03] wie bei den Schiffen; cost = Ress01-05 je Turm)
+// Datenblaetter (Kopie von Assets/Resources/Towers/Tower01-03.asset; w/s = [kinetisch/Waffe01, chemisch/Waffe02, Energie/Waffe03] wie bei den Schiffen; cost = Ress01-05 je Turm; seit 27.12.2026 Kosten ohne ICC und Bauzeit = das Doppelte von Warship01/02/03)
 const TOWER_DEFS = [
-    { id: 'Tower01', kind: 'kinetic',  slotCost: 1, buildSeconds: 18000, reqLevel: 1, w: [20, 0, 0],  s: [4, 4, 2],    cost: [440, 660, 6160, 660, 0],       reqW: [1, 1, 0], reqS: [1, 1, 0] },
-    { id: 'Tower02', kind: 'energy',   slotCost: 2, buildSeconds: 21600, reqLevel: 2, w: [0, 0, 24],  s: [12, 4, 6],   cost: [1980, 4960, 9240, 4960, 0],    reqW: [2, 1, 1], reqS: [2, 1, 1] },
-    { id: 'Tower03', kind: 'chemical', slotCost: 4, buildSeconds: 25200, reqLevel: 3, w: [0, 44, 0],  s: [20, 16, 12], cost: [10780, 9240, 12320, 11560, 0], reqW: [3, 2, 2], reqS: [3, 2, 2] }
+    { id: 'Tower01', kind: 'kinetic',  slotCost: 1, buildSeconds: 5400, reqLevel: 1, w: [20, 0, 0],  s: [4, 4, 2],    cost: [80, 120, 3000, 390, 0],       reqW: [1, 1, 0], reqS: [1, 1, 0] },
+    { id: 'Tower02', kind: 'energy',   slotCost: 2, buildSeconds: 14400, reqLevel: 2, w: [0, 0, 24],  s: [12, 4, 6],   cost: [190, 250, 5800, 3900, 0],    reqW: [2, 1, 1], reqS: [2, 1, 1] },
+    { id: 'Tower03', kind: 'chemical', slotCost: 4, buildSeconds: 43200, reqLevel: 3, w: [0, 44, 0],  s: [20, 16, 12], cost: [1940, 2010, 9900, 7900, 0], reqW: [3, 2, 2], reqS: [3, 2, 2] }
 ];
 
 function towerSlotsForLevel(level) {
