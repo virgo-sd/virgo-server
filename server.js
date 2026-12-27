@@ -8083,7 +8083,7 @@ app.get('/serverTick', serverTickHandler);
 // =========================================================
 const BUILDING_ECONOMY = {
     0: { // Kommandozentrale — produziert seit 25.12.2026 nichts mehr (Altan; vorher fest 5.000/7.500/15.000/7.500 am Tag).
-         // Die Lagerkapazitaet kommt jetzt aus econStorageCaps (3 Tagesertraege); baseStorageCapacity wird nur noch von getStorageCapacity (ALT) gelesen.
+         // Die Lagerkapazitaet kommt jetzt aus econStorageCaps (Wochenertrag); baseStorageCapacity wird nur noch von getStorageCapacity (ALT) gelesen.
         productionEarly: [[], [], [], [], []],
         scalesWithLevel: false,
         tierGrowthFactors: [],
@@ -8515,15 +8515,13 @@ function getCapacityMultiplier(level) {
 // =====================================================================
 // NEU 21.10.2026 (Nutzer-Vorgaben): WIRTSCHAFTS-REGELN
 //   1) Kommandozentrale: produziert seit 25.12.2026 nichts mehr (Altan).
-//   2) Lager (je Ressource) = ECON_STORAGE_DAYS (3) Tagesertraege des Planeten (Minen, ohne Forschung) - die Produktion stoppt, sobald der Bestand
-//      die Kapazitaet erreicht; Beute/Handel/Shop duerfen weiter drueber hinaus (wie bisher). UNTERGRENZE: das Lager fasst immer mindestens
-//      den teuersten ANSTEHENDEN Ausbau (naechste Stufe aller Gebaeude auf diesem Planeten) - sonst waere z. B. die Werft nie bezahlbar.
-//      Solange die Gebaeude-Baukosten mehr als 3 Tagesertraege kosten, greift diese Untergrenze (siehe Vault "Wirtschaft - Lager und Ertrag").
+//   2) Lager fuer Ress01-04 = fester WOCHENERTRAG der Mine (ohne Forschung), Altan 27.12.2026 - die Produktion stoppt, sobald der Bestand ihn erreicht;
+//      Lieferungen, Beute, Handel und Shop duerfen (und sollen) darueber hinaus. ICC hat KEINE Grenze. Keine Untergrenze mehr durch anstehende Ausbauten.
 //   3) Rohstoff-Forschung (+1 %/Stufe) wirkt auf den Ertrag der Minen, nicht auf Credits.
 //   Katalog (Baukosten) erzeugt Tools/Wirtschaft/sync_wirtschaft.js.
 // =====================================================================
 // WIRTSCHAFT-KATALOG-START (erzeugt von Tools/Wirtschaft/sync_wirtschaft.js - NICHT von Hand aendern)
-const ECON_STORAGE_DAYS = 3;                         // Lager = so viele Tagesertraege
+const ECON_STORAGE_DAYS = 7;                         // Lager = so viele Tagesertraege
 const ECON_SHIP_BUILD_MINUTES = {"warship":{"0":300,"1":360,"2":420,"3":1800},"ship":{"1":120,"3":0.25}};   // Bauzeit je Schiff in Minuten (Basis aus den Schiffs-Assets, ohne Werft-Bonus) - Grundlage des ICC-Zeitaufschlags
 const ECON_MAX_BUILDING_LEVEL = 18;                  // alle anderen Gebaeude
 const ECON_MAIN_MAX_LEVEL = 50;                      // Kommandozentrum (0) und die vier Minen (1-4), Altan 25.12.2026; Labor (6) und Schatzkammer (12) seit 26.12.2026
@@ -8549,22 +8547,13 @@ function econPlanetDailyYield(planet, r) {
         const lvl = b[r + 1] || 0;
         if (lvl > 0) daily += getProductionPerTick(r + 1, lvl)[r] * 17280;
     }
-    return Math.round(daily);
+    return daily;
 }
 
-// Lagerkapazitaet je Ressource (Ress01-05) fuer einen Planeten
+// Lagerkapazitaet je Ressource (Ress01-04) fuer einen Planeten; Ress05 (ICC) = 0, weil keine Mine es produziert - eine Grenze gibt es dort nicht
 function econStorageCaps(planet) {
-    const b = (planet && planet.buildings) || [];
     const caps = [0, 0, 0, 0, 0];
-    for (let r = 0; r < 5; r++) {
-        let cap = Math.round(econPlanetDailyYield(planet || {}, r) * ECON_STORAGE_DAYS);
-        for (const key of Object.keys(ECON_BUILDING_COSTS)) {
-            const next = (b[Number(key)] || 0) + 1;
-            const row = ECON_BUILDING_COSTS[key][next - 1];   // hinter der hoechsten Stufe gibt es keine Zeile (18, Werft und Orbitale Verteidigung 25, Kommandozentrum, Minen, Labor und Schatzkammer 50)
-            if (row && row[r] > cap) cap = row[r];
-        }
-        caps[r] = cap;
-    }
+    for (let r = 0; r < 4; r++) caps[r] = Math.floor(econPlanetDailyYield(planet || {}, r) * ECON_STORAGE_DAYS + 0.5);
     return caps;
 }
 
@@ -8626,7 +8615,7 @@ function produceResources(planet, elapsedSeconds, commander) {
     if (!planet.ressources) planet.ressources = [0, 0, 0, 0, 0];
     if (!planet.buildings) return planet;
 
-    const caps = econStorageCaps(planet);     // NEU 21.10.2026: 3 Tagesertraege (mind. der teuerste anstehende Ausbau)
+    const caps = econStorageCaps(planet);     // Wochenertrag der Mine (Altan 27.12.2026)
 
     for (let i = 0; i < planet.buildings.length; i++) {
         const level = planet.buildings[i];
