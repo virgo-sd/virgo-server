@@ -8677,19 +8677,19 @@ const IRON_RESERVE_PER_LEVEL  = 1000;
 // erbeutet werden (gilt fuer Spieler UND Piraten). Zusaetzlich zur Reserve oben (IRON_RESERVE) und zur
 // Tragkapazitaet. Grundwert — spaeter durch Forschung/Lagergebaeude veraenderbar.
 const LOOT_MAX_SHARE          = 0.33;
-// NEU 03.12.2026 (K0, Altan: Militaertechnik beutet mehr; die Schatzkammer schuetzt auch auf Kolonien). Schalter LOOT_RULES=on (Render-Variable, Standard AUS = alte Regel).
+// NEU 03.12.2026 (K0, Altan: Forschung beutet mehr; die Schatzkammer schuetzt auch auf Kolonien). Schalter LOOT_RULES=on (Render-Variable, Standard AUS = alte Regel).
 //   Geschuetzter Anteil der Rohstoffe eines Planeten = mit Schatzkammer 30 % + 1 % je Stufe (seit 26.12.2026, vorher 4 % je Stufe), hoechstens 80 %. Die Wirtschaftslehre schuetzt seit 27.12.2026 nicht mehr (Tier 1 hat keine eigene Wirkung). Gilt nicht zusaetzlich zur Eisenreserve der Kommandozentrale,
 //   sondern ersetzt sie, wenn sie groesser ist (der groessere Schutz gilt).
-//   Beuteanteil je Angriff = Grundanteil x (1 + 1 % je Stufe Militaertechnik des Angreifers): Raub 33 %, Raub im Krieg 40 %, Vernichtung/Belagerung 50 % (die beiden letzten kommen mit K4/K5).
-const LOOT_RULES = { baseShare: 0.33, warShare: 0.40, annihilationShare: 0.50, militaryPerLevel: 0.01, protTreasuryBase: 0.30, protPerTreasuryLevel: 0.01, protMax: 0.80 };
+//   Beuteanteil je Angriff = Grundanteil x (1 + 1 % je Stufe Truemmerbergung des Angreifers; bis 27.12.2026 Militaertechnik, die hat keine eigene Wirkung mehr): Raub 33 %, Raub im Krieg 40 %, Vernichtung/Belagerung 50 % (die beiden letzten kommen mit K4/K5).
+const LOOT_RULES = { baseShare: 0.33, warShare: 0.40, annihilationShare: 0.50, researchPerLevel: 0.01, protTreasuryBase: 0.30, protPerTreasuryLevel: 0.01, protMax: 0.80 };
 function lootRulesEnabled() { return String(process.env.LOOT_RULES || 'off').toLowerCase() === 'on'; }
 function lootProtectedShare(treasuryLevel) {
     const t = Math.max(0, Math.floor(Number(treasuryLevel) || 0));
     return Math.min(LOOT_RULES.protMax, t > 0 ? LOOT_RULES.protTreasuryBase + LOOT_RULES.protPerTreasuryLevel * t : 0);
 }
-function lootShareFor(mode, militaertechnik) {
+function lootShareFor(mode, truemmerbergung) {
     const base = mode === 'annihilation' ? LOOT_RULES.annihilationShare : (mode === 'raidWar' ? LOOT_RULES.warShare : LOOT_RULES.baseShare);
-    return base * (1 + LOOT_RULES.militaryPerLevel * Math.max(0, Math.floor(Number(militaertechnik) || 0)));
+    return base * (1 + LOOT_RULES.researchPerLevel * Math.max(0, Math.floor(Number(truemmerbergung) || 0)));
 }
 // Wie viel eines Rohstoff-Bestands kann ein Angriff hoechstens nehmen? (ohne Laderaum) -> { available, shareCap }
 function lootAllowance(stock, ironReserve, protectedShare, share, lootFactor) {
@@ -9667,13 +9667,13 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             totalCargo = Math.max(0, totalCargo - attackFleets[0].wreckLoad); attackFleets[0].room = totalCargo;
         }
 
-        // NEU 03.12.2026 (K0): Beute-Regeln (die Schatzkammer schuetzt, Militaertechnik beutet mehr, Krieg mehr) - nur gegen echte Spieler und mit LOOT_RULES=on
+        // NEU 03.12.2026 (K0): Beute-Regeln (die Schatzkammer schuetzt, Truemmerbergung beutet mehr, Krieg mehr) - nur gegen echte Spieler und mit LOOT_RULES=on
         let lootProt = 0, lootShare = LOOT_MAX_SHARE;
         if (lootRulesEnabled() && !npcCtx && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000) {
             try {
                 const warNow = rulesInput ? rulesInput.mode === 'raidWar' : await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
                 lootProt = lootProtectedShare(treasuryLevelOf(defenderPlanet));
-                lootShare = lootShareFor(warPlan.annihilation || (rulesInput && rulesInput.mode === 'annihilation') ? 'annihilation' : (warNow ? 'raidWar' : 'raid'), attackerCommander.militaertechnik);
+                lootShare = lootShareFor(warPlan.annihilation || (rulesInput && rulesInput.mode === 'annihilation') ? 'annihilation' : (warNow ? 'raidWar' : 'raid'), attackerCommander.recycling);
                 report.lootRules = { protectedPercent: Math.round(lootProt * 100), sharePercent: Math.round(lootShare * 100) };
             } catch (e) { lootProt = 0; lootShare = LOOT_MAX_SHARE; log.push(`Beute-Regeln Fehler, alte Regel: ${e.message}`); }
         }
@@ -10293,9 +10293,9 @@ const RESEARCH62_OLD_CORE_OF = { 0: 21, 1: 21, 2: 21, 3: 21, 4: 21, 18: 21, 17: 
     5: 22, 6: 22, 7: 22, 8: 22, 9: 22, 10: 22, 16: 22, 15: 22, 20: 22,
     11: 23, 12: 23, 13: 23, 14: 23 };
 const RESEARCH62_LOCKED = [14];
-// NEU 27.12.2026 (Altan): Reiter Wirtschaft und Technologie (ohne Raumfaltung) bis Stufe 50 mit eigenen Preisen und Zeiten (Spiegel: ResearchRules.HasTable / ResearchTable.cs).
-// Tier 1 (Wirtschaftslehre, Verwaltung, Zivile Raumfahrt): Stufe N dauert N Stunden. Die Antriebe 11-13 haben feste Zeiten (RESEARCH62_ENGINE_SECONDS).
-const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 17, 18, 19, 21, 23], RESEARCH62_TABLE_ROOTS = [18, 21, 23], RESEARCH62_TABLE_MAX = 50;
+// NEU 27.12.2026 (Altan): alle Forschungen (ohne Raumfaltung) bis Stufe 50 mit eigenen Preisen und Zeiten (Spiegel: ResearchRules.HasTable / ResearchTable.cs).
+// Tier 1 (Wirtschaftslehre, Verwaltung, Militaertechnik, Zivile Raumfahrt): Stufe N dauert N Stunden. Die Antriebe 11-13 haben feste Zeiten (RESEARCH62_ENGINE_SECONDS).
+const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 23], RESEARCH62_TABLE_ROOTS = [18, 21, 22, 23], RESEARCH62_TABLE_MAX = 50;
 // FORSCHUNG-ZEITEN-START (erzeugt von Tools/Wirtschaft/sync_forschung.js - NICHT von Hand aendern)
 const RESEARCH62_TABLE_SECONDS = [7200, 10800, 14400, 18000, 21600, 27000, 54000, 81000, 108000, 216000, 238500, 261000, 283500, 306000, 328500, 351000, 373500, 396000, 418500, 441000, 463500, 486000, 508500, 531000, 553500, 576000, 598500, 621000, 643500, 666000, 688500, 711000, 733500, 756000, 778500, 801000, 823500, 846000, 868500, 891000, 913500, 936000, 958500, 981000, 1003500, 1026000, 1048500, 1071000, 1093500, 1116000];   // Zielstufe 1-50, ohne Labor
 const RESEARCH62_ENGINE_SECONDS = { 11: [21600, 30540, 43200, 61080, 86400, 99240, 114000, 130980, 150420, 194400, 212280, 229680, 261900, 300840, 345600, 604800, 1209600, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400], 12: [25920, 36660, 51840, 73320, 103680, 119100, 136800, 157140, 180540, 207360, 238200, 273600, 314280, 361020, 414720, 725760, 1451520, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280], 13: [30240, 42780, 60480, 85560, 120960, 138960, 159600, 183360, 210600, 241920, 277920, 319200, 366660, 421200, 483840, 846720, 1693440, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160], 14: [34560, 48900, 69120, 97740, 138240, 158820, 182400, 209520, 240660, 276480, 317580, 364800, 419040, 481380, 552960, 967680, 1935360, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040] };   // Antriebe (Typ 11-14), Zielstufe 1-50, das Labor verkuerzt sie nicht
@@ -10325,7 +10325,7 @@ function research62Seconds(type, level, labBonus) {
         return (RESEARCH62_TABLE_ROOTS.includes(type) ? l * 3600 : RESEARCH62_TABLE_SECONDS[Math.min(l, RESEARCH62_TABLE_MAX) - 1]) * (1 - Math.min(RESEARCH62_MAX_LAB_BONUS, Math.max(0, Number(labBonus) || 0)));
     return research62OldSeconds(l, labBonus);
 }
-// Zeit nach der Formel vom 15.11.2026: Reiter Militaer, und bis RESEARCH62_OLD_TREE_UNTIL auch noch fuer alte Spiel-Clients im Reiter Wirtschaft und bei der Zivilen Raumfahrt
+// Zeit nach der Formel vom 15.11.2026: Raumfaltung (gesperrt), und bis RESEARCH62_OLD_TREE_UNTIL auch noch fuer alte Spiel-Clients
 function research62OldSeconds(level, labBonus) {
     const l = Math.max(1, Math.floor(Number(level) || 1));
     let t = RESEARCH62_BASE_HOURS * 3600 * Math.pow(RESEARCH62_FACTOR, l - 1) * Math.pow(RESEARCH62_FACTOR5, Math.floor((l - 1) / 5));
@@ -14415,7 +14415,7 @@ async function shopPurchaseInventoryItem(req, res, item, quantity) {
 //      Ersetzt die Sofort-Reparatur (Phase 8, REPAIR_BASE 10 %) durch eine ZEITSCHLEIFE. Schalter REPAIR_WORKSHOP (Render-Variable, Standard AUS = alte Sofort-Reparatur).
 //      - Anteil der gefallenen Kriegsschiffe (je Seite, Mensch): 50 % + 1 Prozentpunkt je Stufe Feldreparatur, hoechstens 68 %. Der Rest ist endgueltig weg.
 //      - Ort: Verteidiger = Planet des Kampfes, Angreifer = Abflug-Kolonie. Dort muss eine Werft stehen; sonst die HEIMAT (Vorschlag, Altan bestaetigt "Werft reicht").
-//      - Dauer je Schiff = halbe Bauzeit (ECON_SHIP_BUILD_MINUTES / 2), Bonus Werft 3 %/Stufe + Ingenieurswesen 1 %/Stufe (zusammen hoechstens 50 %), Docks = 1 + Werftstufe/3 arbeiten parallel.
+//      - Dauer je Schiff = halbe Bauzeit (ECON_SHIP_BUILD_MINUTES / 2), Bonus Werft 3 %/Stufe und Ingenieurswesen 1 %/Stufe (seit 27.12.2026 je hoechstens 50 %, wie beim Schiffbau), Docks = 1 + Werftstufe/3 arbeiten parallel.
 //      - EIGENE Schleife je Planet (Auftraege nacheinander), unabhaengig von der Bauschleife der Docks (Vorrang-Frage entfaellt).
 //      - Abschluss im Server-Tick (Schiffe gehen auf den Planeten, Mail "Reparatur abgeschlossen"). Aufträge auf Planeten, die nicht mehr dem Spieler gehoeren, bleiben offen.
 //      - Gaeste (stationierte Flotten, §33) reparieren weiter sofort (stationedRepair).
@@ -14439,8 +14439,8 @@ function repairSeconds(shipIndex, count, yardLevel, ingenieurLevel) {
     const n = Math.max(0, Math.floor(Number(count) || 0));
     if (n === 0) return 0;
     const mins = (ECON_SHIP_BUILD_MINUTES.warship && ECON_SHIP_BUILD_MINUTES.warship[shipIndex]) || REPAIR_WS.defaultMinutes;
-    const bonus = Math.min(REPAIR_WS.maxTimeBonus, REPAIR_WS.yardBonus * Math.max(0, yardLevel) + REPAIR_WS.engBonus * Math.max(0, Math.floor(Number(ingenieurLevel) || 0)));
-    const per = mins * 60 * REPAIR_WS.timeFactor * (1 - bonus);
+    const yard = Math.min(REPAIR_WS.maxTimeBonus, REPAIR_WS.yardBonus * Math.max(0, yardLevel)), eng = Math.min(REPAIR_WS.maxTimeBonus, REPAIR_WS.engBonus * Math.max(0, Math.floor(Number(ingenieurLevel) || 0)));
+    const per = Math.round(mins * 60 * REPAIR_WS.timeFactor * (1 - yard) * (1 - eng) * 1e6) / 1e6;
     return Math.ceil(Math.ceil(n / repairDocks(yardLevel)) * per);
 }
 
@@ -14613,7 +14613,7 @@ app.get('/debris/list', async (req, res) => {
 //      - Laderaum je Wrackteil: Warship01 2.500 / 02 9.000 / 03 30.000 / 04 100.000; Unbekannt 4.000. Wrackteile sind NICHT transportierbar (kein Transport, kein Handel) - nur Bergen.
 //      - Bergen (Mission 11): nur Containerschiffe (Ship01/02) zaehlen, ein Wrackteil passt nur, wenn der Gesamt-Laderaum reicht; 5 Min. je EINGESETZTEM Containerschiff,
 //        waehrend dieser Zeit steht die Bergungsflotte sichtbar am Feld (wreck_ops). Kein Vorrecht: wer zuerst kommt, nimmt zuerst. Teile liegen nach dem Rueckflug auf der Abflug-Kolonie.
-//      - Reparatur: POST /repair/start { coord, shipIndex, count } - kostet je Schiff 10 Wrackteile des Typs (Feldreparatur -2 % je Stufe, mindestens 6) oder 25 "Unbekannt" (gemischt moeglich),
+//      - Reparatur: POST /repair/start { coord, shipIndex, count } - kostet je Schiff 10 Wrackteile des Typs (Feldreparatur -1 % je Stufe auf den ganzen Auftrag, hoechstens 50 %) oder 25 "Unbekannt" (gemischt moeglich),
 //        Werft am Ort mit der Stufe des Schiffs (Warship01 3 / 02 5 / 03 9 / 04 7), Zeitschleife wie §66 (repair_jobs). Erst nach dem Klick beginnt eine Reparatur.
 //      GET /wreck/list: mein Bestand je Kolonie, offene Wrackfelder mit laufenden Bergungen, Konstanten fuer die Anzeige.
 // #####################################################################
@@ -14621,7 +14621,7 @@ const WRECK = {
     weights: [2500, 9000, 30000, 100000], unknownWeight: 4000,
     partsPerLoss: 0.5, colonyShare: 0.25, expiryHours: 168,
     minutesPerShip: 5, salvageShips: [1, 2],
-    repairCost: 10, repairUnknownUnits: 4, repairKnownUnits: 10, repairCutPerLevel: 0.02, repairMinCost: 6, yardReq: [3, 5, 9, 7],
+    repairCost: 10, repairUnknownUnits: 4, repairKnownUnits: 10, repairCutPerLevel: 1, repairCutMax: 50, salvageBonusPerLevel: 0.01, yardReq: [3, 5, 9, 7],
     npcDropLossesPerPart: 3, npcDropMax: 20, maxList: 200, maxRepairCount: 1000
 };
 function wreckEnabled() { return String(process.env.WRECKPARTS || 'off').toLowerCase() === 'on'; }
@@ -14679,15 +14679,19 @@ function wreckShipsNeeded(ships, weight) {
     }
     return Math.max(1, n);
 }
-// Reparaturkosten je Schiff (in Wrackteilen des Typs), gesenkt durch Feldreparatur
-function wreckRepairCost(reparaturLevel) {
-    const l = Math.max(0, Math.floor(Number(reparaturLevel) || 0));
-    return Math.max(WRECK.repairMinCost, Math.ceil(WRECK.repairCost * (1 - WRECK.repairCutPerLevel * l) - 1e-9));
+// Reparaturkosten eines ganzen Auftrags (in Wrackteilen des Typs). NEU 27.12.2026 (Altan): Feldreparatur spart 1 % je Stufe, gerechnet auf den Auftrag und dann aufgerundet
+// (vorher je Schiff gerundet, da brachte nur jede 5. Stufe etwas). Spiegel: CombatClientData.WreckRepairParts
+function wreckRepairKeep(reparaturLevel) { return 100 - Math.min(WRECK.repairCutMax, WRECK.repairCutPerLevel * Math.max(0, Math.floor(Number(reparaturLevel) || 0))); }
+function wreckRepairParts(count, reparaturLevel) { return Math.ceil(Math.max(0, count) * WRECK.repairCost * wreckRepairKeep(reparaturLevel) / 100); }
+// Truemmerbergung (Altan 27.12.2026): eine Bergungsflotte bringt je Stufe 1 % mehr Teile heim, als sie aus dem Feld nimmt (braucht keinen Laderaum)
+function wreckSalvageBonus(parts, recyclingLevel, rnd) {
+    const l = Math.max(0, Math.floor(Number(recyclingLevel) || 0));
+    return (parts || []).map(n => wreckRound(Math.max(0, Math.floor(Number(n) || 0)) * l * WRECK.salvageBonusPerLevel, rnd));
 }
 // Abbuchungsplan fuer 'count' Schiffe des Typs idx: erst Teile des Typs, den Rest mit Unbekannt (10 Einheiten = 1 bekanntes, 4 = 1 unbekanntes). null = nicht genug.
 function wreckRepairPlan(stockParts, idx, count, reparaturLevel) {
     if (!(idx >= 0 && idx < 4) || !(count >= 1)) return null;
-    const needUnits = count * wreckRepairCost(reparaturLevel) * WRECK.repairKnownUnits;
+    const needUnits = wreckRepairParts(count, reparaturLevel) * WRECK.repairKnownUnits;
     const known = Math.max(0, Math.floor(Number((stockParts || [])[idx]) || 0)), unk = Math.max(0, Math.floor(Number((stockParts || [])[4]) || 0));
     const useKnown = Math.min(known, Math.floor(needUnits / WRECK.repairKnownUnits));
     const restUnits = needUnits - useKnown * WRECK.repairKnownUnits;
@@ -14697,9 +14701,8 @@ function wreckRepairPlan(stockParts, idx, count, reparaturLevel) {
 }
 // Hoechste Anzahl Schiffe, die der Bestand hergibt (fuer die Anzeige)
 function wreckRepairMax(stockParts, idx, reparaturLevel) {
-    const per = wreckRepairCost(reparaturLevel) * WRECK.repairKnownUnits;
     const units = (Math.max(0, Number((stockParts || [])[idx]) || 0)) * WRECK.repairKnownUnits + (Math.max(0, Number((stockParts || [])[4]) || 0)) * WRECK.repairUnknownUnits;
-    return Math.floor(units / per);
+    return Math.floor(Math.floor(units / WRECK.repairKnownUnits) * 100 / (WRECK.repairCost * wreckRepairKeep(reparaturLevel)));
 }
 // §69-REINE-RECHNUNG-ENDE
 
@@ -14852,8 +14855,9 @@ async function wreckSalvageArrival(playFabId, commander, fleet, now) {
         await pool.query('INSERT INTO wreck_ops (fleet_id, coord, commander_id, commander_name, ships, started_at, ends_at, origin_coord) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (fleet_id) DO NOTHING',
             [fleet.fleetId, coord, Number(commander.commanderId), String(commander.visibleName || commander.commanderName || ''), workShips, now, new Date(now.getTime() + workMs), String(fleet.originCoord || '')]);
     } catch (e) { console.error('[Wrackteile] Bergungs-Anzeige nicht gespeichert:', e.message); }
-    await wreckShipmentAdd(rf.fleetId, commander.commanderId, fleet.originCoord, fit.take, new Date(rf.arrivalUtc));
-    await sendMail(commander, 'Wrackteile geborgen', `Flotte ${fleet.fleetId} birgt bei ${coord} mit ${workShips} Containerschiff(en) in ${workShips * WRECK.minutesPerShip} Minuten: ${wreckText(fit.take)}. Die Teile kommen mit der Rückflug-Flotte nach ${fleet.originCoord}.`, 1);   // LOCALIZE
+    const extra = wreckSalvageBonus(fit.take, commander.recycling, Math.random), extraSum = wreckSum(extra);
+    await wreckShipmentAdd(rf.fleetId, commander.commanderId, fleet.originCoord, wreckAddArr(fit.take, extra), new Date(rf.arrivalUtc));
+    await sendMail(commander, 'Wrackteile geborgen', `Flotte ${fleet.fleetId} birgt bei ${coord} mit ${workShips} Containerschiff(en) in ${workShips * WRECK.minutesPerShip} Minuten: ${wreckText(fit.take)}. Die Teile kommen mit der Rückflug-Flotte nach ${fleet.originCoord}.${extraSum > 0 ? `\nDank Trümmerbergung zusätzlich: ${wreckText(extra)}.` : ''}`, 1);   // LOCALIZE
     return rf;
 }
 
@@ -16153,11 +16157,10 @@ function towerTypeOf(id) {
     const i = TOWER_DEFS.findIndex(d => d.id === id);
     return i;
 }
-// Bauzeit-Faktor wie ShipyardRules.TimeFactor: 3 % je Gebaeudestufe ueber der Freischaltstufe (multiplikativ), 1 % je Stufe Ingenieurwesen, mindestens die Haelfte
+// Bauzeit-Faktor wie ShipyardRules.TimeFactor: 3 % je Gebaeudestufe ueber der Freischaltstufe (multiplikativ) und 1 % je Stufe Ingenieurwesen, seit 27.12.2026 jeder fuer sich hoechstens 50 %
 function towerTimeFactor(level, reqLevel, eng) {
     const over = Math.max(0, Math.floor(Number(level) || 0) - Math.max(1, reqLevel));
-    const f = Math.pow(1 - TOWER_B.werftBonus, over) * (1 - TOWER_B.engBonus * Math.max(0, Math.floor(Number(eng) || 0)));
-    return Math.max(TOWER_B.minTimeFactor, f);
+    return Math.max(TOWER_B.minTimeFactor, Math.pow(1 - TOWER_B.werftBonus, over)) * Math.max(TOWER_B.minTimeFactor, 1 - TOWER_B.engBonus * Math.max(0, Math.floor(Number(eng) || 0)));
 }
 function towerDuration(type, level, eng) {
     const d = TOWER_DEFS[type];
