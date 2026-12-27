@@ -1528,6 +1528,9 @@ async function initDatabase() {
                 [row[0], row[3], row[1], previous, row[6]]
             );
         }
+        // Namen der Schiffspakete (nur aeltere Spielversionen zeigen sie an) auf den aktuellen Inhalt bringen
+        for (const packId of Object.keys(SHOP_FLEET_PACKS))
+            await pool.query("UPDATE shop_items SET display_name = $2 WHERE item_id = $1 AND reward_kind = 'fleetpack'", [packId, SHOP_FLEET_PACKS[packId].name]);
         const shopShipRows = await pool.query("SELECT item_id, cost_icc FROM shop_items WHERE active = true AND (category = 'flotten' OR item_id LIKE 'crate_%ship%') ORDER BY item_id");
         console.log('[Shop] Schiffspreise in VC: ' + shopShipRows.rows.map(s => s.item_id + '=' + s.cost_icc).join(', '));
 
@@ -6528,10 +6531,13 @@ app.get('/shop/items', async (req, res) => {
         const result = await pool.query(
             'SELECT * FROM shop_items WHERE active = true ORDER BY category, cost_icc'
         );
-        // Schiffspakete: Inhalt zum Anzeigen mitschicken
+        // Schiffspakete: Inhalt, Zugabe und Vergleichswert zum Anzeigen mitschicken
+        const parts = list => list.map(([kind, index, count]) => ({ kind, index, count }));
         const items = result.rows.map(row => {
-            const contents = shopFleetPackContents(row);
-            return contents ? Object.assign({}, row, { contents: contents.map(([kind, index, count]) => ({ kind, index, count })) }) : row;
+            const pack = shopFleetPack(row);
+            if (!pack) return row;
+            const extra = shopFleetPackValue(pack.extras);
+            return Object.assign({}, row, { contents: parts(pack.contents), extras: parts(pack.extras), single_vc: shopFleetPackValue(pack.contents) + extra, bonus_percent: Math.round(extra / row.cost_icc * 100) });
         });
         res.json({ success: true, items });
     } catch (error) {
@@ -13965,22 +13971,32 @@ function shopShipIccPrice(kind, index, count) {
 }
 
 // SCHIFFSPAKETE (27.12.2026, Altan): mehrere Schiffe in einem Kauf, geliefert auf den gewaehlten Planeten. reward_kind 'fleetpack'; der Inhalt steht
-// NUR hier (der Client bekommt ihn mit GET /shop/items zum Anzeigen). Preis = Summe der Einzelpreise. [Art, Index, Anzahl], wertvollstes Schiff zuerst.
+// NUR hier (der Client bekommt ihn mit GET /shop/items zum Anzeigen). Preis = Summe der Einzelpreise von "contents"; "extras" gibt es gratis dazu:
+// je groesser das Paket, desto mehr (500 VC +15 %, 1.000 VC +20 %, 1.500 VC +25 %, 2.000 VC +30 %). [Art, Index, Anzahl], wertvollstes Schiff zuerst.
 const SHOP_FLEET_PACKS = {
-    pack_wespen:  { name: 'Wespen-Paket: 100 Wespen', contents: [['warship', 0, 100]] },
-    pack_jaeger:  { name: 'Jäger-Mix: 5 Drachenbiss, 10 Sturm-Falken, 35 Wespen', contents: [['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]] },
-    pack_mix:     { name: 'Schiff-Mix: 1 Eisenbär, 5 Drachenbiss, 10 Sturm-Falken, 35 Wespen', contents: [['warship', 3, 1], ['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]] },
-    pack_siedler: { name: 'Siedler-Paket: 2 Kolonisationsschiffe, 20 Containerschiffe', contents: [['ship', 3, 2], ['ship', 1, 20]] }
+    pack_admiral: { name: 'Admirals-Flotte: 4 Eisenbären, 6 Drachenbiss, 10 Sturm-Falken, 48 Wespen', contents: [['warship', 3, 3], ['warship', 2, 6], ['warship', 1, 10], ['warship', 0, 28]], extras: [['warship', 3, 1], ['warship', 0, 20]] },
+    pack_geschwader: { name: 'Kampfgeschwader: 2 Eisenbären, 10 Drachenbiss, 20 Sturm-Falken, 45 Wespen', contents: [['warship', 3, 2], ['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]], extras: [['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 10]] },
+    pack_mix:     { name: 'Schiff-Mix: 1 Eisenbär, 5 Drachenbiss, 15 Sturm-Falken, 60 Wespen', contents: [['warship', 3, 1], ['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]], extras: [['warship', 1, 5], ['warship', 0, 25]] },
+    pack_konvoi:  { name: 'Handelskonvoi: 160 Containerschiffe, 10 Sturm-Falken, 50 Wespen', contents: [['ship', 1, 120], ['warship', 1, 10], ['warship', 0, 50]], extras: [['ship', 1, 40]] },
+    pack_jaeger:  { name: 'Jäger-Mix: 6 Drachenbiss, 10 Sturm-Falken, 43 Wespen', contents: [['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]], extras: [['warship', 2, 1], ['warship', 0, 8]] },
+    pack_wespen:  { name: 'Wespen-Paket: 115 Wespen', contents: [['warship', 0, 100]], extras: [['warship', 0, 15]] },
+    pack_siedler: { name: 'Siedler-Paket: 2 Kolonisationsschiffe, 35 Containerschiffe', contents: [['ship', 3, 2], ['ship', 1, 20]], extras: [['ship', 1, 15]] }
 };
 
+function shopFleetPackValue(list) { return list.reduce((sum, [kind, index, count]) => sum + shopShipIccPrice(kind, index, 1) * count, 0); }
+
 function shopFleetPackPrice(packId) {
-    return SHOP_FLEET_PACKS[packId].contents.reduce((sum, [kind, index, count]) => sum + shopShipIccPrice(kind, index, 1) * count, 0);
+    return shopFleetPackValue(SHOP_FLEET_PACKS[packId].contents);
 }
 
-// Inhalt eines Angebots als Liste [Art, Index, Anzahl]; null = kein (bekanntes) Paket
+function shopFleetPack(item) {
+    return item && item.reward_kind === 'fleetpack' && Object.prototype.hasOwnProperty.call(SHOP_FLEET_PACKS, item.item_id) ? SHOP_FLEET_PACKS[item.item_id] : null;
+}
+
+// Alles, was ein Paket liefert (Inhalt + Zugabe) als Liste [Art, Index, Anzahl]; null = kein (bekanntes) Paket
 function shopFleetPackContents(item) {
-    if (!item || item.reward_kind !== 'fleetpack' || !Object.prototype.hasOwnProperty.call(SHOP_FLEET_PACKS, item.item_id)) return null;
-    return SHOP_FLEET_PACKS[item.item_id].contents;
+    const pack = shopFleetPack(item);
+    return pack ? pack.contents.concat(pack.extras) : null;
 }
 
 // Rohstoffe (Pakete, Kleine Kisten): nur Materialwert, auf ganze ICC aufgerundet (mindestens 1)
