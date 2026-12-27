@@ -10264,7 +10264,7 @@ const RESEARCH62_FIELDS = { 0: 'ress01', 1: 'ress02', 2: 'ress03', 3: 'ress04', 
     21: 'wirtschaftslehre', 22: 'militaertechnik', 23: 'zivileraumfahrt' };
 const RESEARCH62_NAMES = { 0: 'Fusionsmeiler', 1: 'Kryo-Extraktion', 2: 'Erzschmiede', 3: 'Präzisionsfertigung', 4: 'Clearing-Netz', 5: 'Railgun-Ballistik', 6: 'Zielsuchtechnik',
     7: 'Plasma-Optik', 8: 'Verbundpanzerung', 9: 'Abfangsysteme', 10: 'Schildmatrix', 11: 'Orbitalantrieb', 12: 'Fusionsantrieb', 13: 'Aether-Antrieb', 14: 'Raumfaltung',
-    15: 'Trümmerbergung', 16: 'Feldreparatur', 17: 'Habitatentwicklung', 18: 'Verwaltung', 19: 'Architektur', 20: 'Ingenieurswesen', 21: 'Wirtschaftslehre',
+    15: 'Trümmerbergung', 16: 'Feldreparatur', 17: 'Habitatentwicklung', 18: 'Kolonienverwaltung', 19: 'Architektur', 20: 'Ingenieurswesen', 21: 'Wirtschaftslehre',
     22: 'Militärtechnik', 23: 'Zivile Raumfahrt' };
 // Typ -> [[Voraussetzung, Stufe der Voraussetzung, die freischaltet]]
 const RESEARCH62_PARENTS = {
@@ -10273,8 +10273,8 @@ const RESEARCH62_PARENTS = {
     17: [[18, 1]], 19: [[18, 1]],
     5: [[22, 1]], 6: [[5, 3]], 7: [[6, 5]],
     8: [[22, 1]], 9: [[8, 3]], 10: [[9, 5]],
-    20: [[22, 1]], 15: [[20, 3]], 16: [[15, 5]],
-    11: [[23, 1]], 12: [[11, 3]], 13: [[12, 5]], 14: [[13, 7]]
+    11: [[23, 1]], 12: [[11, 3]], 13: [[12, 5]], 14: [[13, 7]],
+    20: [[23, 1]], 15: [[20, 3]], 16: [[15, 5]]   // seit 27.12.2026 (Altan) Reiter Technologie, vorher an der Militaertechnik
 };
 const RESEARCH62_MAX_AHEAD = 3;   // hoechstens so viele Stufen ueber der Voraussetzung
 // UEBERGANG 26.12.2026: alter Baum (15.11.2026), nur noch fuer Forschungen, die vor diesem Zeitpunkt gestartet wurden. Danach kann der Block RESEARCH62_OLD_* weg.
@@ -10356,8 +10356,15 @@ function research62OldTreeOk(commander, type, level) {
     if (core !== undefined && research62Level(commander, core) < 1) return false;
     return (RESEARCH62_OLD_PARENTS[type] || []).every(([p, off]) => research62Level(commander, p) >= Math.max(1, level - off));
 }
-// Baum vom 26.12.2026: Architektur hing noch an der Habitatentwicklung (ab Stufe 3)
+// Baum vom 26.12.2026: Architektur hing noch an der Habitatentwicklung (ab Stufe 3), Ingenieurswesen samt Truemmerbergung und Feldreparatur an der Militaertechnik (22)
 function research62Tree1226Ok(commander, type, level) {
+    if (type === 20 || type === 15 || type === 16) {
+        const lv = t => research62Level(commander, t), ahead = level - RESEARCH62_MAX_AHEAD;
+        if (lv(22) < 1) return false;
+        if (type === 20) return lv(22) >= ahead;
+        if (type === 15) return lv(20) >= Math.max(3, ahead);
+        return lv(20) >= 3 && lv(15) >= Math.max(5, ahead);
+    }
     return type === 19 && research62Level(commander, 18) >= 1 && research62Level(commander, 17) >= Math.max(3, level - RESEARCH62_MAX_AHEAD);
 }
 // null = in Ordnung, sonst { code, text }
