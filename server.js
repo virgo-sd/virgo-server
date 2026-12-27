@@ -8523,7 +8523,7 @@ function getCapacityMultiplier(level) {
 // =====================================================================
 // WIRTSCHAFT-KATALOG-START (erzeugt von Tools/Wirtschaft/sync_wirtschaft.js - NICHT von Hand aendern)
 const ECON_STORAGE_DAYS = 7;                         // Lager = so viele Tagesertraege
-const ECON_SHIP_BUILD_MINUTES = {"warship":{"0":300,"1":360,"2":420,"3":1800},"ship":{"1":120,"3":0.25}};   // Bauzeit je Schiff in Minuten (Basis aus den Schiffs-Assets, ohne Werft-Bonus) - Grundlage des ICC-Zeitaufschlags
+const ECON_SHIP_BUILD_MINUTES = {"warship":{"0":45,"1":120,"2":360,"3":1680},"ship":{"1":120,"3":0.25}};   // Bauzeit je Schiff in Minuten (Basis aus den Schiffs-Assets, ohne Werft-Bonus) - Grundlage des ICC-Zeitaufschlags
 const ECON_MAX_BUILDING_LEVEL = 18;                  // alle anderen Gebaeude
 const ECON_MAIN_MAX_LEVEL = 50;                      // Kommandozentrum (0) und die vier Minen (1-4), Altan 25.12.2026; Labor (6) und Schatzkammer (12) seit 26.12.2026
 const ECON_YARD_MAX_LEVEL = 25;                      // Werft (5) und Orbitale Verteidigung (11), Altan 26.12.2026
@@ -12684,10 +12684,10 @@ const MARKET_VALUE_WEIGHT = [24, 16, 12, 16, 48];
 const MARKET_RESOURCE_NAMES = ['Energie', 'H2', 'Metalle', 'Werkzeuge', 'ICC']; // wie ResourceNames.cs im Client
 
 // Baukosten (Ress01-05) der handelbaren Schiffe - MUSS manuell synchron mit den Unity-Assets gehalten werden
-// (Assets/Ship Assets/*.asset, Stand 04.10.2026), wie BUILDING_ECONOMY. Daraus wird der Warenwert berechnet.
+// (Assets/Ship Assets/*.asset, Stand 27.12.2026: Altans feste Baukosten, Warenwert Warship01-04 = 500 / 1.500 / 3.500 / 50.000 ICC = 1:3:7:100 wie die Kampfkraft), wie BUILDING_ECONOMY. Daraus wird der Warenwert berechnet.
 const MARKET_SHIP_COSTS = {
-    warship: { 0: [220, 330, 3080, 330, 25], 1: [990, 2480, 4620, 2480, 75], 2: [5390, 4620, 6160, 5780, 175], 3: [55000, 82500, 110000, 82500, 2500] },
-    ship:    { 1: [500, 350, 15000, 7500, 0], 3: [15000, 30000, 17500, 12500, 1000] }   // 1 = Containerschiff, 3 = Kolonisationsschiff
+    warship: { 0: [40, 60, 1500, 195, 20], 1: [95, 125, 2900, 1950, 35], 2: [970, 1005, 4950, 3950, 125], 3: [30125, 29950, 45750, 37550, 1000] },
+    ship:    { 1: [500, 350, 15000, 7500, 0], 3: [12500, 25000, 9500, 8750, 125] }   // 1 = Containerschiff, 3 = Kolonisationsschiff
 };
 const MARKET_SHIP_NAMES = {
     // NEU 21.10.2026: volle Namen wie in den Schiffs-Assets (Name + Baureihe), damit Mails/Berichte ueberall dasselbe zeigen wie das Spiel (Regel: ingame immer derselbe Name)
