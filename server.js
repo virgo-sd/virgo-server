@@ -1481,12 +1481,14 @@ async function initDatabase() {
             ['crate_warship_3', 'Schiffskiste Sternkreuzer',  'gegenstaende', shopShipIccPrice('warship', 3, 1), 'inventory', 0, 1],
             // NEU 21.10.2026 (Nutzer): SCHIFFSKISTEN-PAKETE = so viele Jaeger, wie in einen Warship04 passen (20 Slots): feste Preise, in etwa 8,2-8,5 EUR.
             // item_id = <Inventar-Gegenstand>_x<Anzahl>; reward_amount = Kisten je Kauf (shopInventoryItemId liest den Gegenstand aus der Kennung).
-            ['crate_warship_2_x6',  '6x Schiffskiste Kosmosjaeger', 'gegenstaende', 829, 'inventory', 0, 6],     // 8,29 EUR (22.10.2026: 6 statt 5 Kisten - naeher an der Formel)
-            ['crate_warship_1_x10', '10x Schiffskiste Raumjaeger',  'gegenstaende', 839, 'inventory', 0, 10],    // 8,39 EUR
-            ['crate_warship_0_x20', '20x Schiffskiste Orbitaljaeger', 'gegenstaende', 849, 'inventory', 0, 20],  // 8,49 EUR
+            ['crate_warship_2_x6',  '6x Schiffskiste Kosmosjaeger', 'gegenstaende', shopShipIccPrice('warship', 2, 6), 'inventory', 0, 6],     // 27.12.2026: Einzelpreis x Anzahl (vorher fest 829)
+            ['crate_warship_1_x10', '10x Schiffskiste Raumjaeger',  'gegenstaende', shopShipIccPrice('warship', 1, 10), 'inventory', 0, 10],    // vorher fest 839
+            ['crate_warship_0_x20', '20x Schiffskiste Orbitaljaeger', 'gegenstaende', shopShipIccPrice('warship', 0, 20), 'inventory', 0, 20],  // vorher fest 849
             ['crate_ship_1',    'Schiffskiste Containerschiff',  'gegenstaende', shopShipIccPrice('ship', 1, 1),    'inventory', 0, 1],
             ['crate_ship_3',    'Schiffskiste Kolonisationsschiff', 'gegenstaende', shopShipIccPrice('ship', 3, 1),   'inventory', 0, 1]
         ];
+        for (const packId of Object.keys(SHOP_FLEET_PACKS))   // 27.12.2026: Schiffspakete
+            defaultShopItems.push([packId, SHOP_FLEET_PACKS[packId].name, 'flotten', shopFleetPackPrice(packId), 'fleetpack', 0, 1]);
         for (const row of defaultShopItems) {
             await pool.query(
                 `INSERT INTO shop_items (item_id, display_name, category, cost_icc, reward_kind, reward_index, reward_amount)
@@ -1510,11 +1512,13 @@ async function initDatabase() {
             // Flotten-Angebote: frueher pauschal 250 ICC, danach (gleicher Tag) die Paketpreise 14.569 / 31.339 / 24.209 / 6.469 / 26.479 / 10.819
             // 21.10.2026: Aufschlag 10 -> 0,1 (Preise ca. /100); als "frueher" gelten auch die Preise vom 04.10. (149/629/2.429/6.469/2.649/10.819) und die Zwischenstaende vom 21.10. (1.019/4.369/16.849/45.009)
             // 21.10.2026 spaet: Zeitaufschlag (1 ICC je 5 Min.) - als frueher gelten auch 9/19/39/459/29 (Zwischenstand "2 Nullen weg")
-            fleet_warship01: [250, 14569, 149, 1019, 9], fleet_warship02: [250, 31339, 629, 4369, 19], fleet_warship03: [250, 24209, 2429, 16849, 39], fleet_warship04: [250, 6469, 45009, 459], fleet_ship01: [250, 26479, 2649, 29], fleet_ship03: [250, 10819],
+            // 27.12.2026 (Altan): 100 ICC Warenwert = 1 VC - als frueher gelten auch 69/89/119/819/59/109 und die festen Paketpreise 829/839/849
+            fleet_warship01: [250, 14569, 149, 1019, 9, 69], fleet_warship02: [250, 31339, 629, 4369, 19, 89], fleet_warship03: [250, 24209, 2429, 16849, 39, 119], fleet_warship04: [250, 6469, 45009, 459, 819], fleet_ship01: [250, 26479, 2649, 29, 59], fleet_ship03: [250, 10819, 109],
+            crate_warship_2_x6: [829], crate_warship_1_x10: [839], crate_warship_0_x20: [849],
             ress00: [100], ress01: [100], ress02: [100], ress03: [100], ress04: [100],
             item_ship05: [1000],
             crate_res_0: [200, 100, 10], crate_res_1: [134, 100, 10], crate_res_2: [100, 10], crate_res_3: [134, 100, 10], crate_res_4: [400, 100, 10],   // 10 = Preis bis 08.11.2026 (vor dem Halbieren)
-            crate_warship_0: [15, 149, 1019, 9], crate_warship_1: [63, 629, 4369, 19], crate_warship_2: [242, 2429, 16849, 39], crate_warship_3: [647, 6469, 45009, 459], crate_ship_1: [265, 2649, 29], crate_ship_3: [1082, 10819]
+            crate_warship_0: [15, 149, 1019, 9], crate_warship_1: [63, 629, 4369, 19], crate_warship_2: [242, 2429, 16849, 39], crate_warship_3: [647, 6469, 45009, 459, 819], crate_ship_1: [265, 2649, 29, 59], crate_ship_3: [1082, 10819, 109]
         };
         for (const row of defaultShopItems) {
             const previous = shopPreviousSeedCosts[row[0]];
@@ -1524,6 +1528,8 @@ async function initDatabase() {
                 [row[0], row[3], row[1], previous, row[6]]
             );
         }
+        const shopShipRows = await pool.query("SELECT item_id, cost_icc FROM shop_items WHERE active = true AND (category = 'flotten' OR item_id LIKE 'crate_%ship%') ORDER BY item_id");
+        console.log('[Shop] Schiffspreise in VC: ' + shopShipRows.rows.map(s => s.item_id + '=' + s.cost_icc).join(', '));
 
         // NEU (20.10.2026): Keine internen Kennungen ("(Warship01)", "(Ship03)") mehr in Shop-Namen (Regel: ingame nur Namen). Nur Zeilen mit dem alten Standardnamen.
         const shopNameFixes = [["1x Orbitaljaeger (Warship01)","1x Orbitaljaeger"],["1x Raumjaeger (Warship02)","1x Raumjaeger"],["1x Kosmosjaeger (Warship03)","1x Kosmosjaeger"],["1x Sternkreuzer (Warship04)","1x Sternkreuzer"],["1x Containerschiff (Ship01)","1x Containerschiff"],["1x Kolonisationsschiff (Ship03)","1x Kolonisationsschiff"],["1x Kernbombe (Ship05)","1x Kernbombe"],["Schiffskiste Orbitaljaeger (Warship01)","Schiffskiste Orbitaljaeger"],["Schiffskiste Raumjaeger (Warship02)","Schiffskiste Raumjaeger"],["Schiffskiste Kosmosjaeger (Warship03)","Schiffskiste Kosmosjaeger"],["Schiffskiste Sternkreuzer (Warship04)","Schiffskiste Sternkreuzer"],["Schiffskiste Containerschiff (Ship01)","Schiffskiste Containerschiff"],["Schiffskiste Kolonisationsschiff (Ship03)","Schiffskiste Kolonisationsschiff"]];
@@ -6522,7 +6528,12 @@ app.get('/shop/items', async (req, res) => {
         const result = await pool.query(
             'SELECT * FROM shop_items WHERE active = true ORDER BY category, cost_icc'
         );
-        res.json({ success: true, items: result.rows });
+        // Schiffspakete: Inhalt zum Anzeigen mitschicken
+        const items = result.rows.map(row => {
+            const contents = shopFleetPackContents(row);
+            return contents ? Object.assign({}, row, { contents: contents.map(([kind, index, count]) => ({ kind, index, count })) }) : row;
+        });
+        res.json({ success: true, items });
     } catch (error) {
         console.error('[Server] shop/items GET Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -6559,6 +6570,11 @@ app.post('/shop/purchase', async (req, res) => {
         if (item.reward_kind === 'inventory')
             return await shopPurchaseInventoryItem(req, res, item, quantity);
 
+        // 27.12.2026: was der Kauf liefert, als Liste [Art, Index, Anzahl] - ein Eintrag bei Einzelangeboten, mehrere bei Schiffspaketen
+        const contents = item.reward_kind === 'fleetpack' ? shopFleetPackContents(item) : [[item.reward_kind, item.reward_index, item.reward_amount]];
+        if (!contents || !contents.every(c => c[0] === 'resource' || c[0] === 'warship' || c[0] === 'ship'))
+            return res.status(404).json({ success: false, error: 'Dieser Artikel ist nicht verfügbar.' });
+
         const planetKey = 'planet_' + targetCoord.replace(/:/g, '_');
 
         // Beides in EINEM PlayFab-Aufruf laden.
@@ -6586,22 +6602,24 @@ app.post('/shop/purchase', async (req, res) => {
         await iccGuard(playFabId, commander); // ICC-Waechter (§28): unerklaerte ICC-Erhoehung verwerfen
 
         const totalCost = item.cost_icc * quantity;
-        const totalReward = item.reward_amount * quantity;
 
         if (commander.accountResources[4] < totalCost)
             return res.status(400).json({
                 success: false, error: 'Nicht genug VC', iccBalance: commander.accountResources[4]
             });
 
-        if (item.reward_kind === 'resource') {
-            if (!planet.ressources || planet.ressources.length < 5) planet.ressources = [0, 0, 0, 0, 0];
-            planet.ressources[item.reward_index] = Math.min(SHOP_RESOURCE_CAP, planet.ressources[item.reward_index] + totalReward);
-        } else if (item.reward_kind === 'warship') {
-            if (!planet.warships || planet.warships.length < 10) planet.warships = new Array(10).fill(0);
-            planet.warships[item.reward_index] += totalReward;
-        } else if (item.reward_kind === 'ship') {
-            if (!planet.ships || planet.ships.length < 6) planet.ships = new Array(6).fill(0);
-            planet.ships[item.reward_index] += totalReward;
+        for (const [kind, index, count] of contents) {
+            const amount = count * quantity;
+            if (kind === 'resource') {
+                if (!planet.ressources || planet.ressources.length < 5) planet.ressources = [0, 0, 0, 0, 0];
+                planet.ressources[index] = Math.min(SHOP_RESOURCE_CAP, planet.ressources[index] + amount);
+            } else if (kind === 'warship') {
+                if (!planet.warships || planet.warships.length < 10) planet.warships = new Array(10).fill(0);
+                planet.warships[index] += amount;
+            } else {
+                if (!planet.ships || planet.ships.length < 6) planet.ships = new Array(6).fill(0);
+                planet.ships[index] += amount;
+            }
         }
 
         commander.accountResources[4] -= totalCost;
@@ -6618,8 +6636,8 @@ app.post('/shop/purchase', async (req, res) => {
         await iccTrustSet(playFabId, commander.accountResources[4]);
 
         // NEU 08.11.2026 (§58): Pakete mit Rohstoffen/Schiffen sind Geschenke des Servers -> Geschenk-Anteil
-        if (item.reward_kind === 'resource' || item.reward_kind === 'warship' || item.reward_kind === 'ship') {
-            try { await giftShareAdd(shopCaller.commanderId, item.reward_kind, item.reward_index, totalReward); }
+        for (const [kind, index, count] of contents) {
+            try { await giftShareAdd(shopCaller.commanderId, kind, index, count * quantity); }
             catch (giftError) { console.error('[Geschenk-Anteil] Shop: Eintrag fehlgeschlagen (Commander ' + shopCaller.commanderId + '):', giftError.message); }
         }
 
@@ -13935,20 +13953,34 @@ function inventoryCrateCode(itemId) {
 // NEU 21.10.2026 (Nutzer, spaet): EINE Skala fuer alles im Shop. 100 ICC = 1 EUR. WERTPAKET = 500 ICC = 5 EUR = 6,0 Mio Wertpunkte = 500.000 Metalle /
 // 375.000 Wasserstoff / 375.000 Werkzeuge / 250.000 Energie / 125.000 Credits -> 12.000 Wertpunkte je ICC (SHOP_ICC_VALUE_POINTS).
 //   Rohstoffe/Kisten: nur Materialwert (Kleine Kiste = 120.000 Punkte = 10 ICC), etwas aufgerundet.
-//   Schiffe: Materialwert + ZEITAUFSCHLAG fuer die gesparte Bauzeit: 1 ICC (= 1 Cent) je 5 Minuten Bauzeit am Dock (ECON_SHIP_BUILD_MINUTES, aus den
+//   Schiffe: BIS 27.12.2026 Materialwert + ZEITAUFSCHLAG fuer die gesparte Bauzeit: 1 ICC (= 1 Cent) je 5 Minuten Bauzeit am Dock (ECON_SHIP_BUILD_MINUTES, aus den
 //   Schiffs-Assets, ohne Werft-Bonus), dann auf eine 9 am Ende aufgerundet. Vorher: 1.200 Punkte je ICC (Kisten 100 ICC) und fuer Schiffe x10 bzw. (bis 21.10.) x0,1.
 const SHOP_ICC_VALUE_POINTS     = 12000;
-const SHOP_TIME_MINUTES_PER_ICC = 5;
-
-function shopRetailRoundUp9(value) {
-    const n = Math.ceil(value - 1e-9);
-    if (n <= 9) return 9;
-    return Math.ceil((n - 9) / 10) * 10 + 9;
-}
+// SEIT 27.12.2026 (Altan): Schiffe kosten im Virgo-Shop im Verhaeltnis zum Warenwert: Sternkreuzer = 50.000 ICC = 500 VC = 5 EUR, also
+// 100 ICC Warenwert (4.800 Wertpunkte) = 1 VC = 1 Cent. Kein Zeitaufschlag und keine 9 am Ende mehr. Gilt fuer Einzelschiffe, Schiffskisten und Pakete.
+const SHOP_SHIP_POINTS_PER_VC = 4800;
 
 function shopShipIccPrice(kind, index, count) {
-    const minutes = (ECON_SHIP_BUILD_MINUTES[kind] && ECON_SHIP_BUILD_MINUTES[kind][index]) || 0;
-    return shopRetailRoundUp9(marketValuePerUnit(kind, index) * count / SHOP_ICC_VALUE_POINTS + minutes * count / SHOP_TIME_MINUTES_PER_ICC);
+    return Math.max(1, Math.round(marketValuePerUnit(kind, index) * count / SHOP_SHIP_POINTS_PER_VC));
+}
+
+// SCHIFFSPAKETE (27.12.2026, Altan): mehrere Schiffe in einem Kauf, geliefert auf den gewaehlten Planeten. reward_kind 'fleetpack'; der Inhalt steht
+// NUR hier (der Client bekommt ihn mit GET /shop/items zum Anzeigen). Preis = Summe der Einzelpreise. [Art, Index, Anzahl], wertvollstes Schiff zuerst.
+const SHOP_FLEET_PACKS = {
+    pack_wespen:  { name: 'Wespen-Paket: 100 Wespen', contents: [['warship', 0, 100]] },
+    pack_jaeger:  { name: 'Jäger-Mix: 5 Drachenbiss, 10 Sturm-Falken, 35 Wespen', contents: [['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]] },
+    pack_mix:     { name: 'Schiff-Mix: 1 Eisenbär, 5 Drachenbiss, 10 Sturm-Falken, 35 Wespen', contents: [['warship', 3, 1], ['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]] },
+    pack_siedler: { name: 'Siedler-Paket: 2 Kolonisationsschiffe, 20 Containerschiffe', contents: [['ship', 3, 2], ['ship', 1, 20]] }
+};
+
+function shopFleetPackPrice(packId) {
+    return SHOP_FLEET_PACKS[packId].contents.reduce((sum, [kind, index, count]) => sum + shopShipIccPrice(kind, index, 1) * count, 0);
+}
+
+// Inhalt eines Angebots als Liste [Art, Index, Anzahl]; null = kein (bekanntes) Paket
+function shopFleetPackContents(item) {
+    if (!item || item.reward_kind !== 'fleetpack' || !Object.prototype.hasOwnProperty.call(SHOP_FLEET_PACKS, item.item_id)) return null;
+    return SHOP_FLEET_PACKS[item.item_id].contents;
 }
 
 // Rohstoffe (Pakete, Kleine Kisten): nur Materialwert, auf ganze ICC aufgerundet (mindestens 1)
