@@ -7976,7 +7976,7 @@ async function serverTickHandler(req, res) {
                     new Date(commander.activeResearch.endTimeUtc) <= now) {
                     // 26.12.2026 (Altan): die Kopplung Verwaltung/Habitatentwicklung ist aufgehoben, fuer beide gilt der Techtree aus §62
                     const rType = commander.activeResearch.type, rLevel = commander.activeResearch.targetLevel;
-                    if (rLevel > RESEARCH_MAX_LEVEL) {   // NEU 13.11.2026 (Nutzer): Forschungen enden bei Stufe 18 (Alpha), auch gegen manipulierte Clients
+                    if (rLevel > research62MaxLevel(rType)) {   // Reiter Wirtschaft bis 50 (Altan 27.12.2026), alle anderen bis 18, auch gegen manipulierte Clients
                         console.warn(`[Forschung] Obergrenze: Commander ${commander.commanderId} Typ ${rType} Stufe ${rLevel} - verworfen`);
                     } else {
                         // NEU 15.11.2026 (§62): Techtree, in der Alpha gesperrte Forschung, Mindest-Forschungszeit
@@ -8688,15 +8688,15 @@ const IRON_RESERVE_PER_LEVEL  = 1000;
 // erbeutet werden (gilt fuer Spieler UND Piraten). Zusaetzlich zur Reserve oben (IRON_RESERVE) und zur
 // Tragkapazitaet. Grundwert — spaeter durch Forschung/Lagergebaeude veraenderbar.
 const LOOT_MAX_SHARE          = 0.33;
-// NEU 03.12.2026 (K0, Altan: Wirtschaftslehre schuetzt, Militaertechnik beutet mehr; die Schatzkammer schuetzt auch auf Kolonien). Schalter LOOT_RULES=on (Render-Variable, Standard AUS = alte Regel).
-//   Geschuetzter Anteil der Rohstoffe eines Planeten = mit Schatzkammer 30 % + 1 % je Stufe (seit 26.12.2026, vorher 4 % je Stufe) + 0,5 % je Stufe Wirtschaftslehre des Besitzers, hoechstens 80 %. Gilt nicht zusaetzlich zur Eisenreserve der Kommandozentrale,
+// NEU 03.12.2026 (K0, Altan: Militaertechnik beutet mehr; die Schatzkammer schuetzt auch auf Kolonien). Schalter LOOT_RULES=on (Render-Variable, Standard AUS = alte Regel).
+//   Geschuetzter Anteil der Rohstoffe eines Planeten = mit Schatzkammer 30 % + 1 % je Stufe (seit 26.12.2026, vorher 4 % je Stufe), hoechstens 80 %. Die Wirtschaftslehre schuetzt seit 27.12.2026 nicht mehr (Tier 1 hat keine eigene Wirkung). Gilt nicht zusaetzlich zur Eisenreserve der Kommandozentrale,
 //   sondern ersetzt sie, wenn sie groesser ist (der groessere Schutz gilt).
 //   Beuteanteil je Angriff = Grundanteil x (1 + 1 % je Stufe Militaertechnik des Angreifers): Raub 33 %, Raub im Krieg 40 %, Vernichtung/Belagerung 50 % (die beiden letzten kommen mit K4/K5).
-const LOOT_RULES = { baseShare: 0.33, warShare: 0.40, annihilationShare: 0.50, militaryPerLevel: 0.01, protTreasuryBase: 0.30, protPerTreasuryLevel: 0.01, protPerEconomics: 0.005, protMax: 0.80 };
+const LOOT_RULES = { baseShare: 0.33, warShare: 0.40, annihilationShare: 0.50, militaryPerLevel: 0.01, protTreasuryBase: 0.30, protPerTreasuryLevel: 0.01, protMax: 0.80 };
 function lootRulesEnabled() { return String(process.env.LOOT_RULES || 'off').toLowerCase() === 'on'; }
-function lootProtectedShare(treasuryLevel, wirtschaftslehre) {
-    const t = Math.max(0, Math.floor(Number(treasuryLevel) || 0)), w = Math.max(0, Math.floor(Number(wirtschaftslehre) || 0));
-    return Math.min(LOOT_RULES.protMax, (t > 0 ? LOOT_RULES.protTreasuryBase + LOOT_RULES.protPerTreasuryLevel * t : 0) + LOOT_RULES.protPerEconomics * w);
+function lootProtectedShare(treasuryLevel) {
+    const t = Math.max(0, Math.floor(Number(treasuryLevel) || 0));
+    return Math.min(LOOT_RULES.protMax, t > 0 ? LOOT_RULES.protTreasuryBase + LOOT_RULES.protPerTreasuryLevel * t : 0);
 }
 function lootShareFor(mode, militaertechnik) {
     const base = mode === 'annihilation' ? LOOT_RULES.annihilationShare : (mode === 'raidWar' ? LOOT_RULES.warShare : LOOT_RULES.baseShare);
@@ -9678,12 +9678,12 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             totalCargo = Math.max(0, totalCargo - attackFleets[0].wreckLoad); attackFleets[0].room = totalCargo;
         }
 
-        // NEU 03.12.2026 (K0): Beute-Regeln (Schatzkammer + Wirtschaftslehre schuetzen, Militaertechnik beutet mehr, Krieg mehr) - nur gegen echte Spieler und mit LOOT_RULES=on
+        // NEU 03.12.2026 (K0): Beute-Regeln (die Schatzkammer schuetzt, Militaertechnik beutet mehr, Krieg mehr) - nur gegen echte Spieler und mit LOOT_RULES=on
         let lootProt = 0, lootShare = LOOT_MAX_SHARE;
         if (lootRulesEnabled() && !npcCtx && !expelMode && defenderCommander && ownerInfo && Number(ownerInfo.ownerCommanderId) >= 1000000) {
             try {
                 const warNow = rulesInput ? rulesInput.mode === 'raidWar' : await combatWarBetween(attackerCommander.commanderId, ownerInfo.ownerCommanderId);
-                lootProt = lootProtectedShare(treasuryLevelOf(defenderPlanet), defenderCommander.wirtschaftslehre);
+                lootProt = lootProtectedShare(treasuryLevelOf(defenderPlanet));
                 lootShare = lootShareFor(warPlan.annihilation || (rulesInput && rulesInput.mode === 'annihilation') ? 'annihilation' : (warNow ? 'raidWar' : 'raid'), attackerCommander.militaertechnik);
                 report.lootRules = { protectedPercent: Math.round(lootProt * 100), sharePercent: Math.round(lootShare * 100) };
             } catch (e) { lootProt = 0; lootShare = LOOT_MAX_SHARE; log.push(`Beute-Regeln Fehler, alte Regel: ${e.message}`); }
@@ -10233,13 +10233,11 @@ const TREASURY_MAX_LEVEL = 50;                            // seit 26.12.2026 (Al
 const TREASURY_CRATE_CARGO = 5000;                         // eine Kiste = 5.000 Laderaum
 function treasuryLevelOf(planet) { const l = planet && planet.buildings ? Number(planet.buildings[TREASURY_BUILDING_INDEX]) : 0; return Number.isFinite(l) && l > 0 ? Math.min(TREASURY_MAX_LEVEL, Math.floor(l)) : 0; }
 function treasuryPlaces(level) { const l = Math.min(TREASURY_MAX_LEVEL, Math.max(0, Math.floor(Number(level) || 0))); return l <= 0 ? 50 : 100 + 15 * (l - 1); }
-// Schutz in Prozent: 50 + 1 je Schatzkammer-Stufe + 0,5 je Stufe Wirtschaftslehre (hoechstens bis zur Schatzkammer-Stufe), insgesamt hoechstens 80
-function treasuryProtectionPercent(level, economicsLevel) {
-    const l = Math.min(TREASURY_MAX_LEVEL, Math.max(0, Math.floor(Number(level) || 0)));
-    const e = Math.min(l, Math.max(0, Math.floor(Number(economicsLevel) || 0)));
-    return Math.min(80, 50 + l + 0.5 * e);
+// Schutz in Prozent: 50 + 1 je Schatzkammer-Stufe, hoechstens 80 (die Wirtschaftslehre zaehlt seit 27.12.2026 nicht mehr)
+function treasuryProtectionPercent(level) {
+    return Math.min(80, 50 + Math.min(TREASURY_MAX_LEVEL, Math.max(0, Math.floor(Number(level) || 0))));
 }
-function treasuryProtectedCrates(crates, level, economicsLevel) { return Math.floor(Math.max(0, Math.floor(Number(crates) || 0)) * treasuryProtectionPercent(level, economicsLevel) / 100); }
+function treasuryProtectedCrates(crates, level) { return Math.floor(Math.max(0, Math.floor(Number(crates) || 0)) * treasuryProtectionPercent(level) / 100); }
 // §61-ENDE
 
 // #####################################################################
@@ -10268,7 +10266,7 @@ const RESEARCH62_NAMES = { 0: 'Fusionsmeiler', 1: 'Kryo-Extraktion', 2: 'Erzschm
 const RESEARCH62_PARENTS = {
     0: [[21, 1]], 1: [[21, 1]], 2: [[21, 1]], 3: [[21, 1]],
     4: [[0, 3], [1, 3], [2, 3], [3, 3]],
-    17: [[18, 1]], 19: [[17, 3]],
+    17: [[18, 1]], 19: [[18, 1]],
     5: [[22, 1]], 6: [[5, 3]], 7: [[6, 5]],
     8: [[22, 1]], 9: [[8, 3]], 10: [[9, 5]],
     20: [[22, 1]], 15: [[20, 3]], 16: [[15, 5]],
@@ -10291,11 +10289,17 @@ const RESEARCH62_OLD_CORE_OF = { 0: 21, 1: 21, 2: 21, 3: 21, 4: 21, 18: 21, 17: 
     5: 22, 6: 22, 7: 22, 8: 22, 9: 22, 10: 22, 16: 22, 15: 22, 20: 22,
     11: 23, 12: 23, 13: 23, 14: 23 };
 const RESEARCH62_LOCKED = [14];
+// NEU 27.12.2026 (Altan): Reiter Wirtschaft bis Stufe 50 mit eigenen Preisen und Zeiten (Spiegel: ResearchRules.HasTable / ResearchTable.cs). Tier 1 (Wirtschaftslehre, Verwaltung): Stufe N dauert N Stunden.
+const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 17, 18, 19, 21], RESEARCH62_TABLE_ROOTS = [18, 21], RESEARCH62_TABLE_MAX = 50;
+// FORSCHUNG-ZEITEN-START (erzeugt von Tools/Wirtschaft/sync_forschung.js - NICHT von Hand aendern)
+const RESEARCH62_TABLE_SECONDS = [7200, 10800, 14400, 18000, 21600, 27000, 54000, 81000, 108000, 216000, 238500, 261000, 283500, 306000, 328500, 351000, 373500, 396000, 418500, 441000, 463500, 486000, 508500, 531000, 553500, 576000, 598500, 621000, 643500, 666000, 688500, 711000, 733500, 756000, 778500, 801000, 823500, 846000, 868500, 891000, 913500, 936000, 958500, 981000, 1003500, 1026000, 1048500, 1071000, 1093500, 1116000];   // Zielstufe 1-50, ohne Labor
+// FORSCHUNG-ZEITEN-ENDE
 const RESEARCH62_ENGINE_FACTOR = { 11: 1, 12: 1.2, 13: 1.4, 14: 1.6 };
 const RESEARCH62_ENGINE_ANCHORS = [[1, 6], [5, 24], [10, 48], [15, 96], [16, 168], [17, 336], [18, 504]];   // Zielstufe -> Stunden (Orbitalantrieb)
 const RESEARCH62_CAPSTONE = 2;            // Stufe 18 (ausser Antriebe): doppelte Zeit
 const RESEARCH62_BASE_HOURS = 1, RESEARCH62_FACTOR = 1.5, RESEARCH62_FACTOR5 = 2, RESEARCH62_MAX_LAB_BONUS = 0.5;   // wie die Forschungs-Assets (alle gleich)
 
+function research62MaxLevel(type) { return RESEARCH62_TABLE_TYPES.includes(Number(type)) ? RESEARCH62_TABLE_MAX : 18; }
 function research62Level(commander, type) { const f = RESEARCH62_FIELDS[type]; const v = f && commander ? Number(commander[f]) : 0; return Number.isFinite(v) ? v : 0; }
 function research62EngineHours(level) {
     const l = Math.min(18, Math.max(1, Math.floor(Number(level) || 1)));
@@ -10309,6 +10313,13 @@ function research62EngineHours(level) {
 // Forschungszeit in Sekunden (wie ResearchRules.TimeSeconds); labBonus 0..0.5
 function research62Seconds(type, level, labBonus) {
     if (RESEARCH62_ENGINE_FACTOR[type] !== undefined) return Math.round(research62EngineHours(level) * RESEARCH62_ENGINE_FACTOR[type] * 60) * 60;
+    const l = Math.max(1, Math.floor(Number(level) || 1));
+    if (RESEARCH62_TABLE_TYPES.includes(type))
+        return (RESEARCH62_TABLE_ROOTS.includes(type) ? l * 3600 : RESEARCH62_TABLE_SECONDS[Math.min(l, RESEARCH62_TABLE_MAX) - 1]) * (1 - Math.min(RESEARCH62_MAX_LAB_BONUS, Math.max(0, Number(labBonus) || 0)));
+    return research62OldSeconds(l, labBonus);
+}
+// Zeit nach der Formel vom 15.11.2026: Reiter Militaer, und bis RESEARCH62_OLD_TREE_UNTIL auch noch fuer alte Spiel-Clients im Reiter Wirtschaft
+function research62OldSeconds(level, labBonus) {
     const l = Math.max(1, Math.floor(Number(level) || 1));
     let t = RESEARCH62_BASE_HOURS * 3600 * Math.pow(RESEARCH62_FACTOR, l - 1) * Math.pow(RESEARCH62_FACTOR5, Math.floor((l - 1) / 5));
     t *= (1 - Math.min(RESEARCH62_MAX_LAB_BONUS, Math.max(0, Number(labBonus) || 0)));
@@ -10338,6 +10349,10 @@ function research62OldTreeOk(commander, type, level) {
     if (core !== undefined && research62Level(commander, core) < 1) return false;
     return (RESEARCH62_OLD_PARENTS[type] || []).every(([p, off]) => research62Level(commander, p) >= Math.max(1, level - off));
 }
+// Baum vom 26.12.2026: Architektur hing noch an der Habitatentwicklung (ab Stufe 3)
+function research62Tree1226Ok(commander, type, level) {
+    return type === 19 && research62Level(commander, 18) >= 1 && research62Level(commander, 17) >= Math.max(3, level - RESEARCH62_MAX_AHEAD);
+}
 // null = in Ordnung, sonst { code, text }
 function research62Problem(commander, ar) {
     if (!ar) return null;
@@ -10345,9 +10360,11 @@ function research62Problem(commander, ar) {
     if (RESEARCH62_LOCKED.includes(type)) return { code: 'gesperrt', text: (RESEARCH62_NAMES[type] || 'diese Forschung') + ' ist in der Alpha noch gesperrt' };
     const start = Date.parse(ar.startTimeUtc), end = Date.parse(ar.endTimeUtc);
     const tree = research62TreeProblem(commander, type, level);
-    if (tree && !(start < Date.parse(RESEARCH62_OLD_TREE_UNTIL) && research62OldTreeOk(commander, type, level))) return tree;
+    const transition = start < Date.parse(RESEARCH62_OLD_TREE_UNTIL) && level <= 18;   // alte Spiel-Clients kennen nur Stufe 18
+    if (tree && !(transition && (research62OldTreeOk(commander, type, level) || research62Tree1226Ok(commander, type, level)))) return tree;
     if (Number.isFinite(start) && Number.isFinite(end)) {
-        const min = research62Seconds(type, level, RESEARCH62_MAX_LAB_BONUS);
+        let min = research62Seconds(type, level, RESEARCH62_MAX_LAB_BONUS);
+        if (transition && RESEARCH62_TABLE_TYPES.includes(type)) min = Math.min(min, research62OldSeconds(level, RESEARCH62_MAX_LAB_BONUS));
         if ((end - start) / 1000 < min * 0.95) return { code: 'zeit', text: 'die Forschungszeit war zu kurz' };
     } else return { code: 'zeit', text: 'die Forschungszeit fehlt' };
     return null;
@@ -10407,7 +10424,7 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         else if (report.attackModeDowngraded && isAttackerMail) body += '\nHinweis: Der Krieg war bei der Ankunft vorbei - aus der Vernichtung wurde ein Überfall mit Rückzug';   // LOCALIZE
         if (report.capitulated) body += isAttackerMail ? '\nDer Verteidiger hat kapituliert.' : '\nDu hast kapituliert, um die Flotte zu retten.';   // LOCALIZE   NEU 03.12.2026 (K1)
         else if (report.attackerRetreated && report.rulesMode) body += isAttackerMail ? '\nDie Flotte hat sich zurückgezogen, bevor der Kampf aussichtslos wurde.' : '\nDer Angreifer hat sich zurückgezogen.';   // LOCALIZE   NEU 03.12.2026 (K1)
-        if (report.lootRules && isPlanetOwner && report.lootRules.protectedPercent > 0) body += '\nGeschützt durch Schatzkammer und Wirtschaftslehre: ' + report.lootRules.protectedPercent + ' % deiner Rohstoffe';   // LOCALIZE
+        if (report.lootRules && isPlanetOwner && report.lootRules.protectedPercent > 0) body += '\nGeschützt durch die Schatzkammer: ' + report.lootRules.protectedPercent + ' % deiner Rohstoffe';   // LOCALIZE
         if (report.lootCrates && Object.keys(report.lootCrates).length > 0) {   // NEU 02.12.2026 (§65 Schritt 3)
             const nCrates = Object.keys(report.lootCrates).reduce((a, id) => a + (Number(report.lootCrates[id]) || 0), 0);
             if (isAttackerMail && !isHelper) body += '\nErbeutete Kisten: ' + nCrates + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
@@ -14128,7 +14145,7 @@ async function crateShipmentsSettleSafe(playFabId, commanderId) {
 // Schritt 3 (NEU 02.12.2026): RAUB HANDELBARER KISTEN. Gewinnt ein Angreifer gegen einen ECHTEN Spieler (nicht Piraten, nicht Vertreiben), plundert er nach den
 // Rohstoffen auch HANDELBARE Kisten (Endung _t), die auf dem angegriffenen Planeten liegen - aber nur, was nach den Rohstoffen noch in seinen Laderaum passt
 // (5.000 je Kiste). Nicht handelbare Kisten (Server-Geschenke) und Konto-Kisten sind nie raubbar. Schutz: Anteil nach treasuryProtectedCrates (§61: 50 % + 1 PP je
-// Schatzkammer-Stufe + 0,5 PP je Stufe Wirtschaftslehre, max. 80 %) gilt fuer die GESAMTZAHL handelbarer Kisten auf dem Planeten; der Rest ist raubbar.
+// Schatzkammer-Stufe, max. 80 %) gilt fuer die GESAMTZAHL handelbarer Kisten auf dem Planeten; der Rest ist raubbar.
 // Die geraubten Kisten verlassen das Lager des Opfers sofort und kommen mit der Rueckflug-Flotte (fleetId-R) auf der Abflug-Kolonie des Angreifers an
 // (Sendung in crate_shipments, Ankunft = Ankunft der Rueckflug-Flotte). Schalter CRATE_RAID_ENFORCE (Render-Variable, Standard AUS): erst einschalten, wenn
 // der Client Kisten verladen kann - sonst koennten Spieler ihre Kisten nicht in Sicherheit bringen.
@@ -14136,14 +14153,14 @@ async function crateShipmentsSettleSafe(playFabId, commanderId) {
 function crateRaidEnabled() { return process.env.CRATE_RAID_ENFORCE === 'true'; }
 
 // Reine Rechnung: welche Kisten nimmt der Angreifer? Rueckgabe { taken: {Kiste: Anzahl}, total, raidable, protectedCount }
-function crateRaidPlan(inv, coord, home, treasuryLevel, economicsLevel, capacityLeft) {
+function crateRaidPlan(inv, coord, home, treasuryLevel, capacityLeft) {
     const out = { taken: {}, total: 0, raidable: 0, protectedCount: 0 };
     const rows = Object.keys(inv.items || {})
         .filter(id => INVENTORY_ITEMS[id] && INVENTORY_ITEMS[id].tradable && crateIsLocated(id))
         .map(id => ({ id, n: crateAtCount(inv, id, coord, home) })).filter(r => r.n > 0);
     const total = rows.reduce((a, r) => a + r.n, 0);
     if (total <= 0) return out;
-    out.protectedCount = treasuryProtectedCrates(total, treasuryLevel, economicsLevel);
+    out.protectedCount = treasuryProtectedCrates(total, treasuryLevel);
     out.raidable = total - out.protectedCount;
     let budget = Math.min(out.raidable, Math.floor(Math.max(0, Number(capacityLeft) || 0) / CRATE_CARGO_UNITS));
     rows.sort((a, b) => (b.n - a.n) || (a.id < b.id ? -1 : 1));   // die haeufigste Kiste zuerst (kein Liebling, nachvollziehbar)
@@ -14163,7 +14180,7 @@ async function crateRaid(defenderPfid, defender, planet, coord, attackerCommande
     return await withMarketLock(defenderPfid, async () => {
         const inv = crateNormalize(await inventoryLoad(defenderPfid));
         const home = await crateHomeFor(defender);
-        const plan = crateRaidPlan(inv, coord, home, treasuryLevelOf(planet), defender.wirtschaftslehre, capacityLeft);
+        const plan = crateRaidPlan(inv, coord, home, treasuryLevelOf(planet), capacityLeft);
         if (plan.total <= 0) return null;
         const invBefore = JSON.parse(JSON.stringify(inv));
         for (const id of Object.keys(plan.taken)) crateRemoveAt(inv, id, coord, home, plan.taken[id]);
@@ -16972,7 +16989,8 @@ app.post('/admin/galaxy/text', async (req, res) => {
 // #####################################################################
 // §31  KOLONISATIONS-REGELN (Verwaltung, Habitatentwicklung, Kosten) — NEU 18.10.2026
 //      Spiegel von Assets/Skripts/ColonizationRules.cs (Pruefvorlage: Tools/Galaxie-Tests/galaxylore.js, Test: Tools/Server-Tests/colonization_test.js).
-//      Verwaltung (commander.verwaltung)  -> maximale Zahl Kolonien: Stufe 0..7 = 2, 3, 5, 8, 13, 20, 31, 44, danach weiter mit Primzahlen
+//      Habitatentwicklung (commander.terraforming) -> maximale Zahl Kolonien (Altan 27.12.2026): Stufe 0 = 1, Stufe N = N-te Primzahl (2, 3, 5, 7, 11 ... Stufe 50 = 229). Die Verwaltung hat keine eigene Wirkung mehr.
+//      Niemand verliert Kolonien: geprueft wird nur beim Besiedeln.
 //      Habitatentwicklung (commander.terraforming) -> Stufe 1 = Kolonisieren erlaubt, Planeten 4-9; ab 5: +10, 6: +3, 7: +11, 8: +2, 9: +12, 10: +1, 11: alle
 //      Die fruehere Kopplung (Stufe L der einen braucht Stufe L-1 der anderen) ist seit 26.12.2026 aufgehoben, es gilt der Techtree aus §62.
 //      Durchgesetzt wird beim Besiedeln (/planet/claim): wer schon eine Kolonie hat, muss die Regeln erfuellen (Registrierung/Startplaetze sind ausgenommen).
@@ -16983,7 +17001,9 @@ function colNthPrime(n) {
     while (count < n) { c++; let p = true; for (let d = 2; d * d <= c; d++) if (c % d === 0) { p = false; break; } if (p) count++; }
     return c;
 }
-function colMaxColonies(verwaltungLevel) {
+function colMaxColonies(habitatLevel) { const l = habitatLevel | 0; return l < 1 ? 1 : colNthPrime(l); }
+// UEBERGANG bis RESEARCH62_OLD_TREE_UNTIL: alte Spiel-Clients zeigen noch die Grenze nach Verwaltung an, ihre Kolonieschiffe sollen nicht umsonst fliegen
+function colMaxColoniesOld(verwaltungLevel) {
     let total = 2;
     for (let l = 1; l <= Math.max(0, verwaltungLevel | 0); l++) total += l === 1 ? 1 : colNthPrime(l - 1);
     return total;
@@ -17006,8 +17026,7 @@ function colIsPlanetAllowed(habitatLevel, n) {
 }
 function colHabitatLevelRequired(n) { for (let l = 1; l <= 11; l++) if (colIsPlanetAllowed(l, n)) return l; return 11; }
 function colTerraformHours(habitatLevel) { const h = 24 - (Math.max(1, habitatLevel | 0) - 1); return h < 6 ? 6 : h; }
-const RESEARCH_MAX_LEVEL = 18;   // NEU 13.11.2026 (Nutzer): Alpha-Obergrenze fuer Forschungen, gleich wie ECON_MAX_BUILDING_LEVEL
-function colShipCostPercent(v, h, colonies) { return 100 + 2 * Math.max(0, v | 0) + 2 * Math.max(0, h | 0) + 10 * Math.max(0, (colonies | 0) - 2); }
+function colShipCostPercent(h, colonies) { return 100 + 4 * Math.max(0, (h | 0) - 1) + 10 * Math.max(0, (colonies | 0) - 2); }   // Altan 27.12.2026: bis Habitat 1 Grundpreis, danach +4 % je Stufe
 
 // Pruefung fuer /planet/claim. Rueckgabe { ok } oder { ok:false, status, error, retry? }.
 // Wer noch KEINE Kolonie hat (Registrierung, lokaler Startplatz-Rueckfall), wird nicht geprueft.
@@ -17034,9 +17053,9 @@ async function colonizationRuleCheck(caller, commanderId, coord) {
         return { ok: false, status: 403, error: 'Kolonisieren braucht die Forschung Habitatentwicklung (mindestens Stufe 1).' };
     if (!colIsPlanetAllowed(habitat, n))
         return { ok: false, status: 403, error: `Planet ${n} kann erst mit Habitatentwicklung Stufe ${colHabitatLevelRequired(n)} kolonisiert werden (aktuell Stufe ${habitat}).` };
-    const max = colMaxColonies(verwaltung);
+    const max = Math.max(colMaxColonies(habitat), Date.now() < Date.parse(RESEARCH62_OLD_TREE_UNTIL) ? colMaxColoniesOld(verwaltung) : 0);
     if (have >= max)
-        return { ok: false, status: 403, error: `Kolonie-Limit erreicht (${have}/${max}). Erforsche Verwaltung.` };
+        return { ok: false, status: 403, error: `Kolonie-Limit erreicht (${have}/${Math.max(have, max)}). Erforsche Habitatentwicklung.` };
     return { ok: true, terraformHours: colTerraformHours(habitat) };
 }
 
