@@ -8192,7 +8192,8 @@ function hsCalcResearchScore(commander) {
         commander.recycling, commander.reparatur,
         commander.terraforming, commander.verwaltung, commander.architektur,
         commander.ingenieurwesen, commander.wirtschaftslehre,
-        commander.militaertechnik, commander.zivileraumfahrt   // NEU 15.11.2026 (§62)
+        commander.militaertechnik, commander.zivileraumfahrt,   // NEU 15.11.2026 (§62)
+        commander.handelsrecht   // NEU 27.12.2026
     ];
     let score = 0;
     for (const lvl of levels) score += hsCalcResearchPoints(lvl);
@@ -10261,15 +10262,15 @@ const RESEARCH62_ENFORCE_SINCE = '2026-11-15T16:00:00Z';   // 15.11.2026: Client
 const RESEARCH62_ALL_AFTER_DAYS = 30;
 const RESEARCH62_FIELDS = { 0: 'ress01', 1: 'ress02', 2: 'ress03', 3: 'ress04', 4: 'ress05', 5: 'weapon01', 6: 'weapon02', 7: 'weapon03', 8: 'shield01', 9: 'shield02', 10: 'shield03',
     11: 'engine01', 12: 'engine02', 13: 'engine03', 14: 'engine04', 15: 'recycling', 16: 'reparatur', 17: 'terraforming', 18: 'verwaltung', 19: 'architektur', 20: 'ingenieurwesen',
-    21: 'wirtschaftslehre', 22: 'militaertechnik', 23: 'zivileraumfahrt' };
+    21: 'wirtschaftslehre', 22: 'militaertechnik', 23: 'zivileraumfahrt', 24: 'handelsrecht' };
 const RESEARCH62_NAMES = { 0: 'Fusionsmeiler', 1: 'Kryo-Extraktion', 2: 'Erzschmiede', 3: 'Präzisionsfertigung', 4: 'Clearing-Netz', 5: 'Railgun-Ballistik', 6: 'Zielsuchtechnik',
     7: 'Plasma-Optik', 8: 'Verbundpanzerung', 9: 'Abfangsysteme', 10: 'Schildmatrix', 11: 'Orbitalantrieb', 12: 'Fusionsantrieb', 13: 'Aether-Antrieb', 14: 'Raumfaltung',
     15: 'Trümmerbergung', 16: 'Feldreparatur', 17: 'Habitatentwicklung', 18: 'Kolonienverwaltung', 19: 'Architektur', 20: 'Ingenieurswesen', 21: 'Wirtschaftslehre',
-    22: 'Militärtechnik', 23: 'Zivile Raumfahrt' };
+    22: 'Militärtechnik', 23: 'Zivile Raumfahrt', 24: 'Handelsrecht' };
 // Typ -> [[Voraussetzung, Stufe der Voraussetzung, die freischaltet]]
 const RESEARCH62_PARENTS = {
     0: [[21, 1]], 1: [[21, 1]], 2: [[21, 1]], 3: [[21, 1]],
-    4: [[0, 3], [1, 3], [2, 3], [3, 3]],
+    4: [[0, 3], [1, 3], [2, 3], [3, 3]], 24: [[4, 5]],   // 24 Handelsrecht: NEU 27.12.2026 (Altan)
     17: [[18, 1]], 19: [[18, 1]],
     5: [[22, 1]], 6: [[5, 3]], 7: [[6, 5]],
     8: [[22, 1]], 9: [[8, 3]], 10: [[9, 5]],
@@ -10295,7 +10296,7 @@ const RESEARCH62_OLD_CORE_OF = { 0: 21, 1: 21, 2: 21, 3: 21, 4: 21, 18: 21, 17: 
 const RESEARCH62_LOCKED = [14];
 // NEU 27.12.2026 (Altan): alle Forschungen (ohne Raumfaltung) bis Stufe 50 mit eigenen Preisen und Zeiten (Spiegel: ResearchRules.HasTable / ResearchTable.cs).
 // Tier 1 (Wirtschaftslehre, Verwaltung, Militaertechnik, Zivile Raumfahrt): Stufe N dauert N Stunden. Die Antriebe 11-13 haben feste Zeiten (RESEARCH62_ENGINE_SECONDS).
-const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 23], RESEARCH62_TABLE_ROOTS = [18, 21, 22, 23], RESEARCH62_TABLE_MAX = 50;
+const RESEARCH62_TABLE_TYPES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24], RESEARCH62_TABLE_ROOTS = [18, 21, 22, 23], RESEARCH62_TABLE_MAX = 50;
 // FORSCHUNG-ZEITEN-START (erzeugt von Tools/Wirtschaft/sync_forschung.js - NICHT von Hand aendern)
 const RESEARCH62_TABLE_SECONDS = [7200, 10800, 14400, 18000, 21600, 27000, 54000, 81000, 108000, 216000, 238500, 261000, 283500, 306000, 328500, 351000, 373500, 396000, 418500, 441000, 463500, 486000, 508500, 531000, 553500, 576000, 598500, 621000, 643500, 666000, 688500, 711000, 733500, 756000, 778500, 801000, 823500, 846000, 868500, 891000, 913500, 936000, 958500, 981000, 1003500, 1026000, 1048500, 1071000, 1093500, 1116000];   // Zielstufe 1-50, ohne Labor
 const RESEARCH62_ENGINE_SECONDS = { 11: [21600, 30540, 43200, 61080, 86400, 99240, 114000, 130980, 150420, 194400, 212280, 229680, 261900, 300840, 345600, 604800, 1209600, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400, 1814400], 12: [25920, 36660, 51840, 73320, 103680, 119100, 136800, 157140, 180540, 207360, 238200, 273600, 314280, 361020, 414720, 725760, 1451520, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280, 2177280], 13: [30240, 42780, 60480, 85560, 120960, 138960, 159600, 183360, 210600, 241920, 277920, 319200, 366660, 421200, 483840, 846720, 1693440, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160, 2540160], 14: [34560, 48900, 69120, 97740, 138240, 158820, 182400, 209520, 240660, 276480, 317580, 364800, 419040, 481380, 552960, 967680, 1935360, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040, 2903040] };   // Antriebe (Typ 11-14), Zielstufe 1-50, das Labor verkuerzt sie nicht
@@ -10603,7 +10604,8 @@ function applyResearch(commander, type, level) {
         11:'engine01',12:'engine02',13:'engine03',14:'engine04',
         15:'recycling',16:'reparatur',17:'terraforming',
         18:'verwaltung',19:'architektur',20:'ingenieurwesen',21:'wirtschaftslehre',
-        22:'militaertechnik',23:'zivileraumfahrt'   // NEU 15.11.2026 (§62): Kernforschungen Militaer / Technologie
+        22:'militaertechnik',23:'zivileraumfahrt',   // NEU 15.11.2026 (§62): Kernforschungen Militaer / Technologie
+        24:'handelsrecht'   // NEU 27.12.2026: weniger Handelssteuer (§27 marketTax)
     };
     if (map[type]) commander[map[type]] = level;
 }
@@ -12908,6 +12910,15 @@ function marketFail(res, status, error, extra) {
 
 function marketNum(n) { return Number(n).toLocaleString('de-DE'); }
 
+// NEU 27.12.2026 (Altan): Die Forschung Handelsrecht des VERKAEUFERS senkt die faellige Steuer um 1 % je Stufe (hoechstens 50 %), egal wie hoch der Steuersatz ist:
+// 1.000 bei 20 % = 200 Steuer, Stufe 1 = 198, Stufe 25 = 150, Stufe 50 = 100. Aufgerundet auf ganze Einheiten. Spiegel: TradeTax.cs
+const MARKET_TRADELAW_MAX = 50;
+function marketTradeLawLevel(commander) { return Math.min(MARKET_TRADELAW_MAX, Math.max(0, Math.floor(Number(commander && commander.handelsrecht) || 0))); }
+function marketTax(price, taxPercent, tradeLawLevel) {
+    const l = Math.min(MARKET_TRADELAW_MAX, Math.max(0, Math.floor(Number(tradeLawLevel) || 0)));
+    return Math.ceil(price * taxPercent * (100 - l) / 10000);
+}
+
 function marketOfferOut(r) {
     const b = marketPriceBounds(r.item_kind, r.resource_index, r.amount, r.price_resource);
     const sc = marketCoordParts(r.seller_coord);   // NEU 07.11.2026: Galaxie/Sektor des Verkaeufers (fuer Entfernung, Sortierung, Filter) - die Planetenkoordinate selbst bleibt geheim
@@ -12921,8 +12932,8 @@ function marketOfferOut(r) {
 
 // Mail an den Verkaeufer nach einem Verkauf (landet im Posteingang seines Spielstands, der Client holt ihn ueber den
 // Poller ab - gleicher Weg wie die Allianz-/Kampfmails). Ein Fehler hier darf den Handel NIE kippen.
-function marketSendSaleMail(offer, buyerName, payout, tax) { return withPlayerLock(offer.seller_playfab_id, () => marketSendSaleMailInner(offer, buyerName, payout, tax)); }   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler
-async function marketSendSaleMailInner(offer, buyerName, payout, tax) {
+function marketSendSaleMail(offer, buyerName, payout, tax, tradeLaw) { return withPlayerLock(offer.seller_playfab_id, () => marketSendSaleMailInner(offer, buyerName, payout, tax, tradeLaw)); }   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler
+async function marketSendSaleMailInner(offer, buyerName, payout, tax, tradeLaw) {
     try {
         const result = await playfabServer('/Server/GetUserData', { PlayFabId: offer.seller_playfab_id, Keys: ['commander_data'] });
         const entry = result && result.Data && result.Data['commander_data'];
@@ -12941,6 +12952,8 @@ async function marketSendSaleMailInner(offer, buyerName, payout, tax) {
                 if (al) taxLine = `Steuern (${MARKET_TAX_PERCENT} %) an die Kasse deiner Allianz [${al.tag}]: ${marketNum(tax)} ${resName}\n`;
             }
         } catch (e) { /* Mail darf nie am Allianz-Lookup scheitern */ }
+        const taxSaved = marketTax(offer.price_amount, MARKET_TAX_PERCENT, 0) - tax;
+        if (taxSaved > 0) taxLine += `Durch Handelsrecht Stufe ${tradeLaw} gespart: ${marketNum(taxSaved)} ${resName}\n`;   // LOCALIZE
         const body =
             `Dein Angebot wurde verkauft!\n\n` +
             `Artikel: ${article}\n` +
@@ -13251,8 +13264,11 @@ app.post('/market/buy', async (req, res) => {
             if (have < offer.price_amount)
                 return { status: 400, body: { success: false, error: `Nicht genug ${resName} auf diesem Planeten (vorhanden: ${marketNum(have)}, benötigt: ${marketNum(offer.price_amount)}).`, have } };
 
-            const payout = Math.floor(offer.price_amount * (100 - MARKET_TAX_PERCENT) / 100);
-            const tax = offer.price_amount - payout;
+            // Handelsrecht des Verkaeufers zum Zeitpunkt des Kaufs. Laesst sich sein Stand nicht lesen, bricht der Kauf hier ab (noch ist nichts gebucht), statt zu viel Steuer zu nehmen.
+            const seller = await marketLoadPlayer(offer.seller_playfab_id, []);
+            const tradeLaw = marketTradeLawLevel(seller && seller.commander);
+            const tax = marketTax(offer.price_amount, MARKET_TAX_PERCENT, tradeLaw);
+            const payout = offer.price_amount - tax;
             const buyerName = String(commander.visibleName || ('Commander ' + who.commanderId)).slice(0, 32);
 
             // NEU 07.11.2026: Schiffe haben eine Lieferzeit (mindestens 3 h, je Sektor Entfernung +2 h); Ressourcen kommen sofort (hours = 0)
@@ -13292,13 +13308,13 @@ app.post('/market/buy', async (req, res) => {
             }
 
             console.log(`[Handel] Verkauf ${offerId}: Commander ${who.commanderId} kauft ${offer.amount}x ${offer.item_kind}#${offer.resource_index} fuer ${offer.price_amount}x Ress${offer.price_resource + 1} (Verkaeufer ${payout}, Steuer ${tax})`);
-            mailJob = { offer, buyerName: `${buyerName}  #${who.commanderId}`, payout, tax };   // Commander-ID immer mit anzeigen
+            mailJob = { offer, buyerName: `${buyerName}  #${who.commanderId}`, payout, tax, tradeLaw };   // Commander-ID immer mit anzeigen
             return { status: 200, body: { success: true, offerId, kind: offer.item_kind, itemIndex: offer.resource_index, amount: offer.amount, priceResource: offer.price_resource, priceAmount: offer.price_amount, targetCoord: target,
                 deliveryHours, deliverSeconds: deliveryHours * 3600 } };
         });
         res.status(outcome.status).json(outcome.body);
         // Mail NACH der Antwort und ausserhalb des Kaeufer-Locks (der Kauf ist abgeschlossen; Mail-Fehler sind unkritisch).
-        if (mailJob) await marketSendSaleMail(mailJob.offer, mailJob.buyerName, mailJob.payout, mailJob.tax);
+        if (mailJob) await marketSendSaleMail(mailJob.offer, mailJob.buyerName, mailJob.payout, mailJob.tax, mailJob.tradeLaw);
     } catch (error) {
         console.error('[Handel] buy Fehler:', error.message);
         if (!res.headersSent) marketFail(res, 500, 'Kauf konnte nicht abgeschlossen werden.');
@@ -14690,7 +14706,8 @@ function wreckShipsNeeded(ships, weight) {
 // (vorher je Schiff gerundet, da brachte nur jede 5. Stufe etwas). Spiegel: CombatClientData.WreckRepairParts
 function wreckRepairKeep(reparaturLevel) { return 100 - Math.min(WRECK.repairCutMax, WRECK.repairCutPerLevel * Math.max(0, Math.floor(Number(reparaturLevel) || 0))); }
 function wreckRepairParts(count, reparaturLevel) { return Math.ceil(Math.max(0, count) * WRECK.repairCost * wreckRepairKeep(reparaturLevel) / 100); }
-// Truemmerbergung (Altan 27.12.2026): eine Bergungsflotte bringt je Stufe 1 % mehr Teile heim, als sie aus dem Feld nimmt (braucht keinen Laderaum)
+// Truemmerbergung (Altan 27.12.2026): eine Bergungsflotte bringt je Stufe 1 % mehr Teile heim, als sie aus dem Feld nimmt 
+// (vor dem Laderaum gerechnet: der Aufrufer nimmt davon nur mit, was noch hineinpasst - Altan 27.12.2026)
 function wreckSalvageBonus(parts, recyclingLevel, rnd) {
     const l = Math.max(0, Math.floor(Number(recyclingLevel) || 0));
     return (parts || []).map(n => wreckRound(Math.max(0, Math.floor(Number(n) || 0)) * l * WRECK.salvageBonusPerLevel, rnd));
@@ -14853,7 +14870,10 @@ async function wreckSalvageArrival(playFabId, commander, fleet, now) {
     const up = await pool.query('UPDATE wreck_fields SET p0 = p0 - $2, p1 = p1 - $3, p2 = p2 - $4, p3 = p3 - $5, p4 = p4 - $6, updated_at = now() WHERE coord = $1 AND p0 >= $2 AND p1 >= $3 AND p2 >= $4 AND p3 >= $5 AND p4 >= $6 RETURNING coord',
         [coord, fit.take[0], fit.take[1], fit.take[2], fit.take[3], fit.take[4]]);
     if (up.rows.length === 0) throw new Error('Wrackfeld hat sich geaendert, naechster Versuch');   // Flotte bleibt liegen, der Tick versucht es erneut
-    const workShips = wreckShipsNeeded(fleet.ships, wreckWeight(fit.take));
+    // Truemmerbergung: zusaetzliche Teile, aber nur soweit der freie Laderaum reicht (Altan 27.12.2026)
+    const bonus = wreckSalvageBonus(fit.take, commander.recycling, Math.random), extra = wreckFit(bonus, fit.left).take, extraSum = wreckSum(extra), noRoom = wreckSum(bonus) - extraSum;
+    const loaded = wreckAddArr(fit.take, extra);
+    const workShips = wreckShipsNeeded(fleet.ships, wreckWeight(loaded));
     const workMs = workShips * WRECK.minutesPerShip * 60000;
     const rf = back();
     rf.arrivalUtc = new Date(Date.parse(rf.arrivalUtc) + workMs).toISOString();   // die Arbeit am Feld verlaengert die Reise (siehe wreck_ops fuer die Anzeige am Feld)
@@ -14862,9 +14882,8 @@ async function wreckSalvageArrival(playFabId, commander, fleet, now) {
         await pool.query('INSERT INTO wreck_ops (fleet_id, coord, commander_id, commander_name, ships, started_at, ends_at, origin_coord) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (fleet_id) DO NOTHING',
             [fleet.fleetId, coord, Number(commander.commanderId), String(commander.visibleName || commander.commanderName || ''), workShips, now, new Date(now.getTime() + workMs), String(fleet.originCoord || '')]);
     } catch (e) { console.error('[Wrackteile] Bergungs-Anzeige nicht gespeichert:', e.message); }
-    const extra = wreckSalvageBonus(fit.take, commander.recycling, Math.random), extraSum = wreckSum(extra);
-    await wreckShipmentAdd(rf.fleetId, commander.commanderId, fleet.originCoord, wreckAddArr(fit.take, extra), new Date(rf.arrivalUtc));
-    await sendMail(commander, 'Wrackteile geborgen', `Flotte ${fleet.fleetId} birgt bei ${coord} mit ${workShips} Containerschiff(en) in ${workShips * WRECK.minutesPerShip} Minuten: ${wreckText(fit.take)}. Die Teile kommen mit der Rückflug-Flotte nach ${fleet.originCoord}.${extraSum > 0 ? `\nDank Trümmerbergung zusätzlich: ${wreckText(extra)}.` : ''}`, 1);   // LOCALIZE
+    await wreckShipmentAdd(rf.fleetId, commander.commanderId, fleet.originCoord, loaded, new Date(rf.arrivalUtc));
+    await sendMail(commander, 'Wrackteile geborgen', `Flotte ${fleet.fleetId} birgt bei ${coord} mit ${workShips} Containerschiff(en) in ${workShips * WRECK.minutesPerShip} Minuten: ${wreckText(fit.take)}. Die Teile kommen mit der Rückflug-Flotte nach ${fleet.originCoord}.${extraSum > 0 ? `\nDank Trümmerbergung zusätzlich: ${wreckText(extra)}.` : ''}${noRoom > 0 ? `\nFür ${marketNum(noRoom)} weitere(s) Wrackteil(e) aus der Trümmerbergung war kein Laderaum mehr frei. Mit mehr Containerschiffen kommen sie mit.` : ''}`, 1);   // LOCALIZE
     return rf;
 }
 
@@ -18621,7 +18640,7 @@ const ACHV_MISMATCH_WINDOW_MINUTES = 10;
 const ACHV_TUTORIAL_DONE_STEP = 100;      // = TutorialManager.StepDone im Client
 const ACHV_SMALL_CRATES = ['crate_res_0', 'crate_res_1', 'crate_res_2', 'crate_res_3', 'crate_res_4'];
 const ACHV_RESEARCH_FIELDS = ['ress01', 'ress02', 'ress03', 'ress04', 'ress05', 'weapon01', 'weapon02', 'weapon03', 'shield01', 'shield02', 'shield03',
-    'engine01', 'engine02', 'engine03', 'engine04', 'recycling', 'reparatur', 'terraforming', 'verwaltung', 'architektur', 'ingenieurwesen', 'wirtschaftslehre', 'militaertechnik', 'zivileraumfahrt'];   // 15.11.2026: + Kernforschungen (§62)
+    'engine01', 'engine02', 'engine03', 'engine04', 'recycling', 'reparatur', 'terraforming', 'verwaltung', 'architektur', 'ingenieurwesen', 'wirtschaftslehre', 'militaertechnik', 'zivileraumfahrt', 'handelsrecht'];   // 15.11.2026: + Kernforschungen (§62)
 
 // ACHV-KATALOG-START (erzeugt von Tools/Erfolge/sync.js aus erfolge_katalog.js - NICHT von Hand aendern)
 const ACHV_CATALOG = [
