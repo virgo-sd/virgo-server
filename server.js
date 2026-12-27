@@ -12692,7 +12692,7 @@ const MARKET_RESOURCE_NAMES = ['Energie', 'H2', 'Metalle', 'Werkzeuge', 'ICC']; 
 // (Assets/Ship Assets/*.asset, Stand 27.12.2026: Altans feste Baukosten, Warenwert Warship01-04 = 500 / 1.500 / 3.500 / 50.000 ICC = 1:3:7:100 wie die Kampfkraft), wie BUILDING_ECONOMY. Daraus wird der Warenwert berechnet.
 const MARKET_SHIP_COSTS = {
     warship: { 0: [40, 60, 1500, 195, 20], 1: [95, 125, 2900, 1950, 35], 2: [970, 1005, 4950, 3950, 125], 3: [30125, 29950, 45750, 37550, 1000] },
-    ship:    { 1: [500, 350, 15000, 7500, 0], 3: [12500, 25000, 9500, 8750, 125] }   // 1 = Containerschiff, 3 = Kolonisationsschiff
+    ship:    { 1: [40, 65, 1500, 250, 0], 3: [12500, 25000, 9500, 8750, 125] }   // 1 = Containerschiff, 3 = Kolonisationsschiff
 };
 const MARKET_SHIP_NAMES = {
     // NEU 21.10.2026: volle Namen wie in den Schiffs-Assets (Name + Baureihe), damit Mails/Berichte ueberall dasselbe zeigen wie das Spiel (Regel: ingame immer derselbe Name)
