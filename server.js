@@ -1487,8 +1487,6 @@ async function initDatabase() {
             ['crate_ship_1',    'Schiffskiste Containerschiff',  'gegenstaende', shopShipIccPrice('ship', 1, 1),    'inventory', 0, 1],
             ['crate_ship_3',    'Schiffskiste Kolonisationsschiff', 'gegenstaende', shopShipIccPrice('ship', 3, 1),   'inventory', 0, 1]
         ];
-        for (const packId of Object.keys(SHOP_FLEET_PACKS))   // 27.12.2026: Schiffspakete
-            defaultShopItems.push([packId, SHOP_FLEET_PACKS[packId].name, 'flotten', shopFleetPackPrice(packId), 'fleetpack', 0, 1]);
         for (const row of defaultShopItems) {
             await pool.query(
                 `INSERT INTO shop_items (item_id, display_name, category, cost_icc, reward_kind, reward_index, reward_amount)
@@ -1528,9 +1526,8 @@ async function initDatabase() {
                 [row[0], row[3], row[1], previous, row[6]]
             );
         }
-        // Namen der Schiffspakete (nur aeltere Spielversionen zeigen sie an) auf den aktuellen Inhalt bringen
-        for (const packId of Object.keys(SHOP_FLEET_PACKS))
-            await pool.query("UPDATE shop_items SET display_name = $2 WHERE item_id = $1 AND reward_kind = 'fleetpack'", [packId, SHOP_FLEET_PACKS[packId].name]);
+        // 31.12.2026 (Altan): Schiffspakete stehen nicht mehr in dieser Tabelle, sondern wachsen mit dem Spieler (§28 SHOP_PACK_ITEMS) - die sieben alten Zeilen abschalten
+        await pool.query("UPDATE shop_items SET active = false WHERE reward_kind = 'fleetpack'");
         const shopShipRows = await pool.query("SELECT item_id, cost_icc FROM shop_items WHERE active = true AND (category = 'flotten' OR item_id LIKE 'crate_%ship%') ORDER BY item_id");
         console.log('[Shop] Schiffspreise in VC: ' + shopShipRows.rows.map(s => s.item_id + '=' + s.cost_icc).join(', '));
 
@@ -1628,6 +1625,21 @@ async function initDatabase() {
                 PRIMARY KEY (playfab_id, day_key)
             );
         `);
+
+        // NEU 31.12.2026 (Altan): gekaufte Schiffspakete je Spieler (§28 SHOP_PACK_LINES / SHOP_WEEKLY_PACKS) - daraus ergibt sich, welche Stufe er als naechste sieht
+        // und ob das Wochenangebot dieser Woche schon weg ist. line = Reihe oder 'woche', step = Stufe bzw. Nummer des Angebots, week_key = Montag der Shop-Woche.
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS shop_pack_sales (
+                id BIGSERIAL PRIMARY KEY,
+                playfab_id TEXT NOT NULL,
+                line TEXT NOT NULL,
+                step INTEGER NOT NULL,
+                week_key TEXT NOT NULL,
+                price_vc INTEGER NOT NULL,
+                bought_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            );
+        `);
+        await pool.query('CREATE INDEX IF NOT EXISTS idx_shop_pack_sales_player ON shop_pack_sales (playfab_id);');
 
         // -------------------------------------------------------
         // NEU (18.09.): Echte Promocodes fuer ALLE Spieler (Social-Media-
@@ -6531,15 +6543,10 @@ app.get('/shop/items', async (req, res) => {
         const result = await pool.query(
             'SELECT * FROM shop_items WHERE active = true ORDER BY category, cost_icc'
         );
-        // Schiffspakete: Inhalt, Zugabe und Vergleichswert zum Anzeigen mitschicken
-        const parts = list => list.map(([kind, index, count]) => ({ kind, index, count }));
-        const items = result.rows.map(row => {
-            const pack = shopFleetPack(row);
-            if (!pack) return row;
-            const extra = shopFleetPackValue(pack.extras);
-            return Object.assign({}, row, { contents: parts(pack.contents), extras: parts(pack.extras), single_vc: shopFleetPackValue(pack.contents) + extra, bonus_percent: Math.round(extra / row.cost_icc * 100) });
-        });
-        res.json({ success: true, items });
+        // Schiffspakete (31.12.2026, Altan): jeder Spieler sieht nur seine naechste Stufe je Reihe und sein Wochenangebot, der Admin alles
+        const caller = await marketIdentity(req);
+        const packs = await shopPacksFor(caller);
+        res.json({ success: true, items: packs.concat(result.rows), all_packs: isAdminCaller(caller) });
     } catch (error) {
         console.error('[Server] shop/items GET Fehler:', error.message);
         res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
@@ -6564,20 +6571,25 @@ app.post('/shop/purchase', async (req, res) => {
 
     try {
     await withPlayerLock(playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
-        const itemResult = await pool.query(
+        const pack = shopPackItem(itemId);   // 31.12.2026: Schiffspakete stehen im Code (§28), nicht in der Datenbank
+        const itemResult = pack ? { rows: [pack] } : await pool.query(
             'SELECT * FROM shop_items WHERE item_id = $1 AND active = true',
             [itemId]
         );
         if (itemResult.rows.length === 0)
             return res.status(404).json({ success: false, error: 'Unbekannter Artikel' });
         const item = itemResult.rows[0];
+        if (pack) {
+            const packProblem = await shopPackProblem(shopCaller, pack, quantity);
+            if (packProblem) return res.status(409).json({ success: false, error: packProblem });
+        }
 
         // NEU (04.10.2026): Kisten (reward_kind 'inventory') landen im Inventar des Kaeufers, nicht auf einem Planeten (§28).
         if (item.reward_kind === 'inventory')
             return await shopPurchaseInventoryItem(req, res, item, quantity);
 
         // 27.12.2026: was der Kauf liefert, als Liste [Art, Index, Anzahl] - ein Eintrag bei Einzelangeboten, mehrere bei Schiffspaketen
-        const contents = item.reward_kind === 'fleetpack' ? shopFleetPackContents(item) : [[item.reward_kind, item.reward_index, item.reward_amount]];
+        const contents = pack ? shopPackDelivery(pack) : [[item.reward_kind, item.reward_index, item.reward_amount]];
         if (!contents || !contents.every(c => c[0] === 'resource' || c[0] === 'warship' || c[0] === 'ship'))
             return res.status(404).json({ success: false, error: 'Dieser Artikel ist nicht verfügbar.' });
 
@@ -6640,6 +6652,12 @@ app.post('/shop/purchase', async (req, res) => {
         });
 
         await iccTrustSet(playFabId, commander.accountResources[4]);
+
+        // Ab hier ist bezahlt und geliefert: merken, damit die naechste Stufe erscheint (Admin-Kaeufe zaehlen nicht, er sieht immer alles)
+        if (pack && !isAdminCaller(shopCaller)) {
+            try { await shopPackRemember(playFabId, pack); }
+            catch (packError) { console.error('[Shop] Paketkauf nicht vermerkt (' + pack.item_id + ', Commander ' + shopCaller.commanderId + '):', packError.message); }
+        }
 
         // NEU 08.11.2026 (§58): Pakete mit Rohstoffen/Schiffen sind Geschenke des Servers -> Geschenk-Anteil
         for (const [kind, index, count] of contents) {
@@ -7004,7 +7022,7 @@ app.post('/notifyAttack', async (req, res) => {
 // -------------------------------------------------------
 const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'alliance_applications', 'alliance_chat', 'alliance_charters', 'alliance_charter_signatures',
     'alliance_relationships', 'player_relationships', 'commander_highscore', 'legal_texts', 'dev_todos', 'announcements', 'virgodom_messages',
-    'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims',
+    'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims', 'shop_pack_sales',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
     'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'attack_groups', 'attack_group_members', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log',
@@ -10937,6 +10955,8 @@ async function deleteAccountDataFor(playFabId, commanderId) {
         summary.giftboxClaims = giftbox.rowCount;
         const giftboxGolden = await client.query('DELETE FROM giftbox_golden_claims WHERE playfab_id = $1', [playFabId]);
         summary.giftboxGoldenClaims = giftboxGolden.rowCount;
+        const shopPackSales = await client.query('DELETE FROM shop_pack_sales WHERE playfab_id = $1', [playFabId]);
+        summary.shopPackSales = shopPackSales.rowCount;
 
         // NEU (07.10.2026): Handel und Transporte - Namen anonymisieren (Datenschutz), Angebote des geloeschten Accounts schliessen,
         // offene Lieferungen an ihn verwerfen. (Vorher fehlte der Handel in dieser Bereinigung.)
@@ -13989,33 +14009,122 @@ function shopShipIccPrice(kind, index, count) {
     return Math.max(1, Math.round(marketValuePerUnit(kind, index) * count / SHOP_SHIP_POINTS_PER_VC));
 }
 
-// SCHIFFSPAKETE (27.12.2026, Altan): mehrere Schiffe in einem Kauf, geliefert auf den gewaehlten Planeten. reward_kind 'fleetpack'; der Inhalt steht
-// NUR hier (der Client bekommt ihn mit GET /shop/items zum Anzeigen). Preis = Summe der Einzelpreise von "contents"; "extras" gibt es gratis dazu:
-// je groesser das Paket, desto mehr (500 VC +15 %, 1.000 VC +20 %, 1.500 VC +25 %, 2.000 VC +30 %). [Art, Index, Anzahl], wertvollstes Schiff zuerst.
-const SHOP_FLEET_PACKS = {
-    pack_admiral: { name: 'Admirals-Flotte: 4 Eisenbären, 6 Drachenbiss, 10 Sturm-Falken, 48 Wespen', contents: [['warship', 3, 3], ['warship', 2, 6], ['warship', 1, 10], ['warship', 0, 28]], extras: [['warship', 3, 1], ['warship', 0, 20]] },
-    pack_geschwader: { name: 'Kampfgeschwader: 2 Eisenbären, 10 Drachenbiss, 20 Sturm-Falken, 45 Wespen', contents: [['warship', 3, 2], ['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]], extras: [['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 10]] },
-    pack_mix:     { name: 'Schiff-Mix: 1 Eisenbär, 5 Drachenbiss, 15 Sturm-Falken, 60 Wespen', contents: [['warship', 3, 1], ['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]], extras: [['warship', 1, 5], ['warship', 0, 25]] },
-    pack_konvoi:  { name: 'Handelskonvoi: 160 Containerschiffe, 10 Sturm-Falken, 50 Wespen', contents: [['ship', 1, 120], ['warship', 1, 10], ['warship', 0, 50]], extras: [['ship', 1, 40]] },
-    pack_jaeger:  { name: 'Jäger-Mix: 6 Drachenbiss, 10 Sturm-Falken, 43 Wespen', contents: [['warship', 2, 5], ['warship', 1, 10], ['warship', 0, 35]], extras: [['warship', 2, 1], ['warship', 0, 8]] },
-    pack_wespen:  { name: 'Wespen-Paket: 115 Wespen', contents: [['warship', 0, 100]], extras: [['warship', 0, 15]] },
-    pack_siedler: { name: 'Siedler-Paket: 2 Kolonisationsschiffe, 35 Containerschiffe', contents: [['ship', 3, 2], ['ship', 1, 20]], extras: [['ship', 1, 15]] }
+// SCHIFFSPAKETE (27.12.2026, NEU GEORDNET 31.12.2026, Altan): mehrere Schiffe in einem Kauf, geliefert auf den gewaehlten Planeten. Alles steht NUR hier.
+//   REIHEN: jede Stufe gibt es einmal, nach dem Kauf erscheint die naechstgroessere (die letzte bleibt kaufbar). Anfaenger sehen vier Reihen mit Stufe 1 (99 oder
+//     199 VC); Schiff-Mix und Kampfgeschwader kommen dazu, sobald SHOP_PACK_ADVANCED_AFTER Pakete gekauft sind.
+//   WOCHENANGEBOT: eines je Woche (Wechsel Montag 12:00 Uhr Berlin, wie die goldene Kiste). Nach dem Kauf zeigt der Shop schon das naechste, kaufbar ab Montag.
+//     Nach dem letzten geht es mit den groesseren ab SHOP_WEEKLY_LOOP_FROM von vorn los.
+//   PREIS: Einzelpreise von "Inhalt" zusammen, 1 VC darunter (199 statt 200). Die Zugabe ist gratis und waechst von 5 % auf 40 %, beim Wochenangebot von 25 % auf 50 %.
+//   Schreibweise: [Preis, Inhalt, Zugabe], wertvollstes Schiff zuerst.
+//   K = Kolonisationsschiff (200 VC), C = Containerschiff (5), E = Sternkreuzer (500), D = Kosmosjaeger (35), F = Raumjaeger (15), W = Orbitaljaeger (5)
+const SHOP_PACK_SHIPS = { K: ['ship', 3], C: ['ship', 1], E: ['warship', 3], D: ['warship', 2], F: ['warship', 1], W: ['warship', 0] };
+const SHOP_PACK_ADVANCED_AFTER = 3;
+const SHOP_PACK_LINES = {
+    kolonialist: { name: 'Der Kolonialist', steps: [
+        [199, 'K1', 'C2'], [399, 'K2', 'C4'], [499, 'K2 C20', 'C15'], [749, 'K3 C30', 'C25'], [999, 'K4 C40', 'C40'], [1299, 'K5 C60', 'K1 C20'],
+        [1499, 'K5 C80 W20', 'K1 C35'], [1999, 'K7 C90 F10', 'K1 C70'], [2499, 'K8 C120 F20', 'K2 C70'], [4999, 'E3 K10 C300', 'E1 K3 C130'], [9999, 'E8 K15 C600', 'E3 K5 C300']] },
+    konvoi: { name: 'Handelskonvoi', steps: [
+        [99, 'C20', 'C2'], [199, 'C40', 'C4'], [399, 'C60 W20', 'C10'], [499, 'C75 W25', 'C15'], [749, 'F10 C100 W20', 'C25'], [999, 'F10 C120 W50', 'C40'], [1299, 'F20 C160 W40', 'C60'],
+        [1499, 'F20 C190 W50', 'C75'], [1999, 'F30 C240 W70', 'C110'], [2499, 'E2 F20 C200 W40', 'C150'], [4999, 'E3 F40 C500 W80', 'E1 C250'], [9999, 'E6 F80 C1000 W160', 'E3 C500']] },
+    wespen: { name: 'Wespen-Paket', steps: [
+        [99, 'W20', 'W2'], [199, 'W40', 'W4'], [399, 'W80', 'W10'], [499, 'W100', 'W15'], [749, 'W150', 'W25'], [999, 'W200', 'W40'], [1299, 'W260', 'W60'],
+        [1499, 'W300', 'W75'], [1999, 'W400', 'W110'], [2499, 'W500', 'W150'], [4999, 'W1000', 'W350'], [9999, 'W2000', 'W800']] },
+    jaeger: { name: 'Jäger-Mix', steps: [
+        [99, 'F4 W8', 'W2'], [199, 'F8 W16', 'W4'], [399, 'D2 F10 W36', 'W10'], [499, 'D5 F10 W35', 'D1 W8'], [749, 'D8 F14 W52', 'D1 F6'], [999, 'D10 F20 W70', 'D2 F6 W8'], [1299, 'D14 F26 W84', 'D3 F8 W15'],
+        [1499, 'D15 F30 W105', 'D5 F8 W16'], [1999, 'D20 F40 W140', 'D6 F14 W26'], [2499, 'D25 F50 W175', 'D10 F15 W35'], [4999, 'D50 F100 W350', 'D20 F40 W90'], [9999, 'D100 F200 W700', 'D50 F80 W210']] },
+    mix: { name: 'Schiff-Mix', advanced: true, steps: [
+        [999, 'E1 D5 F10 W35', 'F5 W25'], [1299, 'E1 D8 F16 W56', 'D2 F6 W28'], [1499, 'E1 D10 F22 W64', 'D3 F8 W30'], [1999, 'E2 D10 F20 W70', 'D4 F14 W40'],
+        [2499, 'E2 D15 F30 W105', 'D6 F16 W60'], [4999, 'E5 D25 F50 W175', 'E1 D10 F30 W90'], [9999, 'E10 D50 F100 W350', 'E3 D20 F60 W180']] },
+    geschwader: { name: 'Kampfgeschwader', advanced: true, steps: [
+        [1499, 'E2 D5 F10 W35', 'D5 F10 W10'], [1999, 'E3 D5 F10 W35', 'E1 W10'], [2499, 'E4 D5 F10 W35', 'E1 D5 F5'], [4999, 'E8 D10 F20 W70', 'E3 D5 W15'], [9999, 'E17 D15 F30 W105', 'E7 D10 F10']] }
 };
+const SHOP_WEEKLY_PACKS = [
+    ['Aufbruch ins All',    499, 'K1 C30 W30',        'C10 W15'],
+    ['Sternenpatrouille',   499, 'F15 W55',           'F5 W10'],
+    ['Grenzwächter',        999, 'E1 F10 C40 W30',    'F10 W30'],
+    ['Große Karawane',      999, 'D10 C130',          'C60'],
+    ['Hornissennest',      1499, 'F20 W240',          'F10 W75'],
+    ['Neue Heimat',        1499, 'E1 K3 C80',         'K1 C65'],
+    ['Admirals-Flotte',    1999, 'E3 D6 F10 W28',     'E1 W60'],
+    ['Eiserne Faust',      1999, 'E3 D10 F10',        'E1 D6 F6'],
+    ['Sternen-Armada',     4999, 'E7 D10 F30 W140',   'E3 D10 F20 W70']
+];
+const SHOP_WEEKLY_LOOP_FROM = 4;   // nach dem neunten Kauf geht es bei "Hornissennest" weiter (die kleinen Angebote kommen nicht wieder)
 
-function shopFleetPackValue(list) { return list.reduce((sum, [kind, index, count]) => sum + shopShipIccPrice(kind, index, 1) * count, 0); }
+function shopPackParts(text) {
+    return text.split(' ').map(p => { const s = SHOP_PACK_SHIPS[p[0]]; return { kind: s[0], index: s[1], count: Number(p.slice(1)) }; });
+}
+function shopPackValue(parts) { return parts.reduce((sum, p) => sum + shopShipIccPrice(p.kind, p.index, 1) * p.count, 0); }
 
-function shopFleetPackPrice(packId) {
-    return shopFleetPackValue(SHOP_FLEET_PACKS[packId].contents);
+// Alle Pakete als fertige Angebote (gleiche Felder wie die Zeilen aus shop_items), Schluessel = item_id. display_name zeigen nur Spielversionen vor dem 31.12.2026.
+const SHOP_PACK_ITEMS = (() => {
+    const items = {};
+    const add = (id, line, step, name, price, contentsText, extrasText, weekly) => {
+        const contents = shopPackParts(contentsText), extras = shopPackParts(extrasText), base = shopPackValue(contents), extra = shopPackValue(extras);
+        items[id] = { item_id: id, display_name: weekly ? name : name + ' (' + String(step).padStart(2, '0') + ')', category: 'flotten', cost_icc: price, reward_kind: 'fleetpack', reward_index: 0, reward_amount: 1, active: true,
+            contents, extras, single_vc: base + extra, bonus_percent: Math.round(extra / base * 100), pack_name: name, pack_line: line, pack_step: step, weekly, locked_seconds: 0 };
+    };
+    SHOP_WEEKLY_PACKS.forEach(([name, price, contents, extras], i) => add('sp_woche_' + (i + 1), 'woche', i + 1, name, price, contents, extras, true));
+    for (const line of Object.keys(SHOP_PACK_LINES))
+        SHOP_PACK_LINES[line].steps.forEach(([price, contents, extras], i) => add('sp_' + line + '_' + (i + 1), line, i + 1, SHOP_PACK_LINES[line].name, price, contents, extras, false));
+    return items;
+})();
+
+function shopPackItem(itemId) { return Object.prototype.hasOwnProperty.call(SHOP_PACK_ITEMS, itemId) ? SHOP_PACK_ITEMS[itemId] : null; }
+
+// Alles, was ein Paket liefert (Inhalt + Zugabe) als Liste [Art, Index, Anzahl]
+function shopPackDelivery(pack) { return pack.contents.concat(pack.extras).map(p => [p.kind, p.index, p.count]); }
+
+// Shop-Woche: beginnt Montag 12:00 Uhr Berlin (Tageswechsel der goldenen Kiste). Schluessel = Datum dieses Montags.
+function shopWeekKey(now) {
+    const day = new Date(giftBoxGoldenDayKey(now) + 'T00:00:00Z');
+    day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
+    return day.toISOString().slice(0, 10);
+}
+function shopSecondsToNextWeek(now) {
+    const start = now || new Date(), monday = new Date(shopWeekKey(start) + 'T10:00:00Z');   // 12:00 Berlin = 10:00 UTC (Sommer) oder 11:00 UTC (Winter)
+    monday.setUTCDate(monday.getUTCDate() + 7);
+    if (shopWeekKey(monday) === shopWeekKey(start)) monday.setUTCHours(11);
+    return Math.max(1, Math.ceil((monday.getTime() - start.getTime()) / 1000));
 }
 
-function shopFleetPack(item) {
-    return item && item.reward_kind === 'fleetpack' && Object.prototype.hasOwnProperty.call(SHOP_FLEET_PACKS, item.item_id) ? SHOP_FLEET_PACKS[item.item_id] : null;
+// Was der Spieler schon gekauft hat -> naechste Stufe je Reihe, Nummer des Wochenangebots, Sperre bis Montag
+async function shopPackState(playFabId, now) {
+    const rows = playFabId ? (await pool.query('SELECT line, step, week_key FROM shop_pack_sales WHERE playfab_id = $1', [playFabId])).rows : [];
+    const weekly = rows.filter(s => s.line === 'woche'), done = weekly.length, week = shopWeekKey(now), steps = {};
+    for (const line of Object.keys(SHOP_PACK_LINES)) {
+        const last = SHOP_PACK_LINES[line].steps.length;
+        steps[line] = SHOP_PACK_LINES[line].advanced && rows.length < SHOP_PACK_ADVANCED_AFTER ? 0
+            : Math.min(last, 1 + rows.filter(s => s.line === line).reduce((m, s) => Math.max(m, Number(s.step)), 0));
+    }
+    const count = SHOP_WEEKLY_PACKS.length;
+    return { steps, weekly: 1 + (done < count ? done : SHOP_WEEKLY_LOOP_FROM + (done - count) % (count - SHOP_WEEKLY_LOOP_FROM)), weeklyLocked: weekly.some(s => s.week_key === week) };
 }
 
-// Alles, was ein Paket liefert (Inhalt + Zugabe) als Liste [Art, Index, Anzahl]; null = kein (bekanntes) Paket
-function shopFleetPackContents(item) {
-    const pack = shopFleetPack(item);
-    return pack ? pack.contents.concat(pack.extras) : null;
+async function shopPacksFor(caller, now) {
+    if (isAdminCaller(caller)) return Object.values(SHOP_PACK_ITEMS);
+    const state = await shopPackState(caller && caller.playFabId, now);
+    const list = [Object.assign({}, SHOP_PACK_ITEMS['sp_woche_' + state.weekly], { locked_seconds: state.weeklyLocked ? shopSecondsToNextWeek(now) : 0 })];
+    for (const line of Object.keys(state.steps)) if (state.steps[line] > 0) list.push(SHOP_PACK_ITEMS['sp_' + line + '_' + state.steps[line]]);
+    return list;
+}
+
+// Darf der Spieler genau dieses Paket jetzt kaufen? null = ja, sonst der Grund. Muss unter der Spieler-Sperre laufen.
+async function shopPackProblem(caller, pack, quantity) {
+    if (quantity !== 1) return 'Pakete gibt es nur einzeln.';
+    if (isAdminCaller(caller)) return null;
+    const state = await shopPackState(caller.playFabId);
+    if (pack.weekly) {
+        if (state.weeklyLocked) return 'Dein Wochenangebot hast du schon gekauft. Das nächste gibt es ab Montag.';
+        return pack.pack_step === state.weekly ? null : 'Dieses Angebot ist gerade nicht verfügbar.';
+    }
+    const step = state.steps[pack.pack_line];
+    if (pack.pack_step === step) return null;
+    return pack.pack_step < step ? 'Dieses Paket gibt es nur einmal. Öffne den Shop neu, dann siehst du das nächste.' : 'Dieses Paket ist für dich noch nicht verfügbar.';
+}
+
+async function shopPackRemember(playFabId, pack) {
+    await pool.query('INSERT INTO shop_pack_sales (playfab_id, line, step, week_key, price_vc) VALUES ($1, $2, $3, $4, $5)', [playFabId, pack.pack_line, pack.pack_step, shopWeekKey(), pack.cost_icc]);
 }
 
 // Rohstoffe (Pakete, Kleine Kisten): nur Materialwert, auf ganze ICC aufgerundet (mindestens 1)
