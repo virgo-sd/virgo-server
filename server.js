@@ -10123,8 +10123,9 @@ function buildReturnFleet(fleet, now, warshipsRemaining, lootRessources) {
 // #####################################################################
 const FLIGHT_RANGE = [0, 1000000, 1000000, 1000000, 1000000];                           // Reichweite je Antrieb 1-4 in Punkten. GEAENDERT 09.12.2026 (Altan): KEINE harte Reichweite mehr - die natuerliche Grenze ist der Treibstoff im Laderaum (frueher 45/180/unbegrenzt)
 // GEAENDERT 10.12.2026 (Altan, Planung Vault "Antriebe und Reisen in der Galaxie"): neue Treibstoffwerte; Spiegel von FlightModel.cs (Engine04 gesperrt, alte Werte 90 nicht neu festgelegt)
-const FLIGHT_WARSHIP_FUEL = [[6,0,0,0],[13,0,0,0],[61,76,0,0],[215,295,355,90],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0]];
-const FLIGHT_SHIP_FUEL    = [[1,0,0,0],[50,75,100,90],[15,40,100,150],[355,555,777,0],[20,50,0,0],[20,0,0,0]];
+// GEAENDERT 31.12.2026 (Altan: "erst mal guenstig und leistbar"): Warship01-04, Containerschiff und Kolonisationsschiff deutlich billiger (vorher 6 / 13 / 61,76 / 215,295,355 / 50,75,100 / 355,555,777)
+const FLIGHT_WARSHIP_FUEL = [[1,0,0,0],[2,0,0,0],[10,15,0,0],[40,60,80,90],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0],[4,0,0,0]];
+const FLIGHT_SHIP_FUEL    = [[1,0,0,0],[10,15,20,90],[15,40,100,150],[30,45,60,0],[20,50,0,0],[20,0,0,0]];
 const FLIGHT_WARSHIP_SLOTS = { transport: [0,0,2,20,300,1000,1500,2500,5000,20000], use: [1,2,4,0,0,0,0,0,0,0] };   // Warship03 = Mini-Traeger, 2 Plaetze (vorher 7)
 const FLIGHT_SHIP_SLOTS    = { transport: [0,4,250,0,0,0], use: [1,0,0,0,100,100] };
 const FLIGHT_TIME_TOLERANCE = 0.75;                                                    // Ankunft - Abflug muss mindestens so viel der Soll-Flugzeit betragen
