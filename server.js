@@ -6559,6 +6559,26 @@ app.get('/shop/items', async (req, res) => {
     }
 });
 
+// ADMIN (31.12.2026, Altan): Paketstufen eines Spielers senken. steps = 1..98 Stufen, 0 oder leer = ganz zurueck. Die Kaeufe bleiben erhalten (shopPackLower).
+app.post('/admin/shopPacksDown', async (req, res) => {
+    const { requesterCommanderId, targetCommanderId } = req.body;
+    if (!(await requireAdminCaller(req, res, requesterCommanderId))) return;
+    const target = parseInt(targetCommanderId, 10), steps = req.body.steps ? Number(req.body.steps) : SHOP_PACK_DOWN_ALL;
+    if (!Number.isInteger(target) || target < 1 || !Number.isInteger(steps) || steps < 1 || steps > SHOP_PACK_DOWN_ALL)
+        return res.status(400).json({ success: false, error: 'Commander-ID oder Stufenzahl ungültig.' });
+    try {
+        const found = (await pool.query('SELECT playfab_id FROM commander_highscore WHERE commander_id = $1', [target])).rows[0];
+        if (!found || !found.playfab_id) return res.status(404).json({ success: false, error: 'Kein Account für Commander ' + target + ' gefunden' });
+        const state = await withPlayerLock(found.playfab_id, async () => { await shopPackLower(found.playfab_id, steps); return shopPackState(found.playfab_id); });
+        const prices = Object.keys(state.steps).filter(l => state.steps[l] > 0).map(l => SHOP_PACK_ITEMS['sp_' + l + '_' + state.steps[l]].cost_icc);
+        console.log('[Server] Shop-Paketstufen gesenkt: Commander ' + target + ', ' + (steps === SHOP_PACK_DOWN_ALL ? 'ganz zurueck' : steps + ' Stufe(n)'));
+        res.json({ success: true, minPrice: Math.min(...prices), maxPrice: Math.max(...prices) });
+    } catch (error) {
+        console.error('[Server] admin/shopPacksDown Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+
 // NEU (04.10.2026): Kaufmenge. Preis UND Belohnung werden serverseitig mit der Menge multipliziert; der
 // Client schickt nur die gewuenschte Anzahl. Fehlt "quantity" (aeltere Client-Version), gilt 1.
 const SHOP_MAX_QUANTITY = 999;
@@ -14096,15 +14116,32 @@ function shopSecondsToNextWeek(now) {
 
 // Was der Spieler schon gekauft hat -> naechste Stufe je Reihe, Nummer des Wochenangebots, Sperre bis Montag
 async function shopPackState(playFabId, now) {
-    const rows = playFabId ? (await pool.query('SELECT line, step, week_key FROM shop_pack_sales WHERE playfab_id = $1', [playFabId])).rows : [];
-    const weekly = rows.filter(s => s.line === 'woche'), done = weekly.length, week = shopWeekKey(now), steps = {};
-    for (const line of Object.keys(SHOP_PACK_LINES)) {
-        const last = SHOP_PACK_LINES[line].steps.length;
-        steps[line] = SHOP_PACK_LINES[line].advanced && rows.length < SHOP_PACK_ADVANCED_AFTER ? 0
-            : Math.min(last, 1 + rows.filter(s => s.line === line).reduce((m, s) => Math.max(m, Number(s.step)), 0));
+    const rows = playFabId ? (await pool.query('SELECT line, step, week_key FROM shop_pack_sales WHERE playfab_id = $1 ORDER BY id', [playFabId])).rows : [];
+    const count = SHOP_WEEKLY_PACKS.length, week = shopWeekKey(now), steps = {}, reached = {};
+    const weeklyIndex = n => n < count ? n : SHOP_WEEKLY_LOOP_FROM + (n - count) % (count - SHOP_WEEKLY_LOOP_FROM);
+    let done = 0, bought = 0;
+    for (const s of rows) {   // der Reihe nach: Kaeufe heben die Stufe, ein Vermerk SHOP_PACK_DOWN senkt sie
+        const step = Number(s.step);
+        if (s.line === SHOP_PACK_DOWN) {
+            for (const line of Object.keys(reached)) reached[line] = Math.max(0, reached[line] - step);
+            done = Math.max(0, weeklyIndex(done) - step);
+            if (step >= SHOP_PACK_DOWN_ALL) bought = 0;
+        } else {
+            bought++;
+            if (s.line === 'woche') done++; else reached[s.line] = Math.max(reached[s.line] || 0, step);
+        }
     }
-    const count = SHOP_WEEKLY_PACKS.length;
-    return { steps, weekly: 1 + (done < count ? done : SHOP_WEEKLY_LOOP_FROM + (done - count) % (count - SHOP_WEEKLY_LOOP_FROM)), weeklyLocked: weekly.some(s => s.week_key === week) };
+    for (const line of Object.keys(SHOP_PACK_LINES))
+        steps[line] = SHOP_PACK_LINES[line].advanced && bought < SHOP_PACK_ADVANCED_AFTER ? 0 : Math.min(SHOP_PACK_LINES[line].steps.length, 1 + (reached[line] || 0));
+    return { steps, weekly: 1 + weeklyIndex(done), weeklyLocked: rows.some(s => s.line === 'woche' && s.week_key === week) };
+}
+
+// STUFEN SENKEN (31.12.2026, Altan): Der Spieler sieht wieder guenstigere Pakete. Kein Kauf wird geloescht oder veraendert - in derselben Tabelle steht danach nur ein
+// Vermerk (line = SHOP_PACK_DOWN, step = wie viele Stufen, Preis 0), den shopPackState der Reihe nach mitrechnet. SHOP_PACK_DOWN_ALL = ganz zurueck auf Anfang
+// (dann kommen auch Schiff-Mix und Kampfgeschwader erst nach drei weiteren Kaeufen). Das Wochenangebot faellt mit, bleibt aber einmal je Woche.
+const SHOP_PACK_DOWN = 'stufe_runter', SHOP_PACK_DOWN_ALL = 99;
+async function shopPackLower(playFabId, stepsDown) {
+    await pool.query('INSERT INTO shop_pack_sales (playfab_id, line, step, week_key, price_vc) VALUES ($1, $2, $3, $4, $5)', [playFabId, SHOP_PACK_DOWN, stepsDown, shopWeekKey(), 0]);
 }
 
 async function shopPacksFor(caller, now) {
