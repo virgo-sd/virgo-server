@@ -5026,7 +5026,13 @@ app.post('/admin/giveAccountResource', async (req, res) => {
             commander.accountResources = [0, 0, 0, 0, 0];
 
         if (ressIndex === 4) await iccGuard(targetPlayFabId, commander); // ICC-Waechter (§28)
-        commander.accountResources[ressIndex] = Math.max(0, commander.accountResources[ressIndex] + amount);
+        const before = Number(commander.accountResources[ressIndex]) || 0;
+        commander.accountResources[ressIndex] = Math.max(0, before + amount);
+        // NEU 31.12.2026: Ist der Spieler gerade online, schreibt sein Spiel den alten Kontostand darueber. Darum bekommt jede Gutschrift eine Nummer:
+        // das Spiel rechnet unbekannte Nummern beim Abgleich genau einmal dazu (ServerMergeRules.ApplyAccountCredits; der Client merkt sich 60, hier hoechstens 30).
+        const credits = Array.isArray(commander.accountCredits) ? commander.accountCredits : [];
+        credits.push({ id: 'g' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), index: ressIndex, amount: commander.accountResources[ressIndex] - before });
+        commander.accountCredits = credits.slice(-30);
 
         await playfabServer('/Server/UpdateUserData', {
             PlayFabId: targetPlayFabId,
