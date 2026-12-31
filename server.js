@@ -10167,11 +10167,29 @@ function flightEngineBonus(fleet, commander) {
     return bonus;
 }
 
+// NEU 31.12.2026 (Altan): Wie viele Schiffe sind angedockt? Spiegel von FlightModel.Dock (dort als Schleife, hier direkt gerechnet): erst Kosmosjaeger (nur an Traegerschiffe),
+// dann Raumjaeger, Orbitaljaeger, Sonde, Annexionsschiff, Kernbombe. Passt nicht alles, fliegen moeglichst wenige Kosmosjaeger selbst (dann bietet jeder 2 Plaetze an).
+function flightDocked(w, s) {
+    const W = FLIGHT_WARSHIP_SLOTS, S = FLIGHT_SHIP_SLOTS, dw = [0,0,0,0,0,0,0,0,0,0], ds = [0,0,0,0,0,0];
+    let heavy = 0, bulk = 0, demand = 0;
+    for (let i = 0; i < 10; i++) { if (i === 2) continue; if (i >= 3) heavy += w[i] * W.transport[i]; demand += w[i] * W.use[i]; }
+    for (let i = 0; i < 6; i++) { bulk += s[i] * S.transport[i]; demand += s[i] * S.use[i]; }
+    const flying = Math.min(w[2], Math.max(0, w[2] - Math.floor(heavy / W.use[2]), Math.ceil((demand - bulk - heavy + w[2] * W.use[2]) / (W.transport[2] + W.use[2]))));
+    dw[2] = w[2] - flying;
+    let free = heavy + bulk + flying * W.transport[2] - dw[2] * W.use[2];
+    const dock = (n, use) => { const d = Math.min(n, Math.floor(Math.max(0, free) / use)); free -= d * use; return d; };
+    for (const i of [1, 0]) dw[i] = dock(w[i], W.use[i]);
+    for (const i of [0, 4, 5]) ds[i] = dock(s[i], S.use[i]);
+    return { w: dw, s: ds };
+}
+
 // Treibstoffbedarf (Wasserstoff) einer Flotte fuer die Strecke; w/s = Schiffszahlen (10 Kriegsschiffe, 6 Zivilschiffe), points = Entfernung in Punkten
+// GEAENDERT 31.12.2026 (Altan): Angedockte Schiffe zahlen nichts, nur ihr Traeger. Spiegel: FlightModel.Fuel
 function fleetFuelNeed(w, s, engine, points, fuelFactor, engineBonus) {
+    const docked = flightDocked(w, s);
     let fuel = 0;
-    for (let i = 0; i < 10; i++) fuel += w[i] * flightFuelPerPoint(FLIGHT_WARSHIP_FUEL, i, engine);
-    for (let i = 0; i < 6; i++)  fuel += s[i] * flightFuelPerPoint(FLIGHT_SHIP_FUEL, i, engine);
+    for (let i = 0; i < 10; i++) fuel += (w[i] - docked.w[i]) * flightFuelPerPoint(FLIGHT_WARSHIP_FUEL, i, engine);
+    for (let i = 0; i < 6; i++)  fuel += (s[i] - docked.s[i]) * flightFuelPerPoint(FLIGHT_SHIP_FUEL, i, engine);
     const speedFactor = Math.min(1, Math.max(FLIGHT_MIN_FUEL_SPEED, Number(fuelFactor) || 1));   // Client: 100 % ... 25 % (langsamer = weniger Treibstoff, aber laengere Flugzeit)
     return Math.round(fuel * points * speedFactor * (100 - flightBonusPercent(engineBonus)) / 100);
 }
