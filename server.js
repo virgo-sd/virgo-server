@@ -1349,6 +1349,8 @@ async function initDatabase() {
         await pool.query(`UPDATE support_messages SET status = 'read' WHERE is_read = true AND status = 'new';`);
         // NEU 11.12.2026 (Altan): Herkunft der Nachricht fuer die Symbole im Support-Eingang: 'login' (Kontaktformular Login-Seite/Impressum, ohne Anmeldung), 'chat' (Support im Chat), 'options' (Optionsmenue); alte Zeilen NULL
         await pool.query(`ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS source TEXT;`);
+        // NEU 01.01.2027: true = angemeldet von genau diesem Commander gesendet. Nur solche Anfragen sperren den Virgo-Shop (§77), sonst koennte jemand mit fremder Commander-ID andere sperren.
+        await pool.query(`ALTER TABLE support_messages ADD COLUMN IF NOT EXISTS verified_sender BOOLEAN NOT NULL DEFAULT false;`);
         // NEU 31.10.2026 (§48): Live-Support-Gespraeche (Aufbewahrung 30 Tage, Loeschung bei Kontoloeschung)
         await pool.query(`CREATE TABLE IF NOT EXISTS support_chats (
             id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, pfid TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '',
@@ -1381,6 +1383,8 @@ async function initDatabase() {
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_buyback_commander ON plunder_buyback (commander_id, sold_at DESC);`);
         // NEU 01.01.2027 (§77): gekaufte Schiffe aus dem Virgo-Shop, die als Flotte unterwegs sind (landed_at = gutgeschrieben)
         await pool.query(`CREATE TABLE IF NOT EXISTS shop_deliveries (id SERIAL PRIMARY KEY, fleet_id TEXT NOT NULL UNIQUE, commander_id INTEGER NOT NULL, playfab_id TEXT NOT NULL, coord TEXT NOT NULL, warships JSONB NOT NULL, ships JSONB NOT NULL, departed_at TIMESTAMPTZ NOT NULL, arrive_at TIMESTAMPTZ NOT NULL, checked_at TIMESTAMPTZ NULL, landed_at TIMESTAMPTZ NULL);`);
+        for (const col of ['title TEXT NULL', 'cost_vc INTEGER NOT NULL DEFAULT 0', 'cancelled_at TIMESTAMPTZ NULL', 'ticket_id INTEGER NULL'])   // 01.01.2027: Handel widerrufen
+            await pool.query('ALTER TABLE shop_deliveries ADD COLUMN IF NOT EXISTS ' + col);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_shop_deliveries_open ON shop_deliveries (arrive_at) WHERE landed_at IS NULL;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank (commander_id INTEGER PRIMARY KEY, sold INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 12.12.2026 (§73): Ruf beim Schrotthaendler = verkaufte Stuecke
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_shop_buys (commander_id INTEGER NOT NULL, day_key TEXT NOT NULL, offer_id TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (commander_id, day_key, offer_id));`);   // NEU 19.12.2026: Tagesgrenze je Tagesangebot
@@ -5153,10 +5157,11 @@ app.post('/supportMessage', async (req, res) => {
         const dup = await pool.query(`SELECT 1 FROM support_messages WHERE message = $1 AND created_at > now() - interval '24 hours' LIMIT 1`, [full]);
         if (dup.rows.length > 0) return res.status(409).json({ success: false, error: 'Diese Nachricht haben wir schon erhalten. Danke!' });
         const result = await pool.query(
-            `INSERT INTO support_messages (sender_commander_id, sender_name, message, source)
-             VALUES ($1, $2, $3, $4) RETURNING *`,
+            `INSERT INTO support_messages (sender_commander_id, sender_name, message, source, verified_sender)
+             VALUES ($1, $2, $3, $4, $5) RETURNING *`,
             [parseInt(senderCommanderId, 10) || null, senderName ? cleanDisplayName(senderName) : null, full,
-             ['login', 'chat', 'options'].includes(req.body.source) ? req.body.source : null]   // NEU 11.12.2026: nur feste Werte, sonst NULL
+             ['login', 'chat', 'options'].includes(req.body.source) ? req.body.source : null,   // NEU 11.12.2026: nur feste Werte, sonst NULL
+             !!supportCaller && Number(supportCaller.commanderId) === parseInt(senderCommanderId, 10)]
         );
         const row = result.rows[0];
         sendSupportEmail(`[VIRGO Support] ${row.sender_name || 'unbekannt'}${row.sender_commander_id ? ' (#' + row.sender_commander_id + ')' : ' (ohne Login)'}`, full);   // §46 (d), schlaegt still fehl
@@ -5223,6 +5228,20 @@ async function supportMailTo(commanderId, subject, body) {
     });
 }
 
+// NEU 01.01.2027 (Altan): Wird eine Anfrage erledigt, bekommt der Spieler Bescheid. Mit Antwort steht der Satz unter der Antwort, ohne Antwort kommt eine eigene kurze Mail.
+function supportClosedText(id) { return 'Dein Support-Ticket mit der Nummer ' + id + ' wurde geschlossen. Sollte dein Anliegen noch nicht erledigt sein, nimm bitte noch einmal Kontakt zu uns auf.'; }   // LOCALIZE
+function supportQuote(message) { const m = String(message || ''); return m.length > 200 ? m.slice(0, 200) + ' ...' : m; }
+// Ohne Antwort erledigen. Rueckgabe false = Nummer unbekannt. Schon erledigt: keine zweite Mail. Eine nicht zustellbare Mail haelt das Erledigen nicht auf.
+async function supportCloseSilently(id) {
+    const row = (await pool.query(`UPDATE support_messages SET status = 'done', is_read = true WHERE id = $1 AND status <> 'done' RETURNING sender_commander_id, message`, [id])).rows[0];
+    if (!row) return (await pool.query('SELECT id FROM support_messages WHERE id = $1', [id])).rows.length > 0;
+    if (row.sender_commander_id) {
+        try { await supportMailTo(row.sender_commander_id, 'Support-Ticket ' + id + ' geschlossen', supportClosedText(id) + '\n\n---\nDeine Nachricht:\n' + supportQuote(row.message)); }   // LOCALIZE
+        catch (e) { console.error('[Support] Abschluss-Mail zu Ticket ' + id + ':', e.message); }
+    }
+    return true;
+}
+
 app.get('/admin/support', async (req, res) => {
     if (!supportKeyOk(req)) return res.status(403).json({ success: false, error: 'Nicht autorisiert' });
     try {
@@ -5244,6 +5263,7 @@ app.post('/admin/support/status', async (req, res) => {
     const id = parseInt(req.body && req.body.id, 10), status = req.body && req.body.status;
     if (!id || !SUPPORT_STATUSES.includes(status)) return res.status(400).json({ success: false, error: 'id und status (new|read|done) erforderlich' });
     try {
+        if (status === 'done') return (await supportCloseSilently(id)) ? res.json({ success: true }) : res.status(404).json({ success: false, error: 'Nachricht nicht gefunden' });
         const r = await pool.query('UPDATE support_messages SET status = $2, is_read = $3 WHERE id = $1', [id, status, status !== 'new']);
         if (r.rowCount === 0) return res.status(404).json({ success: false, error: 'Nachricht nicht gefunden' });
         res.json({ success: true });
@@ -5266,7 +5286,7 @@ app.post('/admin/support/reply', async (req, res) => {
         if (!row.sender_commander_id) return res.status(400).json({ success: false, error: 'Absender war nicht angemeldet - keine Antwort möglich' });
         if (row.status === 'done') return res.status(409).json({ success: false, error: 'Schon beantwortet/erledigt' });
         const quote = row.message.length > 200 ? row.message.slice(0, 200) + ' ...' : row.message;
-        await supportMailTo(row.sender_commander_id, 'Antwort vom VIRGO-Support', `${text}\n\n---\nDeine Nachricht:\n${quote}`);
+        await supportMailTo(row.sender_commander_id, 'Antwort vom VIRGO-Support', `${text}\n\n${supportClosedText(id)}\n\n---\nDeine Nachricht:\n${quote}`);
         await pool.query(`UPDATE support_messages SET status = 'done', is_read = true, reply = $2, replied_at = now() WHERE id = $1`, [id, text]);
         res.json({ success: true });
     } catch (e) {
@@ -5805,7 +5825,7 @@ app.post('/support/inbox/form/:id/reply', async (req, res) => {
         if (!row.sender_commander_id) return res.status(400).json({ success: false, error: 'Der Absender war nicht angemeldet - keine Antwort möglich. Du kannst die Nachricht als erledigt markieren.' });
         if (row.status === 'done') return res.status(409).json({ success: false, error: 'Schon beantwortet oder erledigt.' });
         const quote = row.message.length > 200 ? row.message.slice(0, 200) + ' ...' : row.message;
-        await supportMailTo(row.sender_commander_id, 'Antwort vom VIRGO-Support', text + '\n\n---\nDeine Nachricht:\n' + quote);
+        await supportMailTo(row.sender_commander_id, 'Antwort vom VIRGO-Support', text + '\n\n' + supportClosedText(id) + '\n\n---\nDeine Nachricht:\n' + quote);
         await pool.query(`UPDATE support_messages SET status = 'done', is_read = true, reply = $2, replied_at = now() WHERE id = $1`, [id, text]);
         res.json({ success: true });
     } catch (e) { console.error('[Eingang] form reply:', e.message); res.status(500).json({ success: false, error: 'Zustellung fehlgeschlagen: ' + e.message }); }
@@ -5817,8 +5837,7 @@ app.post('/support/inbox/form/:id/done', async (req, res) => {
     const id = parseInt(req.params.id, 10);
     if (!id) return res.status(400).json({ success: false, error: 'Ungültige Nummer.' });
     try {
-        const r = await pool.query(`UPDATE support_messages SET status = 'done', is_read = true WHERE id = $1`, [id]);
-        if (r.rowCount === 0) return res.status(404).json({ success: false, error: 'Nachricht nicht gefunden.' });
+        if (!(await supportCloseSilently(id))) return res.status(404).json({ success: false, error: 'Nachricht nicht gefunden.' });
         res.json({ success: true });
     } catch (e) { console.error('[Eingang] form done:', e.message); res.status(500).json({ success: false, error: 'Interner Serverfehler.' }); }
 });
@@ -6609,8 +6628,8 @@ function shopDeliveryBuild(commander, playFabId, coord, goods, quantity, seconds
     return d;
 }
 async function shopDeliveryInsert(d) {
-    await pool.query('INSERT INTO shop_deliveries (fleet_id, commander_id, playfab_id, coord, warships, ships, departed_at, arrive_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)',
-        [d.fleet_id, d.commander_id, d.playfab_id, d.coord, JSON.stringify(d.warships), JSON.stringify(d.ships), d.departed_at, d.arrive_at]);
+    await pool.query('INSERT INTO shop_deliveries (fleet_id, commander_id, playfab_id, coord, warships, ships, departed_at, arrive_at, title, cost_vc) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10)',
+        [d.fleet_id, d.commander_id, d.playfab_id, d.coord, JSON.stringify(d.warships), JSON.stringify(d.ships), d.departed_at, d.arrive_at, d.title || null, d.cost_vc || 0]);
 }
 // Wartet die Lieferung noch auf ihre Gutschrift?
 async function shopDeliveryOpen(fleetId) {
@@ -6625,7 +6644,7 @@ function shopDeliveryText(d) {
 // Landung (aus processReturn, Aufrufer haelt die Reihe des Spielers): Schiffe aus der Tabelle auf die Kolonie buchen, genau einmal
 async function shopDeliveryLand(playFabId, commander, fleet, log) {
     const d = (await pool.query('UPDATE shop_deliveries SET landed_at = now() WHERE fleet_id = $1 AND playfab_id = $2 AND landed_at IS NULL RETURNING coord, warships, ships', [String(fleet.fleetId), playFabId])).rows[0];
-    if (!d) { log.push('Lieferung ' + fleet.fleetId + ' war schon gutgeschrieben'); return; }
+    if (!d) { fleet.deliveryVoid = true; log.push('Lieferung ' + fleet.fleetId + ' war schon gutgeschrieben oder widerrufen'); return; }   // deliveryVoid: kein "gelandet" im Logbuch
     const coord = marketReturnCoord(commander, d.coord) || d.coord;   // Kolonie inzwischen weg: Hauptplanet
     try {
         const planet = (await marketLoadPlanets(playFabId, [coord]))[coord];
@@ -6661,6 +6680,71 @@ async function shopDeliverySweep(now) {
     } catch (e) { console.error('[Shop] Lieferungen pruefen:', e.message); }
 }
 
+// ---- HANDEL WIDERRUFEN (NEU 01.01.2027, Altan) ----
+// Solange die Lieferung noch fliegt, kann der Kaeufer widerrufen: Die Schiffe werden NICHT gutgeschrieben, die VC bleiben abgebucht, und der Support bekommt eine fertige Nachricht.
+// Erst der Support entscheidet, was passiert (VC zurueck, Schiffe doch liefern ...). Die Zeile gilt danach als erledigt (landed_at gesetzt), deshalb bucht weder Client noch Tick sie nach.
+function shopCancelMessage(d) {
+    return ['HANDEL WIDERRUFEN', 'Ich möchte diesen Kauf im Virgo-Shop widerrufen.', '', 'Handelsnummer: ' + d.fleet_id, 'Artikel: ' + (d.title || shopDeliveryText(d)), 'Schiffe: ' + shopDeliveryText(d),
+        'Preis: ' + marketNum(d.cost_vc) + ' VC', 'Gekauft: ' + formatTimestamp(new Date(d.departed_at)), 'Ankunft wäre gewesen: ' + formatTimestamp(new Date(d.arrive_at)), 'Zielkolonie: ' + d.coord, '',
+        'Die Schiffe wurden nicht gutgeschrieben, die VC sind noch abgebucht.'].join('\n');
+}
+// Spamschutz (Altan): Solange eine eigene Support-Anfrage offen ist, ist der Virgo-Shop gesperrt. false = nur Widerrufe sperren.
+const SHOP_LOCK_ANY_TICKET = true;
+async function shopOpenTicket(commanderId) {
+    return (await pool.query(`SELECT id, message, source, created_at FROM support_messages WHERE sender_commander_id = $1 AND verified_sender AND status IN ('new', 'read')${SHOP_LOCK_ANY_TICKET ? '' : " AND source = 'widerruf'"} ORDER BY created_at ASC LIMIT 1`, [Number(commanderId)])).rows[0] || null;
+}
+
+app.get('/shop/lock', async (req, res) => {
+    const caller = await requireCaller(req, res); if (!caller) return;
+    try {
+        const t = await shopOpenTicket(caller.commanderId);
+        res.json({ success: true, locked: !!t, ticketId: t ? t.id : 0, createdAt: t ? new Date(t.created_at).toISOString() : '', text: t ? (t.message.length > 600 ? t.message.slice(0, 600) + ' ...' : t.message) : '' });
+    } catch (error) {
+        console.error('[Server] shop/lock Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Interner Serverfehler.' });
+    }
+});
+
+app.post('/shop/delivery/cancel', async (req, res) => {
+    const fleetId = String(req.body && req.body.fleetId || '').slice(0, 80);
+    if (!fleetId.startsWith(SHOP_DELIVERY_PREFIX)) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    const caller = await requireCaller(req, res); if (!caller) return;
+    try {
+    await withPlayerLock(caller.playFabId, async () => {
+        const d = (await pool.query(`UPDATE shop_deliveries SET landed_at = now(), cancelled_at = now() WHERE fleet_id = $1 AND playfab_id = $2 AND landed_at IS NULL AND arrive_at > now()
+            RETURNING fleet_id, coord, warships, ships, departed_at, arrive_at, title, cost_vc`, [fleetId, caller.playFabId])).rows[0];
+        if (!d) return res.status(409).json({ success: false, error: 'Diese Lieferung ist schon gelandet oder wurde schon widerrufen.' });   // LOCALIZE
+        let commander, ticketId;
+        try {
+            commander = await stationedLoadCommanderData(caller.playFabId);
+            if (!commander) throw new Error('Keine Spielerdaten');
+            const text = shopCancelMessage(d);
+            ticketId = (await pool.query(`INSERT INTO support_messages (sender_commander_id, sender_name, message, source, verified_sender) VALUES ($1, $2, $3, 'widerruf', true) RETURNING id`,
+                [Number(caller.commanderId), cleanDisplayName(commander.visibleName || ''), text])).rows[0].id;
+            sendSupportEmail(`[VIRGO Support] Handel widerrufen #${ticketId} (#${caller.commanderId})`, text);
+        } catch (e) {   // ohne Support-Anfrage kein Widerruf: die Lieferung fliegt weiter
+            await pool.query('UPDATE shop_deliveries SET landed_at = NULL, cancelled_at = NULL WHERE fleet_id = $1', [fleetId]);
+            throw e;
+        }
+        // Ab hier gilt der Widerruf. Die folgenden Schritte raeumen nur auf, Fehler machen ihn nicht rueckgaengig.
+        try {
+            await pool.query('UPDATE shop_deliveries SET ticket_id = $2 WHERE fleet_id = $1', [fleetId, ticketId]);
+            const before = (commander.activeFleets || []).length;
+            commander.activeFleets = (commander.activeFleets || []).filter(f => !(f && f.fleetId === fleetId));
+            if (commander.activeFleets.length !== before) await stationedSaveCommanderData(caller.playFabId, commander);
+            await fleetJournalAdd(caller.commanderId, shopDeliveryFleet(Object.assign({ commander_id: caller.commanderId }, d)), 'ende', 'widerruf', null, {});
+            for (const [kind, list] of [['warship', d.warships], ['ship', d.ships]])   // die Schiffe gibt es nicht: Geschenk-Anteil (§58) wieder abziehen
+                for (let i = 0; i < list.length; i++) if (list[i] > 0) await giftShareAdd(caller.commanderId, kind, i, -list[i]);
+        } catch (e) { console.error('[Shop] Widerruf ' + fleetId + ' aufraeumen:', e.message); }
+        console.log('[Shop] Handel widerrufen: ' + fleetId + ', Ticket ' + ticketId);
+        res.json({ success: true, ticketId });
+    });
+    } catch (error) {
+        console.error('[Server] shop/delivery/cancel Fehler:', error.message);
+        res.status(500).json({ success: false, error: 'Der Widerruf hat nicht geklappt. Bitte versuche es gleich noch einmal.' });   // LOCALIZE
+    }
+});
+
 app.post('/shop/purchase', async (req, res) => {
     const { playFabId, itemId, targetCoord } = req.body;
     if (!playFabId || !itemId || !targetCoord || typeof itemId !== 'string' || typeof targetCoord !== 'string')
@@ -6674,6 +6758,8 @@ app.post('/shop/purchase', async (req, res) => {
 
     try {
     await withPlayerLock(playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
+        const ticket = await shopOpenTicket(shopCaller.commanderId);   // 01.01.2027: offene Support-Anfrage sperrt den Shop
+        if (ticket) return res.status(409).json({ success: false, locked: true, error: 'Es ist noch eine Support-Anfrage von dir offen (Ticket ' + ticket.id + '). Sobald sie erledigt ist, kannst du hier wieder einkaufen.' });   // LOCALIZE
         const pack = shopPackItem(itemId);   // 31.12.2026: Schiffspakete stehen im Code (§28), nicht in der Datenbank
         const itemResult = pack ? { rows: [pack] } : await pool.query(
             'SELECT * FROM shop_items WHERE item_id = $1 AND active = true',
@@ -6753,6 +6839,7 @@ app.post('/shop/purchase', async (req, res) => {
         if (flying.length < contents.length) toSave[planetKey] = planet;
         if (flying.length > 0) {
             delivery = shopDeliveryBuild(commander, playFabId, targetCoord, flying, quantity, totalCost, new Date());
+            delivery.title = pack ? pack.display_name : shopDeliveryText(delivery); delivery.cost_vc = totalCost;   // fuer einen Widerruf
             if (!Array.isArray(commander.activeFleets)) commander.activeFleets = [];
             commander.activeFleets.push(shopDeliveryFleet(delivery));
             await shopDeliveryInsert(delivery);   // zuerst die Tabelle: ohne sie wuerde die Flotte bei der Landung nichts bringen
@@ -17924,7 +18011,7 @@ async function fleetJournalStart(commander, fleet, parentId, note) {
 }
 // Nach der Ankunft (Tick und /processFleet). produced = neue Rueckflug-Flotte dieser Ankunft oder null.
 async function fleetJournalArrival(commander, fleet, kind, produced) {
-    if (!commander || !fleet || produced === COLONIZE_DEFER) return;
+    if (!commander || !fleet || produced === COLONIZE_DEFER || fleet.deliveryVoid) return;
     const id = commander.commanderId;
     const before = fleetJournalShips(fleet);
     const after = produced ? fleetJournalShips(produced) : 0;
@@ -17993,7 +18080,7 @@ function fleetJournalProblems(rows, activeIds, now) {
 const SUPPORT_LOG_MAX = 8000;
 const SUPPORT_LOG_MISSIONS = ['Verlegen', 'Transport', 'Verladen', 'Angriff', 'Kolonisieren', 'Expedition', 'Stationieren', 'Spionage', 'Invasion', 'Zerstörung', 'Rückflug', 'Bergung', 'Belagerung'];
 const SUPPORT_LOG_PROBLEMS = { doppelt: 'DOPPELT VERARBEITET', verschollen: 'NICHT GELANDET', ohne_start: 'GELANDET OHNE START', nach_ende: 'GESTARTET NACH ENDE DES VORGÄNGERS' };
-const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
+const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', lieferung: 'Lieferung aus dem Virgo-Shop gestartet', widerruf: 'HANDEL WIDERRUFEN, nicht gutgeschrieben', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
     rueckflug: 'Rückflug gestartet', zurueckgerufen: 'zurückgerufen', verlegt: 'verlegt, gelandet', verladen: 'verladen, gelandet', entladen: 'entladen', geliefert: 'geliefert', kampf: 'Kampf',
     verband_heimgeschickt: 'aus dem Angriffsverband heimgeschickt', keine_rueckkehr: 'keine Rückkehr', stationierung_abgewiesen: 'Stationierung abgewiesen', kolonisierung_abgewiesen: 'Kolonisierung abgewiesen', nicht_verfuegbar: 'Mission nicht verfügbar' };
 function fleetJournalSupportTime(d) {
