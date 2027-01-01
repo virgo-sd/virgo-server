@@ -9412,6 +9412,15 @@ async function getPlanetOwnerInfo(coord) {
 // joint (NEU 23.12.2026, §76 Angriffsverband): null = normaler Einzelangriff (alles wie bisher). Sonst { code, members: [{ fleet, commander, pfid, own }], known: Map }:
 //   weitere Flotten, die mit attackerFleet (Flotte des Anfuehrers) als EINE Seite kaempfen; own = gehoert dem Anfuehrer selbst (darf Beute tragen).
 //   Ergebnis je Flotte steht danach in member.after / member.returnFleet, joint.fought = true. Speichern der Helfer macht der Aufrufer (jointResolve).
+// NEU 01.01.2027: War der Verteidiger beim Ueberfall im Spiel, schrieb sein Spiel den alten Bestand zurueck - die Beute war doppelt da. Darum bekommt jeder Abzug
+// eine Nummer: das Spiel zieht unbekannte Nummern genau einmal ab (ServerMergeRules.PlanetDebit; der Client merkt sich 40, hier hoechstens 20).
+function noteLootDebit(planet, fleetId, looted) {
+    if (!planet || !Array.isArray(looted) || !looted.some(n => n > 0)) return;
+    const list = Array.isArray(planet.serverDebits) ? planet.serverDebits : [];
+    list.push({ id: String(fleetId || 'F') + '#' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), r: looted.map(n => Math.max(0, Math.floor(n || 0))) });
+    planet.serverDebits = list.slice(-20);
+}
+
 async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet, now, log = [], joint = null) {
     const destCoord = attackerFleet.destinationCoord;
     const jointMembers = joint ? joint.members : [];
@@ -9953,6 +9962,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
                 lootedRessources[idx] = taken;
             }
         }
+        if (!npcCtx) noteLootDebit(defenderPlanet, attackerFleet.fleetId, lootedRessources);
         // NEU 23.12.2026 (Altan): Verband - Haelfte fuer den Anfuehrer, Haelfte fuer die Helfer nach Kampfkraft; danach bleibt fuer Kisten nur der freie Platz des Anfuehrers
         lootShares = jointLootShares(lootedRessources, attackFleets);
         remaining = attackFleets.reduce((a, f, k) => a + (f.leader ? Math.max(0, (f.room || 0) - sumArray(lootShares[k])) : 0), 0);
