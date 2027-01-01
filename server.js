@@ -575,6 +575,7 @@ const RATE_RULES = [
     ['POST', /^\/plunder\/(sell|buyback)$/,            'plunder',  60,    60000],   // NEU 05.12.2026 (§71)
     ['POST', /^\/plunder\/shop\/buy$/,              'plunder',  60,    60000],   // NEU 12.12.2026 (§73): Schrotthaendler-Laden
     ['POST', /^\/verband\//,                         'verband',  60,    60000],   // NEU 23.12.2026 (§76): Angriffsverband
+    ['POST', /^\/scrap\/wrecks\/sell$/,             'plunder',  60,    60000],   // 01.01.2027: Schrotthaendler kauft Wrackteile
     ['POST', /^\/scrap\/ships\/sell$/,              'scrapship',60,    60000],   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe
     ['*',    /^\/(devtodos|admin\/reports|admin\/db-export|admin\/db-import)/, 'adminkey', 300, 3600000]
 ];
@@ -1387,6 +1388,9 @@ async function initDatabase() {
             await pool.query('ALTER TABLE shop_deliveries ADD COLUMN IF NOT EXISTS ' + col);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_shop_deliveries_open ON shop_deliveries (arrive_at) WHERE landed_at IS NULL;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank (commander_id INTEGER PRIMARY KEY, sold INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 12.12.2026 (§73): Ruf beim Schrotthaendler = verkaufte Stuecke
+        await pool.query('ALTER TABLE scrap_rank ADD COLUMN IF NOT EXISTS points BIGINT NOT NULL DEFAULT 0');   // 01.01.2027 (Altan): Ruf = ICC, die der Haendler gezahlt hat; alle beginnen bei 0 (sold zaehlt nur noch als Statistik)
+        for (const col of ['points BIGINT NOT NULL DEFAULT 0', 'coord TEXT NULL'])   // Ruf dieses Verkaufs (Rueckkauf zieht genau ihn ab) + Kolonie der Wrackteile
+            await pool.query('ALTER TABLE plunder_buyback ADD COLUMN IF NOT EXISTS ' + col);
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_shop_buys (commander_id INTEGER NOT NULL, day_key TEXT NOT NULL, offer_id TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (commander_id, day_key, offer_id));`);   // NEU 19.12.2026: Tagesgrenze je Tagesangebot
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_ship_sales (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, paid JSONB NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe (Tagesgrenze + Spur)
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_exchange (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, parts_paid INTEGER NOT NULL, icc_paid BIGINT NOT NULL, rank_index INTEGER NOT NULL, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), ready_at TIMESTAMPTZ NOT NULL, claimed BOOLEAN NOT NULL DEFAULT false, claimed_at TIMESTAMPTZ NULL);`);   // NEU 20.12.2026 (§75): Umtausch Wrackteile gegen Schiffe
@@ -15823,11 +15827,16 @@ async function plunderClaim(playFabId, returnFleetId) {
     return out;
 }
 
-// NEU 01.01.2027 (Altan): Der Schrotthaendler zahlt je nach Ruf einen Teil des Warenwerts: Bronze 25 %, jeder Rang 5 % mehr (Supernova 80 %). Der Warenwert selbst (PLUNDER_ITEMS.value) gilt fuer den Spielerhandel.
-const SCRAP_BUY_START_PERCENT = 25, SCRAP_BUY_PERCENT_PER_RANK = 5;
-function scrapBuyPercent(rankIdx) { return Math.min(100, SCRAP_BUY_START_PERCENT + SCRAP_BUY_PERCENT_PER_RANK * Math.max(0, Math.floor(Number(rankIdx) || 0))); }
+// NEU 01.01.2027 (Altan): Der Schrotthaendler zahlt je nach Ruf einen Teil des Warenwerts (SCRAP_RANKS[].pay, §73). Der Warenwert selbst (PLUNDER_ITEMS.value) gilt fuer den Spielerhandel.
+function scrapBuyPercent(rankIdx) { return SCRAP_RANKS[rankIdx].pay; }
 function plunderPay(id, percent) { return Math.max(1, Math.round(PLUNDER_ITEMS[id].value * percent / 100)); }   // ICC je Stueck
-async function scrapBuyPercentOf(commanderId) { return scrapBuyPercent(scrapRankFor(await scrapRankSold(commanderId))); }
+async function scrapBuyPercentOf(commanderId) { return scrapBuyPercent(scrapRankFor(await scrapRankPoints(commanderId))); }
+
+// Wrackteile beim Schrotthaendler (01.01.2027): Warenwert wie im Spielerhandel (ein Zehntel vom Schiff), Auszahlung nach Ruf. In der Rueckkauf-Liste heissen sie 'wreck_<0-3>'.
+function scrapWreckWorth(i) { return Math.round(marketValuePerUnit('wreck', i) / MARKET_VALUE_WEIGHT[4]); }
+function scrapWreckPay(i, percent) { return Math.max(1, Math.round(scrapWreckWorth(i) * percent / 100)); }
+function scrapWreckIndexOf(itemId) { const m = /^wreck_([0-3])$/.exec(String(itemId)); return m ? Number(m[1]) : -1; }
+function scrapSoldName(itemId) { const w = scrapWreckIndexOf(itemId); return w >= 0 ? wreckName(w) : PLUNDER_ITEMS[itemId] ? PLUNDER_ITEMS[itemId].name : ''; }
 
 // value = was der Haendler diesem Spieler zahlt (das zeigen auch aeltere Spielversionen an), worth = Warenwert
 function plunderRow(id, count, percent) {
@@ -15843,10 +15852,17 @@ app.get('/plunder/state', async (req, res) => {
     try {
         const inv = await inventoryLoad(who.playFabId);
         const buyPercent = await scrapBuyPercentOf(who.commanderId);
+        const wrecks = [], coord = normalizeRegistryCoord(req.query && req.query.coord);
+        if (coord && wreckEnabled()) {
+            await wreckShipmentsSettleSafe(who.commanderId);
+            const st = await pool.query('SELECT part_index, count FROM wreck_stock WHERE commander_id = $1 AND coord = $2', [who.commanderId, coord]);
+            for (const x of st.rows) { const i = Number(x.part_index); if (i >= 0 && i < 4 && Number(x.count) > 0) wrecks.push({ index: i, count: Number(x.count), value: scrapWreckPay(i, buyPercent), worth: scrapWreckWorth(i) }); }
+            wrecks.sort((a, b) => a.index - b.index);
+        }
         const items = Object.keys(PLUNDER_ITEMS).filter(id => Number(inv.items && inv.items[id]) > 0).map(id => plunderRow(id, Number(inv.items[id]), buyPercent));
         const bb = await pool.query("SELECT id, item_id, qty, price, EXTRACT(EPOCH FROM (sold_at + ($2 || ' minutes')::interval - now()))::int AS left_s FROM plunder_buyback WHERE commander_id = $1 AND taken = false AND sold_at > now() - ($2 || ' minutes')::interval ORDER BY sold_at DESC LIMIT 20", [who.commanderId, String(PLUNDER.buybackMinutes)]);
-        const buyback = bb.rows.filter(r => PLUNDER_ITEMS[r.item_id]).map(r => ({ buybackId: Number(r.id), itemId: r.item_id, name: PLUNDER_ITEMS[r.item_id].name, qty: Number(r.qty), price: Number(r.price), secondsLeft: Math.max(0, Number(r.left_s) || 0) }));
-        res.json({ success: true, enabled: true, items, buyPercent, buyback, buybackMinutes: PLUNDER.buybackMinutes });
+        const buyback = bb.rows.filter(r => scrapSoldName(r.item_id)).map(r => ({ buybackId: Number(r.id), itemId: r.item_id, name: scrapSoldName(r.item_id), qty: Number(r.qty), price: Number(r.price), secondsLeft: Math.max(0, Number(r.left_s) || 0) }));
+        res.json({ success: true, enabled: true, items, wrecks, wreckCoord: coord || '', buyPercent, buyback, buybackMinutes: PLUNDER.buybackMinutes });
     } catch (error) {
         console.error('[Plunder] state:', error.message);
         marketFail(res, 500, 'Der Schrotthändler ist gerade nicht erreichbar.');
@@ -15898,6 +15914,7 @@ app.post('/plunder/sell', async (req, res) => {
             if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
             if ((Number(planet.ressources[4]) || 0) + total > MARKET_RESOURCE_CAP) return { status: 400, body: { success: false, error: 'Auf diesem Planeten ist kein Platz für so viel ICC mehr.' } };   // LOCALIZE
 
+            const ruf = await scrapRankGain(who.commanderId, total);
             const invBefore = JSON.parse(JSON.stringify(inv));
             for (const id of ids) { const left = (Number(inv.items[id]) || 0) - sell[id]; if (left > 0) inv.items[id] = left; else delete inv.items[id]; }
             await inventorySave(who.playFabId, inv);
@@ -15910,14 +15927,18 @@ app.post('/plunder/sell', async (req, res) => {
                 throw saveError;
             }
             try {
-                for (const id of ids) await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price) VALUES ($1, $2, $3, $4)', [who.commanderId, id, sell[id], sell[id] * plunderPay(id, buyPercent)]);
+                let rest = ruf;
+                for (const id of ids) {
+                    const price = sell[id] * plunderPay(id, buyPercent), part = Math.min(price, rest); rest -= part;
+                    await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price, points) VALUES ($1, $2, $3, $4, $5)', [who.commanderId, id, sell[id], price, part]);
+                }
                 await pool.query("DELETE FROM plunder_buyback WHERE sold_at < now() - interval '1 day'");
             } catch (e) { console.error('[Plunder] Rueckkauf-Liste:', e.message); }
             const soldPieces = ids.reduce((n, id) => n + sell[id], 0);
-            await scrapRankAdd(who.commanderId, soldPieces);   // NEU 12.12.2026 (§73): Ruf
+            await scrapRankAdd(who.commanderId, ruf, soldPieces);   // §73: Ruf = gezahlte ICC
             { const nowD = new Date(); for (let i = 0; i < Math.min(soldPieces, 50); i++) await dailyRecord(who.commanderId, 'plunder_sold', 's' + nowD.getTime() + '-' + i, nowD); }   // NEU 12.12.2026: Tagesaufgabe "Plunder verkaufen" (ein Ereignis je Stueck, hoechstens 50)
             console.log(`[Plunder] Commander ${who.commanderId} verkauft ${ids.map(id => sell[id] + 'x ' + id).join(', ')} fuer ${total} ICC auf ${target}`);
-            return { status: 200, body: { success: true, total, sold: ids.map(id => ({ itemId: id, qty: sell[id], price: sell[id] * plunderPay(id, buyPercent) })),
+            return { status: 200, body: { success: true, total, ruf, sold: ids.map(id => ({ itemId: id, qty: sell[id], price: sell[id] * plunderPay(id, buyPercent) })),
                 effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: total } } };
         });
         res.status(outcome.status).json(outcome.body);
@@ -15942,29 +15963,34 @@ app.post('/plunder/buyback', async (req, res) => {
             if (!player.commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
             const planet = player.planets[target];
             if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
-            const row = await pool.query("UPDATE plunder_buyback SET taken = true WHERE id = $1 AND commander_id = $2 AND taken = false AND sold_at > now() - ($3 || ' minutes')::interval RETURNING item_id, qty, price", [bid, who.commanderId, String(PLUNDER.buybackMinutes)]);
+            const row = await pool.query("UPDATE plunder_buyback SET taken = true WHERE id = $1 AND commander_id = $2 AND taken = false AND sold_at > now() - ($3 || ' minutes')::interval RETURNING item_id, qty, price, points, coord", [bid, who.commanderId, String(PLUNDER.buybackMinutes)]);
             if (row.rows.length === 0) return { status: 404, body: { success: false, error: 'Das ist nicht mehr zurückzuholen.' } };   // LOCALIZE
             const b = row.rows[0], price = Number(b.price), qty = Number(b.qty);
             const release = async () => { try { await pool.query('UPDATE plunder_buyback SET taken = false WHERE id = $1', [bid]); } catch (e) { console.error('[Plunder] Rueckkauf freigeben fehlgeschlagen:', e.message); } };
-            if (!PLUNDER_ITEMS[b.item_id]) { await release(); return { status: 400, body: { success: false, error: 'Unbekannter Gegenstand.' } }; }
+            const wreckIdx = scrapWreckIndexOf(b.item_id), wreckHome = wreckIdx >= 0 ? normalizeRegistryCoord(b.coord) : null;   // Wrackteile kommen dorthin zurueck, wo sie lagen (kein Gratis-Transport)
+            if (wreckIdx >= 0 && !player.commander.colonies.includes(wreckHome)) { await release(); return { status: 400, body: { success: false, error: 'Die Kolonie, auf der diese Wrackteile lagen, gehört dir nicht mehr.' } }; }   // LOCALIZE
+            if (wreckIdx < 0 && !PLUNDER_ITEMS[b.item_id]) { await release(); return { status: 400, body: { success: false, error: 'Unbekannter Gegenstand.' } }; }
             if ((Number(planet.ressources[4]) || 0) < price) { await release(); return { status: 400, body: { success: false, error: 'Dafür fehlt dir ICC auf diesem Planeten.' } }; }   // LOCALIZE
             marketRemove(planet, 'resource', 4, price);
             try {
                 await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
             } catch (saveError) { await release(); throw saveError; }
             try {
-                const inv = await inventoryLoad(who.playFabId);
-                if (!inv.items || typeof inv.items !== 'object') inv.items = {};
-                inv.items[b.item_id] = Math.min(INVENTORY_MAX_STACK, (Number(inv.items[b.item_id]) || 0) + qty);
-                await inventorySave(who.playFabId, inv);
+                if (wreckIdx >= 0) { const back = wreckZero(); back[wreckIdx] = qty; await wreckStockAdd(pool, who.commanderId, wreckHome, back); }
+                else {
+                    const inv = await inventoryLoad(who.playFabId);
+                    if (!inv.items || typeof inv.items !== 'object') inv.items = {};
+                    inv.items[b.item_id] = Math.min(INVENTORY_MAX_STACK, (Number(inv.items[b.item_id]) || 0) + qty);
+                    await inventorySave(who.playFabId, inv);
+                }
             } catch (grantError) {
                 console.error('[Plunder] Rueckkauf: Gutschrift fehlgeschlagen, buche ICC zurueck:', grantError.message);
                 try { marketAdd(planet, 'resource', 4, price); await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet }); } catch (refundError) { console.error('[Plunder] ICC-RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + price + ' ICC):', refundError.message); }
                 await release();
                 throw grantError;
             }
-            await scrapRankAdd(who.commanderId, -qty);   // NEU 12.12.2026 (§73): zurueckgekaufte Stuecke zaehlen nicht
-            try { await pool.query(`DELETE FROM daily_events WHERE ctid IN (SELECT ctid FROM daily_events WHERE commander_id = $1 AND day_key = $2 AND kind = 'plunder_sold' LIMIT $3)`, [who.commanderId, npcBerlinDayKey(new Date()), Math.max(0, qty)]); } catch (e) { console.error('[Daily] Rueckkauf-Abzug:', e.message); }   // Rueckkauf nimmt die Tagesaufgaben-Zaehlung zurueck (kein Verkaufen/Zurueckkaufen-Kreis)
+            await scrapRankAdd(who.commanderId, -(Number(b.points) || 0), -qty);   // §73: genau den Ruf dieses Verkaufs wieder abziehen
+            if (wreckIdx < 0) try { await pool.query(`DELETE FROM daily_events WHERE ctid IN (SELECT ctid FROM daily_events WHERE commander_id = $1 AND day_key = $2 AND kind = 'plunder_sold' LIMIT $3)`, [who.commanderId, npcBerlinDayKey(new Date()), Math.max(0, qty)]); } catch (e) { console.error('[Daily] Rueckkauf-Abzug:', e.message); }   // Rueckkauf nimmt die Tagesaufgaben-Zaehlung zurueck (kein Verkaufen/Zurueckkaufen-Kreis)
             console.log(`[Plunder] Commander ${who.commanderId} kauft ${qty}x ${b.item_id} fuer ${price} ICC zurueck`);
             return { status: 200, body: { success: true, itemId: b.item_id, qty, price, effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -price } } };
         });
@@ -15975,13 +16001,56 @@ app.post('/plunder/buyback', async (req, res) => {
     }
 });
 
+// POST /scrap/wrecks/sell { targetCoord, partIndex, qty } - NEU 01.01.2027 (Altan): Wrackteile an den Schrotthaendler. Teile und ICC auf derselben Kolonie, kein Transport.
+app.post('/scrap/wrecks/sell', async (req, res) => {
+    const who = await marketIdentity(req);
+    if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
+    if (!plunderEnabled() || !wreckEnabled()) return marketFail(res, 400, 'Der Schrotthändler nimmt gerade keine Wrackteile an.');   // LOCALIZE
+    const target = normalizeRegistryCoord(req.body && req.body.targetCoord);
+    const index = marketStrictInt(req.body && req.body.partIndex), qty = marketStrictInt(req.body && req.body.qty);
+    if (!target || !Number.isInteger(index) || index < 0 || index > 3 || !Number.isInteger(qty) || qty < 1 || qty > 100000) return marketFail(res, 400, 'Ungültige Angabe.');
+    try {
+        await wreckShipmentsSettleSafe(who.commanderId);
+        const outcome = await withMarketLock(who.playFabId, async () => {
+            const total = qty * scrapWreckPay(index, await scrapBuyPercentOf(who.commanderId));   // Ruf VOR diesem Verkauf
+            const player = await marketLoadPlayer(who.playFabId, [target]);
+            if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
+            if (!player.commander.colonies.includes(target)) return { status: 403, body: { success: false, error: 'Dieser Planet gehört dir nicht.' } };
+            const planet = player.planets[target];
+            if (!planet) return { status: 404, body: { success: false, error: 'Planet nicht gefunden.' } };
+            if ((Number(planet.ressources[4]) || 0) + total > MARKET_RESOURCE_CAP) return { status: 400, body: { success: false, error: 'Auf diesem Planeten ist kein Platz für so viel ICC mehr.' } };   // LOCALIZE
+            const ruf = await scrapRankGain(who.commanderId, total);
+            const u = await pool.query('UPDATE wreck_stock SET count = count - $4 WHERE commander_id = $1 AND coord = $2 AND part_index = $3 AND count >= $4 RETURNING count', [who.commanderId, target, index, qty]);
+            if (u.rows.length === 0) return { status: 400, body: { success: false, error: 'Auf diesem Planeten liegen nicht genug passende Wrackteile.' } };   // LOCALIZE
+            try {
+                marketAdd(planet, 'resource', 4, total);
+                await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+            } catch (saveError) {
+                const back = wreckZero(); back[index] = qty;
+                try { await wreckStockAdd(pool, who.commanderId, target, back); } catch (e) { console.error('[Schrotthaendler] WRACKTEIL-RUECKGABE FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + qty + 'x wreck_' + index + ', ' + target + '):', e.message); }
+                throw saveError;
+            }
+            try { await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price, points, coord) VALUES ($1, $2, $3, $4, $5, $6)', [who.commanderId, 'wreck_' + index, qty, total, ruf, target]); }
+            catch (e) { console.error('[Schrotthaendler] Rueckkauf-Liste:', e.message); }
+            await scrapRankAdd(who.commanderId, ruf, qty);
+            console.log(`[Schrotthaendler] Commander ${who.commanderId} verkauft ${qty}x wreck_${index} fuer ${total} ICC auf ${target}`);
+            return { status: 200, body: { success: true, total, ruf, partIndex: index, qty,
+                effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: total } } };
+        });
+        res.status(outcome.status).json(outcome.body);
+    } catch (error) {
+        console.error('[Schrotthaendler] Wrackteile verkaufen:', error.message);
+        marketFail(res, 500, 'Der Verkauf hat nicht geklappt.');
+    }
+});
+
 // -------------------------------------------------------
 // §73  SCHROTTHAENDLER-LADEN (NEU 12.12.2026, Altan: "Ja, F61 passt, bau den Schrotthaendler-Laden")
 // Der Haendler kauft nicht nur Plunder (§71), er VERKAUFT auch: Rohstoff-Kisten gegen ICC (Senke fuer erspieltes ICC). Konzept: Vault "Schrotthaendler-Laden (Konzept 12.12.2026)".
 //   - Dauerwaren: je eine "Kleine Kiste" Ress01-04 (handelbar, Kennung crate_res_<i>_t). Preis = Marktwert der Kiste (MARKET_VALUE_WEIGHT) x SCRAP_SHOP_MARKUP, NIE darunter
 //     (auch nicht mit Ruf-Rabatt): sonst koennte man billig kaufen und auf dem Spielermarkt teuer verkaufen.
 //   - Tagesangebote: 3 von 4 Doppelkisten (5 % guenstiger als zwei Einzelkisten, aber immer noch ueber Marktwert), wechseln taeglich 12:00 Europe/Berlin (wie die Goldene Geschenkkiste), fuer alle gleich.
-//   - Ruf: Zaehler verkaufter Plunder-Stuecke (scrap_rank; Rueckkaeufe zaehlen ab). Rang Bronze/Silber/Gold/Platin = Rabatt 0/5/10/15 %.
+//   - Ruf (seit 01.01.2027): Summe der ICC, die der Haendler gezahlt hat (scrap_rank.points; ein Rueckkauf zieht seinen Anteil wieder ab). Raenge siehe SCRAP_RANKS.
 //   - Bezahlt wird in ICC (Ress05) vom gewaehlten eigenen Planeten wie beim Rueckkauf; erst ICC abbuchen, dann Kiste gutschreiben, bei Fehler ICC zurueck.
 //   - Notbremse: Umgebungsvariable SCRAP_SHOP=off (nur der Laden; Verkauf/Rueckkauf laufen weiter). Setzt PLUNDER=on voraus.
 // -------------------------------------------------------
@@ -15991,22 +16060,28 @@ const SCRAP_RANK_BUNDLE_FACTOR = 0.97;
 const SCRAP_DAILY_PER_DAY = 3;   // Tagesangebote je Tag
 const SCRAP_DAILY_LIMIT = 3;     // NEU 19.12.2026 (Altan): jedes Tagesangebot je Spieler und Tag hoechstens 3-mal
 
-// NEU 19.12.2026 (Altan): 12 Ruf-Stufen, beliebig verlaengerbar (eine Zeile je Stufe). from = verkaufte Plunder-Stuecke, discount = % Rabatt auf alles im Laden,
-// unlock = neue Dauerware ab dieser Stufe (Inhalt: [Ress-Index, Anzahl Kleiner Kisten]). Kennungen (id) nie umbenennen.
+// NEU 01.01.2027 (Altan): 8 Raenge in Seltenheitsfarben (grau, weiss, gruen, blau, lila, orange, rot, gold; die Farben stehen im Client, ScrapRankUi). from = Rufpunkte (1 gezahltes ICC = 1 Ruf),
+// pay = zahlt % vom Warenwert, discount = % Rabatt im Laden, unlocks = neue Dauerwaren ab diesem Rang (Inhalt: [Ress-Index, Anzahl Kleiner Kisten]). Kennungen (id) nie umbenennen.
 const SCRAP_RANKS = [
-    { name: 'Bronze',    from: 0,    discount: 0 },
-    { name: 'Silber',    from: 25,   discount: 1,  unlock: { id: 'scrap_r02', name: 'Frachterpaket',        items: [[0, 1], [1, 1], [2, 1], [3, 1]] } },
-    { name: 'Gold',      from: 60,   discount: 2,  unlock: { id: 'scrap_r03', name: 'Reaktorvorrat',        items: [[0, 5]] } },
-    { name: 'Platin',    from: 120,  discount: 3,  unlock: { id: 'scrap_r04', name: 'Tanklager',            items: [[1, 5]] } },
-    { name: 'Smaragd',   from: 200,  discount: 4,  unlock: { id: 'scrap_r05', name: 'Rumpfplatten-Stapel',  items: [[2, 5]] } },
-    { name: 'Saphir',    from: 320,  discount: 5,  unlock: { id: 'scrap_r06', name: 'Ingenieursspind',      items: [[3, 5]] } },
-    { name: 'Rubin',     from: 480,  discount: 6,  unlock: { id: 'scrap_r07', name: 'Großes Frachterpaket', items: [[0, 3], [1, 3], [2, 3], [3, 3]] } },
-    { name: 'Diamant',   from: 700,  discount: 7,  unlock: { id: 'scrap_r08', name: 'Reaktorhalle',         items: [[0, 10]] } },
-    { name: 'Obsidian',  from: 1000, discount: 8,  unlock: { id: 'scrap_r09', name: 'Werftvorrat',          items: [[2, 10], [3, 10]] } },
-    { name: 'Meteorit',  from: 1400, discount: 9,  unlock: { id: 'scrap_r10', name: 'Expeditionsvorrat',    items: [[0, 10], [1, 10]] } },
-    { name: 'Komet',     from: 1900, discount: 10, unlock: { id: 'scrap_r11', name: 'Gildencontainer',      items: [[0, 10], [1, 10], [2, 10], [3, 10]] } },
-    { name: 'Supernova', from: 2500, discount: 11, unlock: { id: 'scrap_r12', name: 'Gildendepot',          items: [[0, 25], [1, 25], [2, 25], [3, 25]] } }
+    { name: 'Schrottsammler', from: 0,       pay: 25, discount: 0,  quote: 'Wer bist du noch mal?', unlocks: [] },
+    { name: 'Feilscher',      from: 15000,   pay: 29, discount: 1,  quote: 'Du machst mich arm!',
+        unlocks: [{ id: 'scrap_r02', name: 'Frachterpaket', items: [[0, 1], [1, 1], [2, 1], [3, 1]] }] },
+    { name: 'Stammkunde',     from: 50000,   pay: 34, discount: 2,  quote: 'Ach, du schon wieder.',
+        unlocks: [{ id: 'scrap_r03', name: 'Reaktorvorrat', items: [[0, 5]] }, { id: 'scrap_r04', name: 'Tanklager', items: [[1, 5]] }] },
+    { name: 'Kleinhändler',   from: 120000,  pay: 38, discount: 4,  quote: 'Setz dich, der Kaffee geht aufs Haus.',
+        unlocks: [{ id: 'scrap_r05', name: 'Rumpfplatten-Stapel', items: [[2, 5]] }, { id: 'scrap_r06', name: 'Ingenieursspind', items: [[3, 5]] }] },
+    { name: 'Großhändler',    from: 250000,  pay: 42, discount: 6,  quote: 'Man kennt deinen Namen.',
+        unlocks: [{ id: 'scrap_r07', name: 'Großes Frachterpaket', items: [[0, 3], [1, 3], [2, 3], [3, 3]] }] },
+    { name: 'Auktionator',    from: 500000,  pay: 45, discount: 8,  quote: 'Jetzt reden wir übers Geschäft.',
+        unlocks: [{ id: 'scrap_r08', name: 'Reaktorhalle', items: [[0, 10]] }, { id: 'scrap_r09', name: 'Werftvorrat', items: [[2, 10], [3, 10]] }] },
+    { name: 'Schrottbaron',   from: 1000000, pay: 48, discount: 10, quote: 'Wenn du rufst, kommen alle.',
+        unlocks: [{ id: 'scrap_r10', name: 'Expeditionsvorrat', items: [[0, 10], [1, 10]] }, { id: 'scrap_r11', name: 'Gildencontainer', items: [[0, 10], [1, 10], [2, 10], [3, 10]] }] },
+    { name: 'Schrott-Ikone',  from: 2000000, pay: 50, discount: 12, quote: 'Meine Kinder haben ein Poster von dir.',
+        unlocks: [{ id: 'scrap_r12', name: 'Gildendepot', items: [[0, 25], [1, 25], [2, 25], [3, 25]] }] }
 ];
+// Altan 01.01.2027: erst mal nur Grau und Weiss. Beim letzten offenen Rang bleibt der Ruf stehen (kein Sammeln auf Vorrat). Gruen freischalten = 3.
+const SCRAP_RANKS_OPEN = 2;
+const SCRAP_POINTS_CAP = SCRAP_RANKS[SCRAP_RANKS_OPEN - 1].from;
 // Dauerwaren von Anfang an
 const SCRAP_BASE_OFFERS = [
     { id: 'scrap_energy', name: 'Energiezellen-Bündel', res: 0 },
@@ -16038,9 +16113,9 @@ function scrapShopEnabled() { return plunderEnabled() && String(process.env.SCRA
 // Marktwert einer Kiste in ICC (Wertgewicht des Inhalts / Wertgewicht von ICC) - die Untergrenze jedes Preises
 function scrapCrateValueIcc(res) { return Math.ceil(INVENTORY_CRATE_AMOUNTS[res] * MARKET_VALUE_WEIGHT[res] / MARKET_VALUE_WEIGHT[4]); }
 function scrapBasePrice(res) { return Math.ceil(scrapCrateValueIcc(res) * SCRAP_SHOP_MARKUP / 10) * 10; }
-function scrapRankFor(sold) {
+function scrapRankFor(points) {
     let idx = 0;
-    SCRAP_RANKS.forEach((r, i) => { if (sold >= r.from) idx = i; });
+    SCRAP_RANKS.forEach((r, i) => { if (points >= r.from) idx = i; });
     return idx;
 }
 // Preis fuer 1 Angebot mit dem Rabatt des Rangs; nie unter dem Marktwert des Inhalts
@@ -16070,16 +16145,15 @@ function scrapDailyPicks(dayKey) {
     return SCRAP_DAILY_ORDER.slice(slot * SCRAP_DAILY_PER_DAY, (slot + 1) * SCRAP_DAILY_PER_DAY);
 }
 // Alle Angebote fuer diesen Spieler: Tagesangebote, Dauerwaren und die durch den Ruf freigeschalteten Dauerwaren
-function scrapOffers(sold, now) {
-    const rankIdx = scrapRankFor(sold), disc = SCRAP_RANKS[rankIdx].discount;
+function scrapOffers(points, now) {
+    const rankIdx = scrapRankFor(points), disc = SCRAP_RANKS[rankIdx].discount;
     const dayKey = giftBoxGoldenDayKey(now || new Date());
     const offers = [];
     for (const i of scrapDailyPicks(dayKey))
         offers.push(scrapOffer('scrap_day_' + i, SCRAP_DAILY_POOL[i][0], SCRAP_DAILY_POOL[i][1], SCRAP_DAILY_BUNDLE_FACTOR, disc, true));
     for (const b of SCRAP_BASE_OFFERS) offers.push(scrapOffer(b.id, b.name, [[b.res, 1]], 1, disc, false));
     for (let r = 1; r <= rankIdx; r++) {
-        const u = SCRAP_RANKS[r].unlock;
-        if (u) offers.push(scrapOffer(u.id, u.name, u.items, SCRAP_RANK_BUNDLE_FACTOR, disc, false));
+        for (const u of SCRAP_RANKS[r].unlocks) offers.push(scrapOffer(u.id, u.name, u.items, SCRAP_RANK_BUNDLE_FACTOR, disc, false));
     }
     return { offers, rankIdx, dayKey };
 }
@@ -16104,19 +16178,25 @@ async function scrapDailyBought(commanderId, dayKey) {
 async function scrapDailyCount(commanderId, dayKey, offerId, delta) {
     await pool.query('INSERT INTO scrap_shop_buys (commander_id, day_key, offer_id, qty) VALUES ($1, $2, $3, GREATEST(0, $4)) ON CONFLICT (commander_id, day_key, offer_id) DO UPDATE SET qty = GREATEST(0, scrap_shop_buys.qty + $4)', [Number(commanderId), dayKey, offerId, delta]);
 }
-async function scrapRankSold(commanderId) {
+async function scrapRankPointsReal(commanderId) {
+    try {
+        const r = await pool.query('SELECT points FROM scrap_rank WHERE commander_id = $1', [Number(commanderId)]);
+        return r.rows.length ? Math.min(SCRAP_POINTS_CAP, Number(r.rows[0].points) || 0) : 0;
+    } catch (e) { console.error('[Schrotthaendler] Ruf lesen:', e.message); return 0; }
+}
+async function scrapRankPoints(commanderId) {
     try {
         const test = await scrapRankTest(commanderId);   // NEU 20.12.2026 (§75): Admin-Test, der echte Ruf bleibt gespeichert
         if (test !== null) return SCRAP_RANKS[test].from;
-        const r = await pool.query('SELECT sold FROM scrap_rank WHERE commander_id = $1', [Number(commanderId)]);
-        return r.rows.length ? Number(r.rows[0].sold) || 0 : 0;
-    } catch (e) { console.error('[Schrotthaendler] Ruf lesen:', e.message); return 0; }
+    } catch (e) { console.error('[Schrotthaendler] Test-Ruf lesen:', e.message); }
+    return scrapRankPointsReal(commanderId);
 }
-async function scrapRankAdd(commanderId, delta) {
+// So viel Ruf bringt ein Verkauf fuer diese ICC (hoechstens bis zum letzten offenen Rang)
+async function scrapRankGain(commanderId, icc) { return Math.max(0, Math.min(Math.floor(icc), SCRAP_POINTS_CAP - await scrapRankPointsReal(commanderId))); }
+async function scrapRankAdd(commanderId, points, pieces) {
     try {
-        const d = Math.trunc(Number(delta) || 0);
-        if (!d) return;
-        await pool.query('INSERT INTO scrap_rank (commander_id, sold) VALUES ($1, GREATEST(0, $2)) ON CONFLICT (commander_id) DO UPDATE SET sold = GREATEST(0, scrap_rank.sold + $2), updated_at = now()', [Number(commanderId), d]);
+        await pool.query('INSERT INTO scrap_rank (commander_id, points, sold) VALUES ($1, LEAST($4::bigint, GREATEST(0, $2::bigint)), GREATEST(0, $3::int)) ON CONFLICT (commander_id) DO UPDATE SET points = LEAST($4::bigint, GREATEST(0, scrap_rank.points + $2::bigint)), sold = GREATEST(0, scrap_rank.sold + $3::int), updated_at = now()',
+            [Number(commanderId), Math.trunc(Number(points) || 0), Math.trunc(Number(pieces) || 0), SCRAP_POINTS_CAP]);
     } catch (e) { console.error('[Schrotthaendler] Ruf schreiben:', e.message); }
 }
 
@@ -16126,15 +16206,17 @@ app.get('/plunder/shop', async (req, res) => {
     if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
     if (!scrapShopEnabled()) return res.json({ success: true, enabled: false });
     try {
-        const sold = await scrapRankSold(who.commanderId);
+        const points = await scrapRankPoints(who.commanderId);
         const now = new Date();
-        const { offers, rankIdx, dayKey } = scrapOffers(sold, now);
+        const { offers, rankIdx, dayKey } = scrapOffers(points, now);
         const bought = await scrapDailyBought(who.commanderId, dayKey);
-        const next = SCRAP_RANKS[rankIdx + 1] || null;
+        const next = rankIdx + 1 < SCRAP_RANKS_OPEN ? SCRAP_RANKS[rankIdx + 1] : null;   // der naechste Rang, falls er schon offen ist
         res.json({ success: true, enabled: true,
-            rank: { index: rankIdx, name: SCRAP_RANKS[rankIdx].name, sold, from: SCRAP_RANKS[rankIdx].from, discountPercent: SCRAP_RANKS[rankIdx].discount, buyPercent: scrapBuyPercent(rankIdx), nextName: next ? next.name : '', nextFrom: next ? next.from : 0 },
+            rank: { index: rankIdx, name: SCRAP_RANKS[rankIdx].name, quote: SCRAP_RANKS[rankIdx].quote, sold: points, from: SCRAP_RANKS[rankIdx].from, discountPercent: SCRAP_RANKS[rankIdx].discount, buyPercent: scrapBuyPercent(rankIdx), nextName: next ? next.name : '', nextFrom: next ? next.from : 0 },
             offers: offers.map(o => Object.assign({}, o, o.daily ? { max: SCRAP_DAILY_LIMIT, left: Math.max(0, SCRAP_DAILY_LIMIT - (bought[o.id] || 0)) } : { max: 0, left: 0 })),
-            ranks: SCRAP_RANKS.map((r, i) => ({ name: r.name, from: r.from, discountPercent: r.discount, buyPercent: scrapBuyPercent(i), unlockName: r.unlock ? r.unlock.name : '', unlock: r.unlock ? scrapContent(r.unlock.items) : [] })),
+            ranks: SCRAP_RANKS.map((r, i) => ({ name: r.name, from: r.from, discountPercent: r.discount, buyPercent: scrapBuyPercent(i), locked: i >= SCRAP_RANKS_OPEN,
+                unlocks: r.unlocks.map(u => ({ name: u.name, items: scrapContent(u.items) })),
+                unlockName: r.unlocks.map(u => u.name).join(', '), unlock: [].concat(...r.unlocks.map(u => scrapContent(u.items))) })),   // unlockName/unlock: nur noch fuer Spielversionen vor dem naechsten Build
             dailySecondsLeft: scrapSecondsToReset(now) });
     } catch (error) {
         console.error('[Schrotthaendler] shop:', error.message);
@@ -16153,8 +16235,7 @@ app.post('/plunder/shop/buy', async (req, res) => {
     if (!target || !offerId || !Number.isInteger(count) || count < 1 || count > 20) return marketFail(res, 400, 'Ungültige Angabe.');
     try {
         const outcome = await withMarketLock(who.playFabId, async () => {
-            const sold = await scrapRankSold(who.commanderId);
-            const today = scrapOffers(sold, new Date());
+            const today = scrapOffers(await scrapRankPoints(who.commanderId), new Date());
             const offer = today.offers.find(o => o.id === offerId);
             if (!offer) return { status: 404, body: { success: false, error: 'Dieses Angebot gibt es heute nicht.' } };   // LOCALIZE
             const total = offer.price * count;
@@ -16298,9 +16379,8 @@ app.post('/scrap/ships/sell', async (req, res) => {
 //      Schalter: SCRAP_EXCHANGE (Standard an, 'off' schliesst); braucht WRECKPARTS=on. Tabellen: scrap_exchange, scrap_rank_test.
 // #####################################################################
 // je Ruf-Stufe (Reihenfolge wie SCRAP_RANKS): [Wrackteile je Schiff, ICC-Faktor, Zeit-Faktor, Schiffe gleichzeitig]
-const SCRAP_EX_LEVELS = [[28, 10, 2.00, 1], [26, 8, 1.85, 1], [25, 7, 1.70, 2], [24, 6, 1.55, 2], [23, 5.5, 1.45, 2], [22, 5, 1.35, 3],
-    [21, 4.5, 1.25, 3], [21, 4, 1.15, 4], [20, 3.5, 1.05, 4], [20, 3, 0.95, 5], [20, 2.5, 0.85, 5], [20, 2, 0.75, 6]];
-const SCRAP_EX_BULK = [{ rank: 2, qty: 10, percent: 5 }, { rank: 6, qty: 25, percent: 10 }, { rank: 10, qty: 50, percent: 20 }];
+const SCRAP_EX_LEVELS = [[28, 10, 2.00, 1], [26, 8, 1.85, 1], [25, 7, 1.70, 2], [24, 6, 1.50, 2], [23, 5, 1.30, 3], [22, 4, 1.10, 4], [21, 3, 0.90, 5], [20, 2, 0.75, 6]];
+const SCRAP_EX_BULK = [{ rank: 2, qty: 10, percent: 5 }, { rank: 4, qty: 25, percent: 10 }, { rank: 6, qty: 50, percent: 20 }];
 const SCRAP_EX_SHIPS = [0, 1, 2, 3];      // Warship01-04
 const SCRAP_EX_FIGHTERS = [0, 1, 2];      // Mengenrabatt nur fuer Jaeger
 const SCRAP_EX_MAX_QTY = 1000;
@@ -16350,7 +16430,7 @@ app.get('/scrap/exchange', async (req, res) => {
     try {
         await wreckShipmentsSettleSafe(who.commanderId);
         const coord = normalizeRegistryCoord(req.query.coord);
-        const rankIdx = scrapRankFor(await scrapRankSold(who.commanderId));
+        const rankIdx = scrapRankFor(await scrapRankPoints(who.commanderId));
         const parts = [0, 0, 0, 0];
         if (coord) {
             const st = await pool.query('SELECT part_index, count FROM wreck_stock WHERE commander_id = $1 AND coord = $2', [who.commanderId, coord]);
@@ -16384,7 +16464,7 @@ app.post('/scrap/exchange/start', async (req, res) => {
         await wreckShipmentsSettleSafe(who.commanderId);
         const outcome = await withMarketLock(who.playFabId, async () => {
             if (await scrapExOpenOrder(who.commanderId)) return { status: 400, body: { success: false, error: 'Brakk arbeitet noch an deinem letzten Auftrag.' } };   // LOCALIZE
-            const rankIdx = scrapRankFor(await scrapRankSold(who.commanderId));
+            const rankIdx = scrapRankFor(await scrapRankPoints(who.commanderId));
             const quote = scrapExQuote(index, qty, rankIdx);
             const player = await marketLoadPlayer(who.playFabId, [coord]);
             if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
