@@ -6618,6 +6618,8 @@ const SHOP_RESOURCE_CAP = 2000000000; // Unity speichert Ressourcen als int (max
 //      Clients verloren ging, setzt shopDeliverySweep (Tick) wieder ein. Kennung "VS-<Commander>-<Zeit>" (der Client erkennt daran die Lieferung).
 // #####################################################################
 const SHOP_DELIVERY_PREFIX = 'VS-';
+const SCRAP_DELIVERY_SUFFIX = '-H';   // Lieferung vom Schrotthaendler (§73, mit ICC bezahlt): landet wie jede andere, kann aber nicht umkehren
+function shopFromScrapDealer(fleetId) { return String(fleetId).endsWith(SCRAP_DELIVERY_SUFFIX); }
 function shopIsDelivery(fleet) { return !!fleet && String(fleet.fleetId || '').startsWith(SHOP_DELIVERY_PREFIX); }
 function shopDeliveryFleet(d) {
     return { fleetId: d.fleet_id, commanderId: Number(d.commander_id), commanderName: d.commander_name || '', originCoord: d.coord, destinationCoord: d.coord,
@@ -6660,7 +6662,7 @@ async function shopDeliveryLand(playFabId, commander, fleet, log) {
         await pool.query('UPDATE shop_deliveries SET landed_at = NULL WHERE fleet_id = $1', [String(fleet.fleetId)]);
         throw e;   // die Flotte bleibt stehen, naechster Versuch beim naechsten Tick
     }
-    await sendMail(commander, 'Lieferung angekommen', `Deine Bestellung aus dem Virgo-Shop ist auf ${coord} gelandet: ${shopDeliveryText(d)}.`, 1);   // LOCALIZE
+    await sendMail(commander, 'Lieferung angekommen', `Deine Bestellung ${shopFromScrapDealer(fleet.fleetId) ? 'vom Schrotthändler' : 'aus dem Virgo-Shop'} ist auf ${coord} gelandet: ${shopDeliveryText(d)}.`, 1);   // LOCALIZE
     log.push('Shop-Lieferung gelandet: ' + fleet.fleetId);
 }
 // Tick: Fehlt eine offene Lieferung in den Kommandodaten (der Client hat gleichzeitig gespeichert), kommt sie mit ihrer urspruenglichen Ankunftszeit zurueck.
@@ -6713,6 +6715,7 @@ app.get('/shop/lock', async (req, res) => {
 app.post('/shop/delivery/cancel', async (req, res) => {
     const fleetId = String(req.body && req.body.fleetId || '').slice(0, 80);
     if (!fleetId.startsWith(SHOP_DELIVERY_PREFIX)) return res.status(400).json({ success: false, error: 'Ungültige Angaben.' });
+    if (shopFromScrapDealer(fleetId)) return res.status(400).json({ success: false, error: 'Der Schrotthändler nimmt nichts zurück.' });   // LOCALIZE
     const caller = await requireCaller(req, res); if (!caller) return;
     try {
     await withPlayerLock(caller.playFabId, async () => {
@@ -16049,15 +16052,13 @@ app.post('/scrap/wrecks/sell', async (req, res) => {
 // Der Haendler kauft nicht nur Plunder (§71), er VERKAUFT auch: Rohstoff-Kisten gegen ICC (Senke fuer erspieltes ICC). Konzept: Vault "Schrotthaendler-Laden (Konzept 12.12.2026)".
 //   - Dauerwaren: je eine "Kleine Kiste" Ress01-04 (handelbar, Kennung crate_res_<i>_t). Preis = Marktwert der Kiste (MARKET_VALUE_WEIGHT) x SCRAP_SHOP_MARKUP, NIE darunter
 //     (auch nicht mit Ruf-Rabatt): sonst koennte man billig kaufen und auf dem Spielermarkt teuer verkaufen.
-//   - Tagesangebote: 3 von 4 Doppelkisten (5 % guenstiger als zwei Einzelkisten, aber immer noch ueber Marktwert), wechseln taeglich 12:00 Europe/Berlin (wie die Goldene Geschenkkiste), fuer alle gleich.
+//   - Tagesangebote (seit 01.01.2027): ein Schiffs- und ein Kistenangebot in der Farbe des Rangs, manchmal eines davon eine Farbe besser (siehe SCRAP_DAILY_SHIPS). Wechsel taeglich 12:00 Europe/Berlin.
 //   - Ruf (seit 01.01.2027): Summe der ICC, die der Haendler gezahlt hat (scrap_rank.points; ein Rueckkauf zieht seinen Anteil wieder ab). Raenge siehe SCRAP_RANKS.
 //   - Bezahlt wird in ICC (Ress05) vom gewaehlten eigenen Planeten wie beim Rueckkauf; erst ICC abbuchen, dann Kiste gutschreiben, bei Fehler ICC zurueck.
 //   - Notbremse: Umgebungsvariable SCRAP_SHOP=off (nur der Laden; Verkauf/Rueckkauf laufen weiter). Setzt PLUNDER=on voraus.
 // -------------------------------------------------------
 const SCRAP_SHOP_MARKUP = 1.20;
-const SCRAP_DAILY_BUNDLE_FACTOR = 0.95;
 const SCRAP_RANK_BUNDLE_FACTOR = 0.97;
-const SCRAP_DAILY_PER_DAY = 3;   // Tagesangebote je Tag
 const SCRAP_DAILY_LIMIT = 3;     // NEU 19.12.2026 (Altan): jedes Tagesangebot je Spieler und Tag hoechstens 3-mal
 
 // NEU 01.01.2027 (Altan): 8 Raenge in Seltenheitsfarben (grau, weiss, gruen, blau, lila, orange, rot, gold; die Farben stehen im Client, ScrapRankUi). from = Rufpunkte (1 gezahltes ICC = 1 Ruf),
@@ -16089,24 +16090,29 @@ const SCRAP_BASE_OFFERS = [
     { id: 'scrap_metal', name: 'Altmetall-Palette', res: 2 },
     { id: 'scrap_tools', name: 'Werkzeugkasten (gebraucht)', res: 3 }
 ];
-// Vorrat der Tagesangebote: [Name, Inhalt]. 42 Stueck = 14 Tage, bis sich eines wiederholt. Kennung = scrap_day_<Platz in der Liste> (nur hinten anhaengen).
-const SCRAP_DAILY_POOL = [
-    ['Energiezellen-Stapel', [[0, 2]]], ['Reaktorreste', [[0, 4]]], ['Akkuturm', [[0, 8]]],
-    ['Kühlmittel-Doppelfass', [[1, 2]]], ['Tankfass-Reihe', [[1, 4]]], ['Treibstoffkeller', [[1, 8]]],
-    ['Altmetall-Doppelpalette', [[2, 2]]], ['Pressballen aus Schrott', [[2, 4]]], ['Metallberg', [[2, 8]]],
-    ['Werkzeug-Doppelkasten', [[3, 2]]], ['Werkbank-Nachlass', [[3, 4]]], ['Werkstatt-Auflösung', [[3, 8]]],
-    ['Pilotenproviant', [[0, 1], [1, 1]]], ['Triebwerks-Beutel', [[0, 2], [1, 2]]], ['Antriebsvorrat', [[0, 4], [1, 4]]],
-    ['Schweißer-Set', [[0, 1], [2, 1]]], ['Rumpfflicken-Paket', [[0, 2], [2, 2]]], ['Panzerschmiede-Lieferung', [[0, 4], [2, 4]]],
-    ['Bastlerkiste', [[0, 1], [3, 1]]], ['Mechaniker-Nachschub', [[0, 2], [3, 2]]], ['Montagehallen-Posten', [[0, 4], [3, 4]]],
-    ['Frachterbeifang', [[1, 1], [2, 1]]], ['Dockarbeiter-Bündel', [[1, 2], [2, 2]]], ['Hafenlager-Posten', [[1, 4], [2, 4]]],
-    ['Wartungsset', [[1, 1], [3, 1]]], ['Tankwart-Paket', [[1, 2], [3, 2]]], ['Boxencrew-Vorrat', [[1, 4], [3, 4]]],
-    ['Schmiede-Grundstock', [[2, 1], [3, 1]]], ['Werfthelfer-Paket', [[2, 2], [3, 2]]], ['Baumeister-Ladung', [[2, 4], [3, 4]]],
-    ['Notfall-Trio', [[0, 1], [1, 1], [2, 1]]], ['Konvoi-Reste', [[0, 3], [1, 3], [2, 3]]],
-    ['Außenposten-Paket', [[0, 1], [1, 1], [3, 1]]], ['Siedler-Ausrüstung', [[0, 3], [1, 3], [3, 3]]],
-    ['Schürfer-Paket', [[0, 1], [2, 1], [3, 1]]], ['Kolonie-Starthilfe', [[0, 3], [2, 3], [3, 3]]],
-    ['Karawanen-Nachlass', [[1, 1], [2, 1], [3, 1]]], ['Stationsräumung', [[1, 3], [2, 3], [3, 3]]],
-    ['Wundertüte des Händlers', [[0, 1], [1, 1], [2, 1], [3, 1]]], ['Kapitänsnachlass', [[0, 2], [1, 2], [2, 2], [3, 2]]],
-    ['Gestrandete Ladung', [[0, 3], [1, 3], [2, 3], [3, 3]]], ['Jackpot vom Wrackfeld', [[0, 5], [1, 5], [2, 5], [3, 5]]]
+// TAGESANGEBOTE NACH SELTENHEIT (NEU 01.01.2027, Altan): jeden Tag genau zwei - ein Schiffsangebot und ein Kistenangebot - in der Farbe des eigenen Rangs.
+// Der Clou ("Gluecksfund"): an etwa 3 von 10 Tagen ist eines der beiden eine Farbe besser. Der Tag entscheidet, also haben alle Spieler gleichzeitig Glueck.
+// Stelle 0 = Grau (Kisten fuer 20 VC), 1 = Weiss (30 VC). Gemessen an der Kleinen Kiste zu 5 VC im Virgo-Shop: 4 bzw. 6 Kisten.
+// Eine neue Farbe = eine neue Stelle in allen drei Listen. Kennung scrap_day_<s|c><Farbe>_<Platz> (Listen nur hinten verlaengern).
+const SCRAP_DAILY_PERCENT = [90, 85];   // Preis in Prozent vom Warenwert (Schiffe) bzw. vom normalen Kistenpreis des Haendlers
+const SCRAP_LUCKY_PERCENT = 30;
+const SCRAP_DAILY_SHIPS = [   // [Name, [[Art, Index, Anzahl], ...]]
+    [['Ausgemusterte Staffel', [['warship', 0, 5]]], ['Wespennest', [['warship', 0, 6]]], ['Aufgelöste Flugschule', [['warship', 0, 8]]], ['Wespen im Zehnerpack', [['warship', 0, 10]]],
+     ['Rostige Frachterkolonne', [['ship', 1, 5]]], ['Pfandfrachter', [['ship', 1, 6]]], ['Insolvente Spedition', [['ship', 1, 8]]], ['Frachter vom Hinterhof', [['ship', 1, 10]]],
+     ['Gemischte Patrouille', [['warship', 0, 2], ['warship', 1, 2]]], ['Wachdienst außer Dienst', [['warship', 0, 3], ['warship', 1, 3]]], ['Geleitschutz mit Kratzern', [['warship', 0, 4], ['warship', 1, 3]]],
+     ['Falkenpärchen', [['warship', 1, 2]]], ['Drei Falken, ein Vorbesitzer', [['warship', 1, 3]]]],
+    [['Wespenschwarm', [['warship', 0, 11]]], ['Frachterflotte mit TÜV', [['ship', 1, 11]]], ['Jagdgeschwader, kaum benutzt', [['warship', 0, 4], ['warship', 1, 4]]],
+     ['Drachenbiss aus Sammlerhand', [['warship', 2, 1]]], ['Siedlerschiff mit Vorbesitzer', [['ship', 3, 1]]]]
+];
+const SCRAP_DAILY_CRATES = [   // [Name, [[Ressource, Kisten], ...]]
+    [['Reaktorreste', [[0, 4]]], ['Tankfass-Reihe', [[1, 4]]], ['Pressballen aus Schrott', [[2, 4]]], ['Werkbank-Nachlass', [[3, 4]]],
+     ['Triebwerks-Beutel', [[0, 2], [1, 2]]], ['Rumpfflicken-Paket', [[0, 2], [2, 2]]], ['Mechaniker-Nachschub', [[0, 2], [3, 2]]],
+     ['Dockarbeiter-Bündel', [[1, 2], [2, 2]]], ['Tankwart-Paket', [[1, 2], [3, 2]]], ['Werfthelfer-Paket', [[2, 2], [3, 2]]],
+     ['Wundertüte des Händlers', [[0, 1], [1, 1], [2, 1], [3, 1]]]],
+    [['Akkuturm', [[0, 6]]], ['Treibstoffkeller', [[1, 6]]], ['Metallberg', [[2, 6]]], ['Werkstatt-Auflösung', [[3, 6]]],
+     ['Antriebsvorrat', [[0, 3], [1, 3]]], ['Panzerschmiede-Lieferung', [[0, 3], [2, 3]]], ['Montagehallen-Posten', [[0, 3], [3, 3]]],
+     ['Hafenlager-Posten', [[1, 3], [2, 3]]], ['Boxencrew-Vorrat', [[1, 3], [3, 3]]], ['Baumeister-Ladung', [[2, 3], [3, 3]]],
+     ['Konvoi-Reste', [[0, 2], [1, 2], [2, 2]]], ['Siedler-Ausrüstung', [[0, 2], [1, 2], [3, 2]]], ['Kolonie-Starthilfe', [[0, 2], [2, 2], [3, 2]]], ['Stationsräumung', [[1, 2], [2, 2], [3, 2]]]]
 ];
 function scrapShopEnabled() { return plunderEnabled() && String(process.env.SCRAP_SHOP || 'on').toLowerCase() !== 'off'; }
 
@@ -16123,37 +16129,54 @@ function scrapPrice(basePrice, floorValue, discountPercent) {
     return Math.max(floorValue, Math.ceil(basePrice * (100 - discountPercent) / 100));
 }
 function scrapContent(items) { return items.map(([res, crates]) => ({ res, crates, amount: crates * INVENTORY_CRATE_AMOUNTS[res] })); }
-// Ein Angebot aus seinem Inhalt: Grundpreis (mit Paketnachlass), Preis nach Rang, nie unter Marktwert
-function scrapOffer(id, name, items, factor, disc, daily) {
-    const base = Math.ceil(items.reduce((sum, [res, crates]) => sum + crates * scrapBasePrice(res), 0) * factor / 10) * 10;
+// Ein Kistenangebot: basePrice = normaler Preis beim Haendler (ohne jeden Nachlass), price = Endpreis mit Paket- und Ruf-Nachlass, nie unter Marktwert. Die Ersparnis ist die Differenz.
+function scrapOffer(id, name, items, factor, disc, daily, rarity) {
+    const base = items.reduce((sum, [res, crates]) => sum + crates * scrapBasePrice(res), 0);
     const floor = items.reduce((sum, [res, crates]) => sum + crates * scrapCrateValueIcc(res), 0);
     const content = scrapContent(items);
-    return { id, name, daily, items: content, itemId: 'crate_res_' + content[0].res + '_t', res: content[0].res, amount: content[0].amount,
-             qty: content.reduce((sum, c) => sum + c.crates, 0), basePrice: base, price: scrapPrice(base, floor, disc) };
+    return { id, name, daily, rarity: rarity || 0, goods: [], items: content, itemId: 'crate_res_' + content[0].res + '_t', res: content[0].res, amount: content[0].amount,
+             qty: content.reduce((sum, c) => sum + c.crates, 0), basePrice: base, price: scrapPrice(Math.ceil(base * factor / 10) * 10, floor, disc) };
 }
-// Die 3 Angebote eines Tages: der Vorrat wird EINMAL fest gemischt und reihum ausgegeben - jedes Angebot kommt genau alle 14 Tage wieder
-const SCRAP_DAILY_ORDER = (() => {
-    let h = 20261219;
+// Ein Schiffsangebot: basePrice = Warenwert (100 ICC = 1 VC wie im Virgo-Shop), vc = Flugzeit der Lieferung in Sekunden je Stueck
+function scrapShipOffer(id, name, goods, percent, disc, rarity) {
+    const vc = goods.reduce((sum, [kind, index, count]) => sum + shopShipIccPrice(kind, index, 1) * count, 0), base = vc * 100;
+    return { id, name, daily: true, rarity, goods: goods.map(([kind, index, count]) => ({ kind, index, count })), items: [], itemId: '', res: 0, amount: 0, qty: 0, vc,
+             basePrice: base, price: scrapPrice(Math.ceil(base * percent / 100 / 10) * 10, Math.ceil(base * 0.7), disc) };
+}
+function scrapDayNo(dayKey) { return Math.floor(Date.parse(dayKey + 'T00:00:00Z') / 86400000); }
+// Gluecksfund des Tages: '' (meistens), 's' (Schiffsangebot) oder 'c' (Kistenangebot)
+function scrapLucky(dayKey) {
+    let h = Math.imul(scrapDayNo(dayKey) ^ 0x5EED2027, 2654435761) >>> 0;
+    h = Math.imul(h ^ (h >>> 16), 2246822519) >>> 0; h = Math.imul(h ^ (h >>> 13), 3266489917) >>> 0; h = (h ^ (h >>> 16)) >>> 0;
+    const roll = h % 100;
+    return roll >= SCRAP_LUCKY_PERCENT ? '' : roll % 2 === 0 ? 's' : 'c';
+}
+// Welcher Platz der Liste ist heute dran? Jede Liste wird einmal fest gemischt und reihum ausgegeben: nichts wiederholt sich, bevor alles dran war.
+function scrapDailyPick(list, seed, dayKey) {
+    let h = seed;
     const rnd = () => { h = (Math.imul(h ^ (h >>> 15), 2246822519) + 1013904223) >>> 0; return h / 4294967296; };
-    const order = SCRAP_DAILY_POOL.map((_, i) => i);
+    const order = list.map((_, i) => i);
     for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
-    return order;
-})();
-function scrapDailyPicks(dayKey) {
-    const dayNo = Math.floor(Date.parse(dayKey + 'T00:00:00Z') / 86400000);
-    const slot = dayNo % Math.floor(SCRAP_DAILY_ORDER.length / SCRAP_DAILY_PER_DAY);
-    return SCRAP_DAILY_ORDER.slice(slot * SCRAP_DAILY_PER_DAY, (slot + 1) * SCRAP_DAILY_PER_DAY);
+    return order[scrapDayNo(dayKey) % order.length];
 }
-// Alle Angebote fuer diesen Spieler: Tagesangebote, Dauerwaren und die durch den Ruf freigeschalteten Dauerwaren
-function scrapOffers(points, now) {
+// Alle Angebote fuer diesen Spieler: die zwei Tagesangebote, Dauerwaren und die durch den Ruf freigeschalteten Dauerwaren.
+// ships = false: Spielversionen vor dem naechsten Build kennen noch keine Schiffsangebote (UEBERGANG, danach entfernen).
+function scrapOffers(points, now, ships = true) {
     const rankIdx = scrapRankFor(points), disc = SCRAP_RANKS[rankIdx].discount;
-    const dayKey = giftBoxGoldenDayKey(now || new Date());
+    const dayKey = giftBoxGoldenDayKey(now || new Date()), lucky = scrapLucky(dayKey);
+    const color = kind => Math.min(rankIdx + (lucky === kind ? 1 : 0), SCRAP_RANKS_OPEN - 1, SCRAP_DAILY_PERCENT.length - 1);
     const offers = [];
-    for (const i of scrapDailyPicks(dayKey))
-        offers.push(scrapOffer('scrap_day_' + i, SCRAP_DAILY_POOL[i][0], SCRAP_DAILY_POOL[i][1], SCRAP_DAILY_BUNDLE_FACTOR, disc, true));
-    for (const b of SCRAP_BASE_OFFERS) offers.push(scrapOffer(b.id, b.name, [[b.res, 1]], 1, disc, false));
+    if (ships) {
+        const r = color('s'), i = scrapDailyPick(SCRAP_DAILY_SHIPS[r], 20270101 + r, dayKey), [name, goods] = SCRAP_DAILY_SHIPS[r][i];
+        offers.push(scrapShipOffer('scrap_day_s' + r + '_' + i, name, goods, SCRAP_DAILY_PERCENT[r], disc, r));
+    }
+    {
+        const r = color('c'), i = scrapDailyPick(SCRAP_DAILY_CRATES[r], 20270201 + r, dayKey), [name, items] = SCRAP_DAILY_CRATES[r][i];
+        offers.push(scrapOffer('scrap_day_c' + r + '_' + i, name, items, SCRAP_DAILY_PERCENT[r] / 100, disc, true, r));
+    }
+    for (const b of SCRAP_BASE_OFFERS) offers.push(scrapOffer(b.id, b.name, [[b.res, 1]], 1, disc, false, 0));
     for (let r = 1; r <= rankIdx; r++) {
-        for (const u of SCRAP_RANKS[r].unlocks) offers.push(scrapOffer(u.id, u.name, u.items, SCRAP_RANK_BUNDLE_FACTOR, disc, false));
+        for (const u of SCRAP_RANKS[r].unlocks) offers.push(scrapOffer(u.id, u.name, u.items, SCRAP_RANK_BUNDLE_FACTOR, disc, false, r));
     }
     return { offers, rankIdx, dayKey };
 }
@@ -16208,7 +16231,7 @@ app.get('/plunder/shop', async (req, res) => {
     try {
         const points = await scrapRankPoints(who.commanderId);
         const now = new Date();
-        const { offers, rankIdx, dayKey } = scrapOffers(points, now);
+        const { offers, rankIdx, dayKey } = scrapOffers(points, now, !!(req.query && req.query.ships));
         const bought = await scrapDailyBought(who.commanderId, dayKey);
         const next = rankIdx + 1 < SCRAP_RANKS_OPEN ? SCRAP_RANKS[rankIdx + 1] : null;   // der naechste Rang, falls er schon offen ist
         res.json({ success: true, enabled: true,
@@ -16254,13 +16277,31 @@ app.post('/plunder/shop/buy', async (req, res) => {
                 await scrapDailyCount(who.commanderId, today.dayKey, offer.id, count);   // erst zaehlen, bei Fehler unten wieder zuruecknehmen
             }
 
+            let delivery = null;
             try {
                 marketRemove(planet, 'resource', 4, total);
-                await marketSaveEntries(who.playFabId, { [marketPlanetKey(target)]: planet });
+                const save = { [marketPlanetKey(target)]: planet };
+                if (offer.goods.length > 0) {   // NEU 01.01.2027: Schiffe fliegen wie im Virgo-Shop (§77) als Lieferflotte, nie sofort
+                    delivery = shopDeliveryBuild(player.commander, who.playFabId, target, offer.goods.map(g => [g.kind, g.index, g.count]), count, offer.vc * count, new Date());
+                    delivery.fleet_id += SCRAP_DELIVERY_SUFFIX; delivery.title = offer.name; delivery.cost_vc = 0;
+                    if (!Array.isArray(player.commander.activeFleets)) player.commander.activeFleets = [];
+                    player.commander.activeFleets.push(shopDeliveryFleet(delivery));
+                    save.commander_data = player.commander;   // ICC und Flotte in einem Schreibvorgang
+                    await shopDeliveryInsert(delivery);       // zuerst die Tabelle: ohne sie wuerde die Flotte bei der Landung nichts bringen
+                }
+                await marketSaveEntries(who.playFabId, save);
             } catch (payError) {
+                if (delivery) await pool.query('DELETE FROM shop_deliveries WHERE fleet_id = $1', [delivery.fleet_id]).catch(() => {});   // nicht bezahlt: keine Lieferung
                 if (offer.daily) await scrapDailyCount(who.commanderId, today.dayKey, offer.id, -count).catch(() => {});
                 throw payError;
             }
+            if (delivery) {
+                await fleetJournalStart(player.commander, shopDeliveryFleet(delivery), null, 'lieferung');
+                for (const g of offer.goods) {   // wie Shop-Pakete: nicht handelbar (Geschenk-Anteil, §58)
+                    try { await giftShareAdd(who.commanderId, g.kind, g.index, g.count * count); }
+                    catch (giftError) { console.error('[Geschenk-Anteil] Schrotthaendler: Eintrag fehlgeschlagen (Commander ' + who.commanderId + '):', giftError.message); }
+                }
+            } else
             try {
                 const inv = await inventoryLoad(who.playFabId);
                 if (!inv.items || typeof inv.items !== 'object') inv.items = {};
@@ -16274,8 +16315,8 @@ app.post('/plunder/shop/buy', async (req, res) => {
                 throw grantError;
             }
             await dailyRecord(who.commanderId, 'scrap_buy', 'b' + Date.now(), new Date());   // NEU 12.12.2026: Tagesaufgabe "Beim Schrotthaendler einkaufen"
-            console.log(`[Schrotthaendler] Commander ${who.commanderId} kauft ${count}x ${offer.id} (${offer.qty * count} Kisten) fuer ${total} ICC auf ${target}`);
-            return { status: 200, body: { success: true, offerId: offer.id, name: offer.name, count, price: total, itemId: offer.itemId, crates: offer.qty * count,
+            console.log(`[Schrotthaendler] Commander ${who.commanderId} kauft ${count}x ${offer.id} (${delivery ? shopDeliveryText(delivery) : offer.qty * count + ' Kisten'}) fuer ${total} ICC auf ${target}`);
+            return { status: 200, body: { success: true, offerId: offer.id, name: offer.name, count, price: total, itemId: offer.itemId, crates: offer.qty * count, deliverySeconds: delivery ? offer.vc * count : 0,
                 effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: -total } } };
         });
         res.status(outcome.status).json(outcome.body);
@@ -18170,7 +18211,7 @@ function fleetJournalProblems(rows, activeIds, now) {
 const SUPPORT_LOG_MAX = 8000;
 const SUPPORT_LOG_MISSIONS = ['Verlegen', 'Transport', 'Verladen', 'Angriff', 'Kolonisieren', 'Expedition', 'Stationieren', 'Spionage', 'Invasion', 'Zerstörung', 'Rückflug', 'Bergung', 'Belagerung'];
 const SUPPORT_LOG_PROBLEMS = { doppelt: 'DOPPELT VERARBEITET', verschollen: 'NICHT GELANDET', ohne_start: 'GELANDET OHNE START', nach_ende: 'GESTARTET NACH ENDE DES VORGÄNGERS' };
-const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', lieferung: 'Lieferung aus dem Virgo-Shop gestartet', widerruf: 'LIEFERUNG UMGEKEHRT (auf Wunsch des Spielers), nicht gutgeschrieben', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
+const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', lieferung: 'Lieferung gestartet (Virgo-Shop oder Schrotthändler)', widerruf: 'LIEFERUNG UMGEKEHRT (auf Wunsch des Spielers), nicht gutgeschrieben', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
     rueckflug: 'Rückflug gestartet', zurueckgerufen: 'zurückgerufen', verlegt: 'verlegt, gelandet', verladen: 'verladen, gelandet', entladen: 'entladen', geliefert: 'geliefert', kampf: 'Kampf',
     verband_heimgeschickt: 'aus dem Angriffsverband heimgeschickt', keine_rueckkehr: 'keine Rückkehr', stationierung_abgewiesen: 'Stationierung abgewiesen', kolonisierung_abgewiesen: 'Kolonisierung abgewiesen', nicht_verfuegbar: 'Mission nicht verfügbar' };
 function fleetJournalSupportTime(d) {
