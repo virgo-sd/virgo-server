@@ -12982,7 +12982,7 @@ const MARKET_KINDS = {
     // NEU 01.01.2027 (Altan): WRACKTEILE (§69), Index = Kriegsschiff 0-3. Sie liegen je Kolonie in wreck_stock, nicht im Planeten und nicht im Inventar.
     wreck:      { indices: [0, 1, 2, 3],           minAmount: 1, maxAmount: 1000000, wreck: true },
     // NEU 06.12.2026 (§71): PLUNDER (im Spiel: "Gegenstände") aus dem Inventar (ortlos). Index 0-4 = allgemeine Sorten, 10-17 = Waffenkiste/Siegel je Gilde, ab 20 = Schrott je Gilde, siehe PLUNDER_ITEMS[].market.
-    // Preisband 100-400 % des Haendlerpreises (PLUNDER.band), nur bei eingeschaltetem Schalter PLUNDER.
+    // Preisband 100 % bis 100-fach des Warenwerts (PLUNDER.band), nur bei eingeschaltetem Schalter PLUNDER.
     plunder:    { get indices() { return Object.keys(PLUNDER_ITEMS).map(id => PLUNDER_ITEMS[id].market); } /* erst beim Zugriff: PLUNDER_ITEMS steht weiter unten */, minAmount: 1, maxAmount: 1000000, inventory: true, plunder: true }
 };
 
@@ -12996,13 +12996,13 @@ function marketIsWreck(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind
 function marketOffPlanet(kind) { return marketIsCrate(kind) || marketIsWreck(kind); }   // liegt nicht in den Planetendaten
 // Wert und Preisband der Wrackteile: 10 Teile = 1 Schiff (so viele kostet die Reparatur), also 1 Teil = ein Zehntel des Schiffs; verkauft wird ab dem halben Wert,
 // weil die Reparatur noch Zeit und eine Werft kostet
-const MARKET_WRECK_BAND = { minPercent: 50, maxPercent: 200 };
+const MARKET_WRECK_BAND = { minPercent: 50, maxPercent: 10000 };   // 01.01.2027 (Altan): Wunschpreise bis zum 100-fachen (vorher 200 %)
 // Plunder: Markt-Index -> Inventar-Kennung (z. B. 0 -> plunder_c1, 12 -> plunder_s2_w)
 function marketPlunderItemId(index) {
     for (const id of Object.keys(PLUNDER_ITEMS)) if (PLUNDER_ITEMS[id].market === index) return id;
     return null;
 }
-// Preisband je Art: Gegenstaende 100-400 %, Wrackteile 50-200 %, alles andere 100-200 %
+// Preisband je Art: Gegenstaende 100 % bis 100-fach, Wrackteile 50 % bis 100-fach, alles andere 100-200 %
 function marketBandMin(kind) { return kind === 'plunder' ? PLUNDER.band.minPercent : kind === 'wreck' ? MARKET_WRECK_BAND.minPercent : MARKET_BAND_MIN_PERCENT; }
 function marketBandMax(kind) { return kind === 'plunder' ? PLUNDER.band.maxPercent : kind === 'wreck' ? MARKET_WRECK_BAND.maxPercent : MARKET_BAND_MAX_PERCENT; }
 // Inventar-Schluessel der handelbaren Kiste zu einem Marktartikel
@@ -13023,7 +13023,7 @@ function marketValuePerUnit(kind, index) {
     if (kind === 'crate_res') return (INVENTORY_CRATE_AMOUNTS[index] || 0) * (MARKET_VALUE_WEIGHT[index] || 0);   // Inhalt der Kiste x Wertgewicht
     if (kind === 'wreck') return marketValuePerUnit('warship', index) / WRECK.repairCost;
     if (kind === 'crate_ship') return marketValuePerUnit(index < 10 ? 'warship' : 'ship', index < 10 ? index : index - 10);
-    if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].value * MARKET_VALUE_WEIGHT[4] : 0; }   // Haendlerpreis in ICC x ICC-Gewicht: 100 % = der Haendlerpreis in ICC
+    if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].value * MARKET_VALUE_WEIGHT[4] : 0; }   // Warenwert in ICC x ICC-Gewicht: 100 % = der Warenwert in ICC
     const costs = MARKET_SHIP_COSTS[kind] && MARKET_SHIP_COSTS[kind][index];
     if (!costs) return 0;
     let total = 0;
@@ -14160,7 +14160,7 @@ const INVENTORY_ADMIN_ONLY_ITEMS = new Set(['crate_res_9']); // ICC-Kiste: Premi
 // #####################################################################
 // PLUNDER-KATALOG-START
 const PLUNDER = {
-    band: { minPercent: 100, maxPercent: 400 },
+    band: { minPercent: 100, maxPercent: 10000 },   // 01.01.2027 (Altan): Wunschpreise bis zum 100-fachen (vorher 400 %)
     common: [
         { id: 'plunder_c1', name: 'Kiste mit rostigen Piratenwaffen',  value: 100, rarity: 'grau', weight: 30 },
         { id: 'plunder_c2', name: 'Sack unbekannter Wrackteile',       value: 110, rarity: 'grau', weight: 25 },
@@ -15823,9 +15823,16 @@ async function plunderClaim(playFabId, returnFleetId) {
     return out;
 }
 
-function plunderRow(id, count) {
+// NEU 01.01.2027 (Altan): Der Schrotthaendler zahlt je nach Ruf einen Teil des Warenwerts: Bronze 25 %, jeder Rang 5 % mehr (Supernova 80 %). Der Warenwert selbst (PLUNDER_ITEMS.value) gilt fuer den Spielerhandel.
+const SCRAP_BUY_START_PERCENT = 25, SCRAP_BUY_PERCENT_PER_RANK = 5;
+function scrapBuyPercent(rankIdx) { return Math.min(100, SCRAP_BUY_START_PERCENT + SCRAP_BUY_PERCENT_PER_RANK * Math.max(0, Math.floor(Number(rankIdx) || 0))); }
+function plunderPay(id, percent) { return Math.max(1, Math.round(PLUNDER_ITEMS[id].value * percent / 100)); }   // ICC je Stueck
+async function scrapBuyPercentOf(commanderId) { return scrapBuyPercent(scrapRankFor(await scrapRankSold(commanderId))); }
+
+// value = was der Haendler diesem Spieler zahlt (das zeigen auch aeltere Spielversionen an), worth = Warenwert
+function plunderRow(id, count, percent) {
     const p = PLUNDER_ITEMS[id];
-    return { itemId: id, name: p.name, value: p.value, rarity: p.rarity, kind: p.kind, sector: p.sector || 0, market: p.market, count };
+    return { itemId: id, name: p.name, value: plunderPay(id, percent), worth: p.value, rarity: p.rarity, kind: p.kind, sector: p.sector || 0, market: p.market, count };
 }
 
 // GET /plunder/state - mein Plunder (Anzahl > 0) + die Rueckkauf-Liste (zuletzt verkauft, noch kein Rueckkauf-Ablauf)
@@ -15835,10 +15842,11 @@ app.get('/plunder/state', async (req, res) => {
     if (!plunderEnabled()) return res.json({ success: true, enabled: false, items: [], buyback: [], buybackMinutes: PLUNDER.buybackMinutes });
     try {
         const inv = await inventoryLoad(who.playFabId);
-        const items = Object.keys(PLUNDER_ITEMS).filter(id => Number(inv.items && inv.items[id]) > 0).map(id => plunderRow(id, Number(inv.items[id])));
+        const buyPercent = await scrapBuyPercentOf(who.commanderId);
+        const items = Object.keys(PLUNDER_ITEMS).filter(id => Number(inv.items && inv.items[id]) > 0).map(id => plunderRow(id, Number(inv.items[id]), buyPercent));
         const bb = await pool.query("SELECT id, item_id, qty, price, EXTRACT(EPOCH FROM (sold_at + ($2 || ' minutes')::interval - now()))::int AS left_s FROM plunder_buyback WHERE commander_id = $1 AND taken = false AND sold_at > now() - ($2 || ' minutes')::interval ORDER BY sold_at DESC LIMIT 20", [who.commanderId, String(PLUNDER.buybackMinutes)]);
         const buyback = bb.rows.filter(r => PLUNDER_ITEMS[r.item_id]).map(r => ({ buybackId: Number(r.id), itemId: r.item_id, name: PLUNDER_ITEMS[r.item_id].name, qty: Number(r.qty), price: Number(r.price), secondsLeft: Math.max(0, Number(r.left_s) || 0) }));
-        res.json({ success: true, enabled: true, items, buyback, buybackMinutes: PLUNDER.buybackMinutes });
+        res.json({ success: true, enabled: true, items, buyPercent, buyback, buybackMinutes: PLUNDER.buybackMinutes });
     } catch (error) {
         console.error('[Plunder] state:', error.message);
         marketFail(res, 500, 'Der Schrotthändler ist gerade nicht erreichbar.');
@@ -15846,7 +15854,7 @@ app.get('/plunder/state', async (req, res) => {
 });
 
 // POST /plunder/sell { targetCoord, items: [{ itemId, qty }] }  ODER  { targetCoord, all: true } (= alles Graue = alle allgemeinen Sorten)
-// Der Erloes (Festpreis je Stueck, keine Steuer) geht als ICC (Ress05) auf den gewaehlten eigenen Planeten. Reihenfolge: erst Plunder aus dem Inventar, dann ICC gutschreiben; scheitert das, kommt der Plunder zurueck.
+// Der Erloes (Anteil vom Warenwert je nach Ruf, keine Steuer) geht als ICC (Ress05) auf den gewaehlten eigenen Planeten. Reihenfolge: erst Plunder aus dem Inventar, dann ICC gutschreiben; scheitert das, kommt der Plunder zurueck.
 app.post('/plunder/sell', async (req, res) => {
     const who = await marketIdentity(req);
     if (!who) return marketFail(res, 401, 'Nicht angemeldet.');
@@ -15880,7 +15888,8 @@ app.post('/plunder/sell', async (req, res) => {
             }
             const ids = Object.keys(sell);
             if (ids.length === 0) return { status: 400, body: { success: false, error: 'Du hast nichts, was der Schrotthändler nehmen würde.' } };   // LOCALIZE
-            const total = ids.reduce((s, id) => s + sell[id] * PLUNDER_ITEMS[id].value, 0);
+            const buyPercent = await scrapBuyPercentOf(who.commanderId);   // Ruf VOR diesem Verkauf
+            const total = ids.reduce((s, id) => s + sell[id] * plunderPay(id, buyPercent), 0);
 
             const player = await marketLoadPlayer(who.playFabId, [target]);
             if (!player) return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } };
@@ -15901,14 +15910,14 @@ app.post('/plunder/sell', async (req, res) => {
                 throw saveError;
             }
             try {
-                for (const id of ids) await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price) VALUES ($1, $2, $3, $4)', [who.commanderId, id, sell[id], sell[id] * PLUNDER_ITEMS[id].value]);
+                for (const id of ids) await pool.query('INSERT INTO plunder_buyback (commander_id, item_id, qty, price) VALUES ($1, $2, $3, $4)', [who.commanderId, id, sell[id], sell[id] * plunderPay(id, buyPercent)]);
                 await pool.query("DELETE FROM plunder_buyback WHERE sold_at < now() - interval '1 day'");
             } catch (e) { console.error('[Plunder] Rueckkauf-Liste:', e.message); }
             const soldPieces = ids.reduce((n, id) => n + sell[id], 0);
             await scrapRankAdd(who.commanderId, soldPieces);   // NEU 12.12.2026 (§73): Ruf
             { const nowD = new Date(); for (let i = 0; i < Math.min(soldPieces, 50); i++) await dailyRecord(who.commanderId, 'plunder_sold', 's' + nowD.getTime() + '-' + i, nowD); }   // NEU 12.12.2026: Tagesaufgabe "Plunder verkaufen" (ein Ereignis je Stueck, hoechstens 50)
             console.log(`[Plunder] Commander ${who.commanderId} verkauft ${ids.map(id => sell[id] + 'x ' + id).join(', ')} fuer ${total} ICC auf ${target}`);
-            return { status: 200, body: { success: true, total, sold: ids.map(id => ({ itemId: id, qty: sell[id], price: sell[id] * PLUNDER_ITEMS[id].value })),
+            return { status: 200, body: { success: true, total, sold: ids.map(id => ({ itemId: id, qty: sell[id], price: sell[id] * plunderPay(id, buyPercent) })),
                 effect: { type: 'planet', coord: target, kind: 'resource', itemIndex: 4, accountIndex: -1, amount: total } } };
         });
         res.status(outcome.status).json(outcome.body);
@@ -16123,9 +16132,9 @@ app.get('/plunder/shop', async (req, res) => {
         const bought = await scrapDailyBought(who.commanderId, dayKey);
         const next = SCRAP_RANKS[rankIdx + 1] || null;
         res.json({ success: true, enabled: true,
-            rank: { index: rankIdx, name: SCRAP_RANKS[rankIdx].name, sold, from: SCRAP_RANKS[rankIdx].from, discountPercent: SCRAP_RANKS[rankIdx].discount, nextName: next ? next.name : '', nextFrom: next ? next.from : 0 },
+            rank: { index: rankIdx, name: SCRAP_RANKS[rankIdx].name, sold, from: SCRAP_RANKS[rankIdx].from, discountPercent: SCRAP_RANKS[rankIdx].discount, buyPercent: scrapBuyPercent(rankIdx), nextName: next ? next.name : '', nextFrom: next ? next.from : 0 },
             offers: offers.map(o => Object.assign({}, o, o.daily ? { max: SCRAP_DAILY_LIMIT, left: Math.max(0, SCRAP_DAILY_LIMIT - (bought[o.id] || 0)) } : { max: 0, left: 0 })),
-            ranks: SCRAP_RANKS.map(r => ({ name: r.name, from: r.from, discountPercent: r.discount, unlockName: r.unlock ? r.unlock.name : '', unlock: r.unlock ? scrapContent(r.unlock.items) : [] })),
+            ranks: SCRAP_RANKS.map((r, i) => ({ name: r.name, from: r.from, discountPercent: r.discount, buyPercent: scrapBuyPercent(i), unlockName: r.unlock ? r.unlock.name : '', unlock: r.unlock ? scrapContent(r.unlock.items) : [] })),
             dailySecondsLeft: scrapSecondsToReset(now) });
     } catch (error) {
         console.error('[Schrotthaendler] shop:', error.message);
