@@ -628,7 +628,7 @@ const EMAIL_GATED = [   // [Methode, Pfad, Bezeichnung fuer die Meldung]
     ['POST', /^\/alliances\/[0-9]+\/broadcast-mail$/,  'Rundmails'],
     ['POST', /^\/alliance-treasury\/deposit$/,         'Einzahlungen in die Allianzkasse'],   // 01.11.2026 (Nutzer-Entscheidung)
     ['POST', /^\/inventory\/use$/,                     'das Öffnen von Kisten'],              // 01.11.2026 (Nutzer-Entscheidung); Inventar ansehen bleibt frei
-    ['POST', /^\/plunder\/(sell|buyback)$/,            'den Verkauf von Plunder']             // NEU 05.12.2026 (§71): bringt ICC, wie das Öffnen einer ICC-Kiste
+    ['POST', /^\/plunder\/(sell|buyback)$/,            'den Verkauf von Gegenständen']             // NEU 05.12.2026 (§71): bringt ICC, wie das Öffnen einer ICC-Kiste
 ];
 const emailGateCache = new Map(); // playFabId -> { verified, expires }
 const EMAIL_GATE_OK_MS = 10 * 60 * 1000, EMAIL_GATE_NO_MS = 30 * 1000;
@@ -1379,6 +1379,9 @@ async function initDatabase() {
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_loot_commander ON plunder_loot (commander_id, created_at DESC);`);
         await pool.query(`CREATE TABLE IF NOT EXISTS plunder_buyback (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, item_id TEXT NOT NULL, qty INTEGER NOT NULL, price BIGINT NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now(), taken BOOLEAN NOT NULL DEFAULT false);`);
         await pool.query(`CREATE INDEX IF NOT EXISTS idx_plunder_buyback_commander ON plunder_buyback (commander_id, sold_at DESC);`);
+        // NEU 01.01.2027 (§77): gekaufte Schiffe aus dem Virgo-Shop, die als Flotte unterwegs sind (landed_at = gutgeschrieben)
+        await pool.query(`CREATE TABLE IF NOT EXISTS shop_deliveries (id SERIAL PRIMARY KEY, fleet_id TEXT NOT NULL UNIQUE, commander_id INTEGER NOT NULL, playfab_id TEXT NOT NULL, coord TEXT NOT NULL, warships JSONB NOT NULL, ships JSONB NOT NULL, departed_at TIMESTAMPTZ NOT NULL, arrive_at TIMESTAMPTZ NOT NULL, checked_at TIMESTAMPTZ NULL, landed_at TIMESTAMPTZ NULL);`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_shop_deliveries_open ON shop_deliveries (arrive_at) WHERE landed_at IS NULL;`);
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_rank (commander_id INTEGER PRIMARY KEY, sold INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 12.12.2026 (§73): Ruf beim Schrotthaendler = verkaufte Stuecke
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_shop_buys (commander_id INTEGER NOT NULL, day_key TEXT NOT NULL, offer_id TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (commander_id, day_key, offer_id));`);   // NEU 19.12.2026: Tagesgrenze je Tagesangebot
         await pool.query(`CREATE TABLE IF NOT EXISTS scrap_ship_sales (id SERIAL PRIMARY KEY, commander_id INTEGER NOT NULL, ship_index INTEGER NOT NULL, qty INTEGER NOT NULL, coord TEXT NOT NULL, paid JSONB NOT NULL, sold_at TIMESTAMPTZ NOT NULL DEFAULT now());`);   // NEU 14.12.2026 (§74): Schrotthaendler kauft Schiffe (Tagesgrenze + Spur)
@@ -6551,7 +6554,7 @@ app.get('/shop/items', async (req, res) => {
         );
         // Schiffspakete (31.12.2026, Altan): jeder Spieler sieht nur seine naechste Stufe je Reihe und sein Wochenangebot, der Admin alles
         const caller = await marketIdentity(req);
-        const packs = await shopPacksFor(caller);
+        const packs = await shopPacksFor(caller, undefined, String(req.query.packSteps || '') === '1');   // packSteps: der Client zeigt je Reihe eine Karte und alle Stufen nach Klick auf den Namen (01.01.2027)
         res.json({ success: true, items: packs.concat(result.rows), all_packs: isAdminCaller(caller) });
     } catch (error) {
         console.error('[Server] shop/items GET Fehler:', error.message);
@@ -6583,6 +6586,80 @@ app.post('/admin/shopPacksDown', async (req, res) => {
 // Client schickt nur die gewuenschte Anzahl. Fehlt "quantity" (aeltere Client-Version), gilt 1.
 const SHOP_MAX_QUANTITY = 999;
 const SHOP_RESOURCE_CAP = 2000000000; // Unity speichert Ressourcen als int (max. ~2,147 Mrd)
+
+// #####################################################################
+// §77  LIEFERFLOTTEN DES VIRGO-SHOPS (NEU 01.01.2027, Altan: "keine sofortige Gutschrift")
+//      Gekaufte Schiffe kommen als zurueckkehrende Flotte (Mission 10) zur gewaehlten Kolonie. Flugzeit in Sekunden = Preis der Sendung in VC (199 VC = 199 Sekunden).
+//      Rohstoffe und Kisten kommen weiter sofort. Die Flotte steht wie jede andere in commander.activeFleets (Anzeige, Ankunft ueber Client oder Tick), gutgeschrieben wird aber nur,
+//      was in der Tabelle shop_deliveries steht, und genau einmal: eine erfundene oder doppelte Flotte bringt nichts, und eine Flotte, die beim gleichzeitigen Speichern des
+//      Clients verloren ging, setzt shopDeliverySweep (Tick) wieder ein. Kennung "VS-<Commander>-<Zeit>" (der Client erkennt daran die Lieferung).
+// #####################################################################
+const SHOP_DELIVERY_PREFIX = 'VS-';
+function shopIsDelivery(fleet) { return !!fleet && String(fleet.fleetId || '').startsWith(SHOP_DELIVERY_PREFIX); }
+function shopDeliveryFleet(d) {
+    return { fleetId: d.fleet_id, commanderId: Number(d.commander_id), commanderName: d.commander_name || '', originCoord: d.coord, destinationCoord: d.coord,
+        departureUtc: new Date(d.departed_at).toISOString(), arrivalUtc: new Date(d.arrive_at).toISOString(), mission: 10, warships: d.warships.slice(), ships: d.ships.slice(), ressources: [0, 0, 0, 0, 0],
+        isReturnFlight: true, hasArrived: false, engineLevel: 1, fuelFactor: 1, engineBonus: 0 };
+}
+// goods = [[Art, Index, Anzahl je Kauf]] (nur Schiffe), seconds = Preis der Sendung in VC
+function shopDeliveryBuild(commander, playFabId, coord, goods, quantity, seconds, now) {
+    const d = { fleet_id: SHOP_DELIVERY_PREFIX + commander.commanderId + '-' + now.getTime(), commander_id: Number(commander.commanderId), commander_name: commander.visibleName || '', playfab_id: playFabId, coord,
+        warships: new Array(10).fill(0), ships: new Array(6).fill(0), departed_at: now, arrive_at: new Date(now.getTime() + Math.max(1, seconds) * 1000) };
+    for (const [kind, index, count] of goods) d[kind === 'warship' ? 'warships' : 'ships'][index] += count * quantity;
+    return d;
+}
+async function shopDeliveryInsert(d) {
+    await pool.query('INSERT INTO shop_deliveries (fleet_id, commander_id, playfab_id, coord, warships, ships, departed_at, arrive_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8)',
+        [d.fleet_id, d.commander_id, d.playfab_id, d.coord, JSON.stringify(d.warships), JSON.stringify(d.ships), d.departed_at, d.arrive_at]);
+}
+// Wartet die Lieferung noch auf ihre Gutschrift?
+async function shopDeliveryOpen(fleetId) {
+    return (await pool.query('SELECT 1 FROM shop_deliveries WHERE fleet_id = $1 AND landed_at IS NULL', [String(fleetId)])).rows.length > 0;
+}
+function shopDeliveryText(d) {
+    const out = [];
+    d.warships.forEach((n, i) => { if (n > 0) out.push(marketNum(n) + ' x ' + marketItemName('warship', i)); });
+    d.ships.forEach((n, i) => { if (n > 0) out.push(marketNum(n) + ' x ' + marketItemName('ship', i)); });
+    return out.join(', ');
+}
+// Landung (aus processReturn, Aufrufer haelt die Reihe des Spielers): Schiffe aus der Tabelle auf die Kolonie buchen, genau einmal
+async function shopDeliveryLand(playFabId, commander, fleet, log) {
+    const d = (await pool.query('UPDATE shop_deliveries SET landed_at = now() WHERE fleet_id = $1 AND playfab_id = $2 AND landed_at IS NULL RETURNING coord, warships, ships', [String(fleet.fleetId), playFabId])).rows[0];
+    if (!d) { log.push('Lieferung ' + fleet.fleetId + ' war schon gutgeschrieben'); return; }
+    const coord = marketReturnCoord(commander, d.coord) || d.coord;   // Kolonie inzwischen weg: Hauptplanet
+    try {
+        const planet = (await marketLoadPlanets(playFabId, [coord]))[coord];
+        if (!planet) throw new Error('Zielplanet-Daten fehlen: ' + coord);
+        d.warships.forEach((n, i) => { if (n > 0) marketAdd(planet, 'warship', i, n); });
+        d.ships.forEach((n, i) => { if (n > 0) marketAdd(planet, 'ship', i, n); });
+        await marketSaveEntries(playFabId, { [marketPlanetKey(coord)]: planet });
+    } catch (e) {
+        await pool.query('UPDATE shop_deliveries SET landed_at = NULL WHERE fleet_id = $1', [String(fleet.fleetId)]);
+        throw e;   // die Flotte bleibt stehen, naechster Versuch beim naechsten Tick
+    }
+    await sendMail(commander, 'Lieferung angekommen', `Deine Bestellung aus dem Virgo-Shop ist auf ${coord} gelandet: ${shopDeliveryText(d)}.`, 1);   // LOCALIZE
+    log.push('Shop-Lieferung gelandet: ' + fleet.fleetId);
+}
+// Tick: Fehlt eine offene Lieferung in den Kommandodaten (der Client hat gleichzeitig gespeichert), kommt sie mit ihrer urspruenglichen Ankunftszeit zurueck.
+async function shopDeliverySweep(now) {
+    try {
+        const open = (await pool.query(`SELECT fleet_id, commander_id, playfab_id, coord, warships, ships, departed_at, arrive_at FROM shop_deliveries
+            WHERE landed_at IS NULL AND ((checked_at IS NULL AND departed_at < $1::timestamptz - interval '2 minutes')
+                OR (arrive_at < $1::timestamptz - interval '3 minutes' AND (checked_at IS NULL OR checked_at < $1::timestamptz - interval '3 minutes'))) ORDER BY arrive_at LIMIT 20`, [now])).rows;
+        for (const d of open) await withPlayerLock(d.playfab_id, async () => {
+            if (!(await shopDeliveryOpen(d.fleet_id))) return;
+            const commander = await stationedLoadCommanderData(d.playfab_id);
+            if (!commander) return;
+            const fleets = Array.isArray(commander.activeFleets) ? commander.activeFleets : [];
+            if (!fleets.some(f => f && f.fleetId === d.fleet_id && !f.hasArrived)) {
+                commander.activeFleets = fleets.filter(f => f && f.fleetId !== d.fleet_id).concat(shopDeliveryFleet(Object.assign({ commander_name: commander.visibleName || '' }, d)));
+                await stationedSaveCommanderData(d.playfab_id, commander);
+                console.log('[Shop] Lieferung ' + d.fleet_id + ' fehlte in den Kommandodaten und ist wieder eingesetzt');
+            }
+            await pool.query('UPDATE shop_deliveries SET checked_at = $2 WHERE fleet_id = $1', [d.fleet_id, now]);
+        });
+    } catch (e) { console.error('[Shop] Lieferungen pruefen:', e.message); }
+}
 
 app.post('/shop/purchase', async (req, res) => {
     const { playFabId, itemId, targetCoord } = req.body;
@@ -6652,7 +6729,11 @@ app.post('/shop/purchase', async (req, res) => {
                 success: false, error: 'Nicht genug VC', iccBalance: commander.accountResources[4]
             });
 
-        for (const [kind, index, count] of contents) {
+        // 01.01.2027 (§77): Schiffe fliegen (Flugzeit in Sekunden = Preis in VC), Rohstoffe kommen sofort.
+        // UEBERGANG: Clients vor dem naechsten Build (ohne fleetDelivery) buchen die Schiffe selbst sofort in ihre Anzeige und bekommen sie deshalb noch sofort. Nach dem Build entfernen.
+        const flying = req.body.fleetDelivery === true ? contents.filter(c => c[0] !== 'resource') : [];
+        let delivery = null;
+        for (const [kind, index, count] of contents.filter(c => !flying.includes(c))) {
             const amount = count * quantity;
             if (kind === 'resource') {
                 if (!planet.ressources || planet.ressources.length < 5) planet.ressources = [0, 0, 0, 0, 0];
@@ -6668,14 +6749,23 @@ app.post('/shop/purchase', async (req, res) => {
 
         commander.accountResources[4] -= totalCost;
 
-        await playfabServer('/Server/UpdateUserData', {
-            PlayFabId: playFabId,
-            Data: {
-                commander_data: JSON.stringify(commander),
-                [planetKey]: JSON.stringify(planet)
-            },
-            Permission: 'Private'
-        });
+        const toSave = { commander_data: commander };
+        if (flying.length < contents.length) toSave[planetKey] = planet;
+        if (flying.length > 0) {
+            delivery = shopDeliveryBuild(commander, playFabId, targetCoord, flying, quantity, totalCost, new Date());
+            if (!Array.isArray(commander.activeFleets)) commander.activeFleets = [];
+            commander.activeFleets.push(shopDeliveryFleet(delivery));
+            await shopDeliveryInsert(delivery);   // zuerst die Tabelle: ohne sie wuerde die Flotte bei der Landung nichts bringen
+        }
+        try {
+            const Data = {};
+            for (const k of Object.keys(toSave)) Data[k] = JSON.stringify(toSave[k]);
+            await playfabServer('/Server/UpdateUserData', { PlayFabId: playFabId, Data, Permission: 'Private' });
+        } catch (saveError) {
+            if (delivery) await pool.query('DELETE FROM shop_deliveries WHERE fleet_id = $1', [delivery.fleet_id]);   // nicht bezahlt: keine Lieferung
+            throw saveError;
+        }
+        if (delivery) await fleetJournalStart(commander, shopDeliveryFleet(delivery), null, 'lieferung');
 
         await iccTrustSet(playFabId, commander.accountResources[4]);
 
@@ -6691,7 +6781,7 @@ app.post('/shop/purchase', async (req, res) => {
             catch (giftError) { console.error('[Geschenk-Anteil] Shop: Eintrag fehlgeschlagen (Commander ' + shopCaller.commanderId + '):', giftError.message); }
         }
 
-        res.json({ success: true, newIccBalance: commander.accountResources[4] });
+        res.json({ success: true, newIccBalance: commander.accountResources[4], deliverySeconds: delivery ? totalCost : 0 });
     });
     } catch (error) {
         console.error('[Server] shop/purchase Fehler:', error.message);
@@ -7048,7 +7138,7 @@ app.post('/notifyAttack', async (req, res) => {
 // -------------------------------------------------------
 const DB_EXPORT_TABLES = ['alliances', 'alliance_ranks', 'alliance_members', 'alliance_applications', 'alliance_chat', 'alliance_charters', 'alliance_charter_signatures',
     'alliance_relationships', 'player_relationships', 'commander_highscore', 'legal_texts', 'dev_todos', 'announcements', 'virgodom_messages',
-    'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims', 'shop_pack_sales',
+    'support_messages', 'support_chats', 'support_chat_messages', 'player_reports', 'player_blocks', 'shop_items', 'promo_codes', 'promo_redemptions', 'giftbox_claims', 'giftbox_golden_claims', 'shop_pack_sales', 'shop_deliveries',
     'market_offers', 'transport_deliveries', 'planet_registry', 'combat_reports', 'attack_traces', 'processed_fleets',
     'galaxy_sectors', 'galaxy_config', 'galaxy_texts', 'stationed_fleets', 'achievement_state', 'achievement_locks', 'achievement_log', 'alliance_treasury', 'alliance_treasury_log',
     'npc_clans', 'npc_bases', 'npc_raids', 'npc_events', 'daily_quest_state', 'daily_events', 'combat_points_log', 'pve_points_log', 'crate_shipments', 'repair_jobs', 'debris_fields', 'wreck_fields', 'wreck_stock', 'wreck_shipments', 'wreck_ops', 'sieges', 'siege_fleets', 'attack_groups', 'attack_group_members', 'building_ledger', 'integrity_log', 'account_language', 'commander_home', 'gift_share', 'pirate_crate_loot', 'chat_mutes', 'alliance_chat_settings', 'alliance_chat_mutes', 'report_context_log', 'dm_messages', 'dm_reads', 'agi_messages', 'public_chat', 'npc_roam_log',
@@ -7291,7 +7381,8 @@ app.post('/processFleet', async (req, res) => {
         // entfernen — falls durch einen alten Bug dieselbe fleetId mehrfach
         // in der Liste steht, werden hier ALLE Kopien auf einmal entfernt
         // (sonst bleibt ein "Zwilling" für immer als Zombie-Eintrag stehen).
-        if (fleet.hasArrived) {
+        // §77: Bei einer Shop-Lieferung entscheidet die Tabelle, nicht das Kennzeichen aus dem Client
+        if (shopIsDelivery(fleet) ? !(await shopDeliveryOpen(fleet.fleetId)) : fleet.hasArrived) {
             commander.activeFleets = commander.activeFleets.filter(f => f.fleetId !== fleet.fleetId);
             await playfabServer('/Server/UpdateUserData', {
                 PlayFabId: playFabId,
@@ -8113,6 +8204,7 @@ async function serverTickHandler(req, res) {
     // Tick frisch berechneten commander_highscore-Werte mitnimmt.
     try { await siegeSweep(log, now); } catch (e) { console.error('[Belagerung] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§68)
     if (jointEnabled()) await jointSweep();   // NEU 23.12.2026 (§76)
+    await shopDeliverySweep(now);   // NEU 01.01.2027 (§77)
     await colonizeWatchSweep();   // NEU 08.12.2026 (§32b): Merkliste der Kolonisationsflotten
     await fleetJournalSweep();    // NEU 08.12.2026 (§73): Logbuch nur 3 Tage
     try { await pool.query('DELETE FROM debris_fields WHERE expires_at < now()'); } catch (e) { console.error('[Wrackfelder] Aufraeumen:', e.message); }   // NEU 03.12.2026 (§67)
@@ -9718,7 +9810,7 @@ async function resolveCombat(attackerPlayFabId, attackerCommander, attackerFleet
             }, now);
             carriers.forEach((c, k) => { attackFleets[k].wreckLoad = c.used || 0; });
             report.wreck = wr;
-            log.push('Wrackteile: Kolonie ' + wreckSum(wr.colony) + ', abgeschleppt ' + wreckSum(wr.tow) + ', Feld ' + wreckSum(wr.field) + ', Beute ' + wr.drop + ', eigene Teile Gaeste/Helfer ' + (wr.own || []).reduce((a, o) => a + wreckSum(o.parts), 0));
+            log.push('Wrackteile: Kolonie ' + wreckSum(wr.colony) + ', abgeschleppt ' + wreckSum(wr.tow) + ', Feld ' + wreckSum(wr.field) + ', eigene Teile Gaeste/Helfer ' + (wr.own || []).reduce((a, o) => a + wreckSum(o.parts), 0));
         } catch (e) { console.error('[Wrackteile] Fehler im Kampf:', e.message); log.push('Wrackteile Fehler: ' + e.message); }
     }
 
@@ -10541,8 +10633,6 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
         if (report.wreck) {   // NEU 03.12.2026 (§69)
             const w = report.wreck;
             if (isAttackerMail && !isHelper && wreckSum(w.tow) > 0) body += '\nAbgeschleppte Wrackteile: ' + wreckText(w.tow) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
-            const myDrop = report.joint ? (w.drops || []).reduce((a, d) => a + (Number(d.commanderId) === Number(commander.commanderId) ? Number(d.n) || 0 : 0), 0) : w.drop;   // §76: Universal-Teile werden geteilt
-            if (isAttackerMail && myDrop > 0) body += '\nBeute: ' + myDrop + ' x ' + wreckName(4) + ' (kommen mit der Rückflug-Flotte an)';   // LOCALIZE
             if ((isPlanetOwner || (isAttackerMail && report.expulsion)) && wreckSum(w.colony) > 0) body += '\nDeiner Kolonie gutgeschrieben: ' + wreckText(w.colony);   // LOCALIZE   (23.12.2026: auch beim Vertreiben)
             if (!isPlanetOwner) for (const o of (w.own || [])) if (Number(o.commanderId) === Number(commander.commanderId)) body += '\nWrackteile deiner eigenen Verluste: ' + wreckText(o.parts) + ' (reisen nach ' + o.coord + ')';   // LOCALIZE   NEU 23.12.2026
             if (wreckSum(w.field) > 0) body += '\nWrackfeld bei ' + report.planetCoord + ': ' + wreckText(w.field) + ' (Containerschiffe bergen sie; wer zuerst kommt, nimmt zuerst)';   // LOCALIZE
@@ -10594,6 +10684,7 @@ async function sendCombatMail(commander, report, isAttackerMail, participant, is
 // Fracht fuer immer zu verlieren - ein echter Fehler wird jetzt laut geloggt statt
 // lautlos verschluckt.
 async function processReturn(playFabId, commander, fleet, log) {
+    if (shopIsDelivery(fleet)) return await shopDeliveryLand(playFabId, commander, fleet, log);   // NEU 01.01.2027 (§77)
     const planetKey = `planet_${fleet.destinationCoord.replace(/:/g, '_')}`;
     const pData = await playfabServer('/Server/GetUserData', {
         PlayFabId: playFabId, Keys: [planetKey]
@@ -10630,7 +10721,7 @@ async function processReturn(playFabId, commander, fleet, log) {
     // NEU 05.12.2026 (§71): Plunder kommt mit der Flotte an (ortlos im Inventar)
     try {
         const got = await plunderClaim(playFabId, fleet.fleetId);
-        if (got.length > 0) crateLine += ' Plunder: ' + got.map(g => g.qty + 'x ' + PLUNDER_ITEMS[g.id].name).join(', ') + '.';   // LOCALIZE
+        if (got.length > 0) crateLine += ' Gegenstände: ' + got.map(g => g.qty + 'x ' + PLUNDER_ITEMS[g.id].name).join(', ') + '.';   // LOCALIZE
     } catch (e) { console.error('[Plunder] Rueckflug:', e.message); }
 
     await sendMail(commander, 'Flotte zurückgekehrt',
@@ -10942,6 +11033,7 @@ async function deleteAccountDataFor(playFabId, commanderId) {
             await client.query('DELETE FROM pirate_crate_loot WHERE commander_id = $1', [commanderId]);   // NEU 08.11.2026 (§58)
             await client.query('DELETE FROM plunder_loot WHERE commander_id = $1', [commanderId]);      // NEU 05.12.2026 (§71)
             await client.query('DELETE FROM plunder_buyback WHERE commander_id = $1', [commanderId]);   // NEU 05.12.2026 (§71)
+            await client.query('DELETE FROM shop_deliveries WHERE commander_id = $1', [commanderId]);   // NEU 01.01.2027 (§77)
             await client.query('DELETE FROM scrap_rank WHERE commander_id = $1', [commanderId]);   // NEU 12.12.2026 (§73)
             await client.query('DELETE FROM scrap_shop_buys WHERE commander_id = $1', [commanderId]);   // NEU 19.12.2026
             await client.query('DELETE FROM scrap_exchange WHERE commander_id = $1', [commanderId]);   // NEU 20.12.2026 (§75)
@@ -12796,27 +12888,35 @@ const MARKET_KINDS = {
     ship:     { indices: [1, 3],          minAmount: 1,   maxAmount: 1000000,    field: 'ships',      length: 6 },
     // NEU 08.11.2026: handelbare KISTEN (liegen im Inventar, nicht auf dem Planeten). crate_res: Kleine Kiste Ress01-05 (Index 0-4);
     // crate_ship: Schiffskiste, Index 0-3 = Warship01-04, 11 = Container (Ship01), 13 = Kolonisationsschiff (Ship03). Gehandelt wird nur die handelbare Variante (_t).
-    crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true },   // bleiben handelbar (Altan 27.12.2026: Kisten muss man sich besorgen)
-    crate_ship: { indices: [0, 1, 2, 3, 11, 13],   minAmount: 1, maxAmount: 1000000, inventory: true },
-    // NEU 06.12.2026 (§71): PLUNDER aus dem Inventar (ortlos). Index 0-4 = allgemeine Sorten, 10-17 = Clan-Sorten (Waffenkiste/Siegel je Sektor 1-4), siehe PLUNDER_ITEMS[].market.
+    // 01.01.2027 (Altan): Kisten sind nicht mehr zwischen Spielern handelbar (hebt die Entscheidung vom 27.12.2026 auf); alte Angebote gehen zurueck
+    crate_res:  { indices: [0, 1, 2, 3, 4],        minAmount: 1, maxAmount: 1000000, inventory: true, closed: true },
+    crate_ship: { indices: [0, 1, 2, 3, 11, 13],   minAmount: 1, maxAmount: 1000000, inventory: true, closed: true },
+    // NEU 01.01.2027 (Altan): WRACKTEILE (§69), Index = Kriegsschiff 0-3. Sie liegen je Kolonie in wreck_stock, nicht im Planeten und nicht im Inventar.
+    wreck:      { indices: [0, 1, 2, 3],           minAmount: 1, maxAmount: 1000000, wreck: true },
+    // NEU 06.12.2026 (§71): PLUNDER (im Spiel: "Gegenstände") aus dem Inventar (ortlos). Index 0-4 = allgemeine Sorten, 10-17 = Waffenkiste/Siegel je Gilde, ab 20 = Schrott je Gilde, siehe PLUNDER_ITEMS[].market.
     // Preisband 100-400 % des Haendlerpreises (PLUNDER.band), nur bei eingeschaltetem Schalter PLUNDER.
-    plunder:    { indices: [0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17], minAmount: 1, maxAmount: 1000000, inventory: true, plunder: true }
+    plunder:    { get indices() { return Object.keys(PLUNDER_ITEMS).map(id => PLUNDER_ITEMS[id].market); } /* erst beim Zugriff: PLUNDER_ITEMS steht weiter unten */, minAmount: 1, maxAmount: 1000000, inventory: true, plunder: true }
 };
 
 // 27.12.2026 (Altan): Arten, die nicht mehr angeboten und gekauft werden koennen (Rueckgabe und Lieferung alter Angebote laufen weiter)
 function marketClosedKinds() { return Object.keys(MARKET_KINDS).filter(k => MARKET_KINDS[k].closed); }
 function marketKindClosed(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].closed); }
-const MARKET_CLOSED_TEXT = 'Ressourcen können nicht mehr zwischen Commandern gehandelt werden. Verkaufe stattdessen Schiffe oder Kisten.';   // LOCALIZE
+const MARKET_CLOSED_TEXT = 'Das kann nicht zwischen Commandern gehandelt werden. Handelbar sind Schiffe, Wrackteile und Gegenstände.';   // LOCALIZE
 
 function marketIsCrate(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].inventory); }
+function marketIsWreck(kind) { return !!(MARKET_KINDS[kind] && MARKET_KINDS[kind].wreck); }
+function marketOffPlanet(kind) { return marketIsCrate(kind) || marketIsWreck(kind); }   // liegt nicht in den Planetendaten
+// Wert und Preisband der Wrackteile: 10 Teile = 1 Schiff (so viele kostet die Reparatur), also 1 Teil = ein Zehntel des Schiffs; verkauft wird ab dem halben Wert,
+// weil die Reparatur noch Zeit und eine Werft kostet
+const MARKET_WRECK_BAND = { minPercent: 50, maxPercent: 200 };
 // Plunder: Markt-Index -> Inventar-Kennung (z. B. 0 -> plunder_c1, 12 -> plunder_s2_w)
 function marketPlunderItemId(index) {
     for (const id of Object.keys(PLUNDER_ITEMS)) if (PLUNDER_ITEMS[id].market === index) return id;
     return null;
 }
-// Preisband je Art: Plunder 100-400 %, alles andere 100-200 %
-function marketBandMin(kind) { return kind === 'plunder' ? PLUNDER.band.minPercent : MARKET_BAND_MIN_PERCENT; }
-function marketBandMax(kind) { return kind === 'plunder' ? PLUNDER.band.maxPercent : MARKET_BAND_MAX_PERCENT; }
+// Preisband je Art: Gegenstaende 100-400 %, Wrackteile 50-200 %, alles andere 100-200 %
+function marketBandMin(kind) { return kind === 'plunder' ? PLUNDER.band.minPercent : kind === 'wreck' ? MARKET_WRECK_BAND.minPercent : MARKET_BAND_MIN_PERCENT; }
+function marketBandMax(kind) { return kind === 'plunder' ? PLUNDER.band.maxPercent : kind === 'wreck' ? MARKET_WRECK_BAND.maxPercent : MARKET_BAND_MAX_PERCENT; }
 // Inventar-Schluessel der handelbaren Kiste zu einem Marktartikel
 function marketCrateItemId(kind, index) {
     if (kind === 'plunder') return marketPlunderItemId(index);
@@ -12833,6 +12933,7 @@ function marketItemValid(kind, index) {
 function marketValuePerUnit(kind, index) {
     if (kind === 'resource') return MARKET_VALUE_WEIGHT[index] || 0;
     if (kind === 'crate_res') return (INVENTORY_CRATE_AMOUNTS[index] || 0) * (MARKET_VALUE_WEIGHT[index] || 0);   // Inhalt der Kiste x Wertgewicht
+    if (kind === 'wreck') return marketValuePerUnit('warship', index) / WRECK.repairCost;
     if (kind === 'crate_ship') return marketValuePerUnit(index < 10 ? 'warship' : 'ship', index < 10 ? index : index - 10);
     if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].value * MARKET_VALUE_WEIGHT[4] : 0; }   // Haendlerpreis in ICC x ICC-Gewicht: 100 % = der Haendlerpreis in ICC
     const costs = MARKET_SHIP_COSTS[kind] && MARKET_SHIP_COSTS[kind][index];
@@ -12845,8 +12946,9 @@ function marketValuePerUnit(kind, index) {
 function marketItemName(kind, index) {
     if (kind === 'resource') return MARKET_RESOURCE_NAMES[index] || ('Ress' + (index + 1));
     if (kind === 'crate_res') return 'Kleine Kiste: ' + (MARKET_RESOURCE_NAMES[index] || ('Ress' + (index + 1)));
+    if (kind === 'wreck') return wreckName(index);
     if (kind === 'crate_ship') return 'Schiffskiste: ' + marketItemName(index < 10 ? 'warship' : 'ship', index < 10 ? index : index - 10);
-    if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].name : ('Plunder ' + index); }
+    if (kind === 'plunder') { const id = marketPlunderItemId(index); return id ? PLUNDER_ITEMS[id].name : ('Gegenstand ' + index); }
     return (MARKET_SHIP_NAMES[kind] && MARKET_SHIP_NAMES[kind][index]) || (kind + index);
 }
 
@@ -12869,7 +12971,7 @@ function marketPriceBounds(kind, index, amount, priceResource) {
 const MARKET_DELIVERY_BASE_HOURS       = 3;
 const MARKET_DELIVERY_PER_SECTOR_HOURS = 2;
 const MARKET_DELIVERY_GALAXY_SECTORS   = 5;
-const MARKET_DELIVERY_KINDS            = ['resource', 'warship', 'ship', 'crate_res', 'crate_ship', 'plunder'];
+const MARKET_DELIVERY_KINDS            = ['resource', 'warship', 'ship', 'crate_res', 'crate_ship', 'plunder', 'wreck'];
 
 function marketCoordParts(coord) {
     const m = /^(\d+):(\d+):(\d+):(\d+)$/.exec(String(coord || ''));
@@ -12980,6 +13082,13 @@ async function marketInventoryAdd(playFabId, kind, index, amount, coord) {   // 
     const inv = crateNormalize(await inventoryLoad(playFabId)), id = marketCrateItemId(kind, index);
     crateAddAt(inv, id, coord, amount);
     await inventorySave(playFabId, inv);
+}
+// NEU 01.01.2027: Ware ohne Platz in den Planetendaten zurueckgeben oder ausliefern (Kisten/Gegenstaende -> Inventar, Wrackteile -> Lager der Kolonie)
+async function marketStoreAdd(who, kind, index, amount, coord) {
+    if (!marketIsWreck(kind)) return await marketInventoryAdd(who.playFabId, kind, index, amount, coord);
+    if (!coord) throw new Error('Keine Kolonie für die Wrackteile');
+    const parts = wreckZero(); parts[index] = amount;
+    await wreckStockAdd(pool, who.commanderId, coord, parts);
 }
 async function marketInventoryRemove(playFabId, kind, index, amount, coord, home) {   // coord/home (NEU §65): Kisten nur von dem Planeten, auf dem sie liegen
     const inv = crateNormalize(await inventoryLoad(playFabId)), id = marketCrateItemId(kind, index);
@@ -13115,7 +13224,10 @@ app.get('/market/offers', async (req, res) => {
             if (Number.isInteger(index) && index >= 0) { params.push(index); where += ` AND resource_index = $${params.length}`; }
         } else if (kindParam === 'ship') {
             where += ` AND item_kind IN ('warship', 'ship')`;
-        } else if (kindParam === 'crate_res' || kindParam === 'crate_ship' || kindParam === 'plunder') {   // NEU 08.11.2026: Kisten-Gruppen im Reiter Kaufen; 06.12.2026: Plunder
+        } else if (kindParam === 'plunder' && PLUNDER_RARITIES.includes(req.query.rarity)) {   // NEU 01.01.2027: Schrott / Handelsware / Selten
+            params.push(Object.keys(PLUNDER_ITEMS).filter(id => PLUNDER_ITEMS[id].rarity === req.query.rarity).map(id => PLUNDER_ITEMS[id].market));
+            where += ` AND item_kind = 'plunder' AND resource_index = ANY($${params.length}::int[])`;
+        } else if (kindParam === 'plunder' || kindParam === 'wreck') {   // NEU 08.11.2026: Kisten-Gruppen im Reiter Kaufen; 06.12.2026: Plunder
             where += ` AND item_kind = '${kindParam}'`;
             if (Number.isInteger(index) && index >= 0) { params.push(index); where += ` AND resource_index = $${params.length}`; }
         }
@@ -13123,6 +13235,9 @@ app.get('/market/offers', async (req, res) => {
         if (!(String(req.query.aware || '') === '1')) where += ` AND item_kind NOT IN ('crate_res', 'crate_ship')`;
         // NEU 06.12.2026 (§71): Plunder nur bei eingeschaltetem Schalter UND nur fuer Clients, die ihn kennen (plunderAware=1)
         if (!plunderEnabled() || String(req.query.plunderAware || '') !== '1') where += ` AND item_kind <> 'plunder'`;
+        // NEU 01.01.2027: Wrackteile und der Schrott der Gilden (Index ab 20) nur fuer Clients, die sie kennen
+        if (!wreckEnabled() || String(req.query.wreckAware || '') !== '1') where += ` AND item_kind <> 'wreck'`;
+        if (String(req.query.wreckAware || '') !== '1') where += ` AND NOT (item_kind = 'plunder' AND resource_index >= 20)`;
         if (Number.isInteger(exclude) && exclude > 0) {
             params.push(exclude);
             where += ` AND seller_commander_id <> $${params.length}`;
@@ -13191,10 +13306,10 @@ app.get('/market/mine', async (req, res) => {
         const plunderVisible = plunderEnabled() && String(req.query.plunderAware || '') === '1';   // NEU 06.12.2026 (§71)
         for (const kind of Object.keys(MARKET_KINDS)) {
             const def = MARKET_KINDS[kind];
-            if (def.closed || (def.plunder && !plunderVisible)) continue;
+            if (def.closed || (def.plunder && !plunderVisible) || (def.wreck && !(wreckEnabled() && String(req.query.wreckAware || '') === '1'))) continue;
             for (const idx of def.indices) {
                 const row = { kind, index: idx, valuePerUnit: marketValuePerUnit(kind, idx), minAmount: def.minAmount, maxAmount: def.maxAmount };
-                if (def.plunder) { row.bandMinPercent = marketBandMin(kind); row.bandMaxPercent = marketBandMax(kind); }
+                if (def.plunder || def.wreck) { row.bandMinPercent = marketBandMin(kind); row.bandMaxPercent = marketBandMax(kind); }
                 items.push(row);
             }
         }
@@ -13250,7 +13365,7 @@ app.post('/market/create', async (req, res) => {
     if (!coord) return marketFail(res, 400, 'Ungültige Kolonie.');
     if (marketKindClosed(kind)) return marketFail(res, 400, MARKET_CLOSED_TEXT);
     if (!marketItemValid(kind, index)) return marketFail(res, 400, 'Diese Ware kann nicht gehandelt werden.');
-    if (kind === 'plunder' && !plunderEnabled()) return marketFail(res, 400, 'Plunder kann gerade nicht gehandelt werden.');   // LOCALIZE (§71)
+    if ((kind === 'plunder' && !plunderEnabled()) || (kind === 'wreck' && !wreckEnabled())) return marketFail(res, 400, 'Diese Ware kann gerade nicht gehandelt werden.');   // LOCALIZE
     if (!(priceResource >= 0 && priceResource <= 4)) return marketFail(res, 400, 'Als Gegenleistung sind nur Energie, H2, Metalle, Werkzeuge und ICC erlaubt.');
     if (kind === 'resource' && priceResource === index)
         return marketFail(res, 400, `${marketItemName('resource', index)} kann nicht gegen ${marketItemName('resource', index)} getauscht werden.`);
@@ -13264,6 +13379,7 @@ app.post('/market/create', async (req, res) => {
 
     try {
         await crateShipmentsSettleSafe(who.playFabId, who.commanderId);   // NEU 02.12.2026 (§65 Schritt 2): angekommene Kisten sind verkaufbar
+        if (marketIsWreck(kind)) await wreckShipmentsSettleSafe(who.commanderId);
         const outcome = await withMarketLock(who.playFabId, async () => {
             const active = await pool.query(
                 `SELECT COUNT(*)::int AS n FROM market_offers
@@ -13282,7 +13398,10 @@ app.post('/market/create', async (req, res) => {
             if (isCrate) {
                 // Kisten kommen aus dem Inventar - NUR handelbare (_t); Geschenk-Kisten (ohne _t) sind nie im Handel
                 if (!(await marketInventoryRemove(who.playFabId, kind, index, amount, crateEnforce() ? coord : '', await crateHomeFor(commander))))
-                    return { status: 400, body: { success: false, error: kind === 'plunder' ? 'Nicht genug von diesem Plunder im Inventar.' : 'Nicht genug handelbare Kisten auf dieser Kolonie.' } };   // LOCALIZE
+                    return { status: 400, body: { success: false, error: kind === 'plunder' ? 'Nicht genug von diesem Gegenstand im Inventar.' : 'Nicht genug handelbare Kisten auf dieser Kolonie.' } };   // LOCALIZE
+            } else if (marketIsWreck(kind)) {   // NEU 01.01.2027: aus dem Lager dieser Kolonie
+                const took = await pool.query('UPDATE wreck_stock SET count = count - $4 WHERE commander_id = $1 AND coord = $2 AND part_index = $3 AND count >= $4 RETURNING count', [who.commanderId, coord, index, amount]);
+                if (took.rows.length === 0) return { status: 400, body: { success: false, error: 'Nicht genug Wrackteile auf dieser Kolonie.' } };   // LOCALIZE
             } else {
             if (marketHave(planet, kind, index) < amount)
                 return { status: 400, body: { success: false, error: 'Nicht genug Vorrat auf diesem Planeten.' } };
@@ -13308,7 +13427,7 @@ app.post('/market/create', async (req, res) => {
             } catch (insertError) {
                 console.error('[Handel] create: Angebot anlegen fehlgeschlagen, buche Ware zurueck:', insertError.message);
                 try {
-                    if (isCrate) await marketInventoryAdd(who.playFabId, kind, index, amount, coord);
+                    if (marketOffPlanet(kind)) await marketStoreAdd(who, kind, index, amount, coord);
                     else { marketAdd(planet, kind, index, amount); await marketSaveEntries(who.playFabId, { [marketPlanetKey(coord)]: planet }); }
                 } catch (refundError) {
                     console.error('[Handel] create: RUECKBUCHUNG FEHLGESCHLAGEN (Commander ' + who.commanderId + ', ' + amount + 'x ' + kind + ' ' + index + '):', refundError.message);
@@ -13451,10 +13570,11 @@ app.post('/market/cancel', async (req, res) => {
             try {
                 const player = await marketLoadPlayer(who.playFabId, []);
                 if (!player) { await revert(); return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } }; }
-                if (marketIsCrate(offer.item_kind)) {   // NEU 08.11.2026: Kisten gehen zurueck ins Inventar
-                    await marketInventoryAdd(who.playFabId, offer.item_kind, offer.resource_index, offer.amount, marketReturnCoord(player.commander, offer.seller_coord));
-                    console.log(`[Handel] Angebot ${offerId} von Commander ${who.commanderId} zurueckgezogen (Kisten)`);
-                    return { status: 200, body: { success: true, offerId, returned: { coord: '', kind: offer.item_kind, itemIndex: offer.resource_index, amount: offer.amount, inventory: true } } };
+                if (marketOffPlanet(offer.item_kind)) {   // NEU 08.11.2026: Kisten gehen zurueck ins Inventar; 01.01.2027: Wrackteile ins Lager
+                    const back = marketReturnCoord(player.commander, offer.seller_coord), inventory = marketIsCrate(offer.item_kind);
+                    await marketStoreAdd(who, offer.item_kind, offer.resource_index, offer.amount, back);
+                    console.log(`[Handel] Angebot ${offerId} von Commander ${who.commanderId} zurueckgezogen (${offer.item_kind})`);
+                    return { status: 200, body: { success: true, offerId, returned: { coord: inventory ? '' : back, kind: offer.item_kind, itemIndex: offer.resource_index, amount: offer.amount, inventory } } };
                 }
                 const returnCoord = marketReturnCoord(player.commander, offer.seller_coord);
                 if (!returnCoord) { await revert(); return { status: 400, body: { success: false, error: 'Keine Kolonie für die Rückgabe gefunden.' } }; }
@@ -13502,8 +13622,8 @@ app.post('/market/deliver', async (req, res) => {
             try {
                 const player = await marketLoadPlayer(who.playFabId, []);
                 if (!player) { await revert(); return { status: 404, body: { success: false, error: 'Commander nicht gefunden.' } }; }
-                const crateRows = rows.rows.filter(r => marketIsCrate(r.item_kind));   // NEU 08.11.2026: Kisten gehen ins Inventar (zweiter Schritt unten)
-                const planetRows = rows.rows.filter(r => !marketIsCrate(r.item_kind));
+                const crateRows = rows.rows.filter(r => marketOffPlanet(r.item_kind));   // NEU 08.11.2026: Kisten gehen ins Inventar (zweiter Schritt unten)
+                const planetRows = rows.rows.filter(r => !marketOffPlanet(r.item_kind));
                 const targets = new Map();   // id -> Zielplanet
                 for (const r of planetRows) {
                     const coord = marketReturnCoord(player.commander, r.buyer_coord);
@@ -13523,8 +13643,9 @@ app.post('/market/deliver', async (req, res) => {
                 // Kisten: eigener Schritt mit eigener Rueckgabe - die Planeten sind schon gebucht und duerfen bei einem Inventar-Fehler NICHT noch einmal gebucht werden
                 for (const r of crateRows) {
                     try {
-                        await marketInventoryAdd(who.playFabId, r.item_kind, r.resource_index, r.amount, marketReturnCoord(player.commander, r.buyer_coord));
-                        out.push({ id: r.id, coord: '', inventory: true, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, sellerName: r.seller_name });
+                        const coord = marketReturnCoord(player.commander, r.buyer_coord), inventory = marketIsCrate(r.item_kind);
+                        await marketStoreAdd(who, r.item_kind, r.resource_index, r.amount, coord);
+                        out.push({ id: r.id, coord: inventory ? '' : coord, inventory, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount, sellerName: r.seller_name });
                     } catch (crateError) {
                         console.error('[Handel] deliver: Kisten-Gutschrift fehlgeschlagen (Angebot ' + r.id + '), bleibt offen:', crateError.message);
                         try { await pool.query('UPDATE market_offers SET delivered = false WHERE id = ANY($1::int[])', [[r.id]]); } catch (e2) { console.error('[Handel] deliver: FREIGABE FEHLGESCHLAGEN:', e2.message); }
@@ -13587,7 +13708,7 @@ app.post('/market/claim', async (req, res) => {
                 const adds = new Map(); // coord -> [ { kind, itemIndex, amount, isPayout } ]
                 const crateReturns = [];   // NEU 08.11.2026: abgelaufene Kisten gehen ins Inventar
                 for (const r of rows.rows) {
-                    if (r.status === 'expired' && marketIsCrate(r.item_kind)) { crateReturns.push(r); continue; }
+                    if (r.status === 'expired' && marketOffPlanet(r.item_kind)) { crateReturns.push(r); continue; }
                     const coord = marketReturnCoord(commander, r.seller_coord);
                     if (!coord) { await revert(); return { status: 400, body: { success: false, error: 'Keine Kolonie für die Rückgabe gefunden.' } }; }
                     if (!adds.has(coord)) adds.set(coord, []);
@@ -13620,8 +13741,9 @@ app.post('/market/claim', async (req, res) => {
                 if (Object.keys(entries).length > 0) await marketSaveEntries(who.playFabId, entries);
                 for (const r of crateReturns) {   // eigener Schritt: schlaegt er fehl, bleibt NUR dieses Angebot offen (die Planeten sind schon gebucht)
                     try {
-                        await marketInventoryAdd(who.playFabId, r.item_kind, r.resource_index, r.amount, marketReturnCoord(commander, r.seller_coord));
-                        returnsOut.push({ coord: '', inventory: true, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount });
+                        const coord = marketReturnCoord(commander, r.seller_coord), inventory = marketIsCrate(r.item_kind);
+                        await marketStoreAdd(who, r.item_kind, r.resource_index, r.amount, coord);
+                        returnsOut.push({ coord: inventory ? '' : coord, inventory, kind: r.item_kind, itemIndex: r.resource_index, amount: r.amount });
                     } catch (crateError) {
                         console.error('[Handel] claim: Kisten-Rueckgabe fehlgeschlagen (Angebot ' + r.id + '), bleibt offen:', crateError.message);
                         try { await pool.query(`UPDATE market_offers SET settled = false, settled_at = NULL, status = 'active' WHERE id = ANY($1::int[])`, [[r.id]]); } catch (e2) { console.error('[Handel] claim: FREIGABE FEHLGESCHLAGEN:', e2.message); }
@@ -13964,21 +14086,26 @@ const PLUNDER = {
         { sector: 3, clan: 'Nebelwölfe',  weapon: 'Waffenkiste der Nebelwölfe',  emblem: 'Siegel der Nebelwölfe' },
         { sector: 4, clan: 'Eisenbrut',   weapon: 'Waffenkiste der Eisenbrut',   emblem: 'Eisenorden der Eisenbrut' }
     ],
-    clanWeapon: { value: 175, rarity: 'gruen', chance: 0.25 },
-    clanEmblem: { value: 200, rarity: 'blau',  chance: 0.10 },
+    clanWeapon: { value: 175, rarity: 'weiss', chance: 0.25 },
+    clanEmblem: { value: 200, rarity: 'gruen', chance: 0.10 },
+    bossEmblems: { min: 1, max: 2 },
     rollsByStage: [1, 1, 1, 2, 2, 2, 3, 3],
     commonChancePerRoll: 0.60,
     dailyMaxPieces: 30,
     buybackMinutes: 30
 };
 // PLUNDER-KATALOG-ENDE
+// Seltenheit = Unterkategorie (Altan 01.01.2027, Farben wie in World of Warcraft): grau = Schrott, weiss = Handelsware, gruen = Selten. Spaeter kommen blau, lila und orange dazu.
+const PLUNDER_RARITIES = ['grau', 'weiss', 'gruen', 'blau', 'lila', 'orange'];
 function plunderEnabled() { return String(process.env.PLUNDER || 'off').toLowerCase() === 'on'; }
-// Alle Sorten: id -> { id, name, value, rarity, market, kind: 'common' | 'clan', sector?, weight?, chance? }. market = Markt-Index (0-4 allgemein, 10 + (Sektor-1)*2 (+1 Siegel) je Clan)
+// Alle Sorten: id -> { id, name, value, rarity, market, kind: 'common' | 'clan', sector?, weight?, chance? }. market = Markt-Index (0-4 allgemein, 10 + (Sektor-1)*2 (+1 Siegel) je Clan, 20 + (Sektor-1)*5 + Sorte = Schrott je Clan)
 const PLUNDER_ITEMS = (() => {
     const out = {};
     PLUNDER.common.forEach((c, i) => { out[c.id] = Object.assign({ market: i, kind: 'common' }, c); });
     PLUNDER.clans.forEach(cl => {
         const base = 10 + (cl.sector - 1) * 2;
+        // NEU 01.01.2027 (Altan): den Schrott gibt es je Gilde in eigener Ausfuehrung (gleicher Wert, eigenes Bild)
+        PLUNDER.common.forEach((c, i) => { const id = 'plunder_s' + cl.sector + '_c' + (i + 1); out[id] = { id, name: c.name + ' der ' + cl.clan, value: c.value, rarity: c.rarity, market: 20 + (cl.sector - 1) * 5 + i, kind: 'common', sector: cl.sector, clan: cl.clan }; });
         out['plunder_s' + cl.sector + '_w'] = { id: 'plunder_s' + cl.sector + '_w', name: cl.weapon, value: PLUNDER.clanWeapon.value, rarity: PLUNDER.clanWeapon.rarity, chance: PLUNDER.clanWeapon.chance, market: base,     kind: 'clan', sector: cl.sector, clan: cl.clan };
         out['plunder_s' + cl.sector + '_e'] = { id: 'plunder_s' + cl.sector + '_e', name: cl.emblem, value: PLUNDER.clanEmblem.value, rarity: PLUNDER.clanEmblem.rarity, chance: PLUNDER.clanEmblem.chance, market: base + 1, kind: 'clan', sector: cl.sector, clan: cl.clan };
     });
@@ -14144,11 +14271,12 @@ async function shopPackLower(playFabId, stepsDown) {
     await pool.query('INSERT INTO shop_pack_sales (playfab_id, line, step, week_key, price_vc) VALUES ($1, $2, $3, $4, $5)', [playFabId, SHOP_PACK_DOWN, stepsDown, shopWeekKey(), 0]);
 }
 
-async function shopPacksFor(caller, now) {
+// allSteps (01.01.2027, Altan): je Reihe auch die kleineren Stufen, von (01) bis zur hoechsten verfuegbaren. Ohne den Hinweis (Spielversion vor dem 01.01.2027) nur die hoechste.
+async function shopPacksFor(caller, now, allSteps) {
     if (isAdminCaller(caller)) return Object.values(SHOP_PACK_ITEMS);
     const state = await shopPackState(caller && caller.playFabId, now);
     const list = [Object.assign({}, SHOP_PACK_ITEMS['sp_woche_' + state.weekly], { locked_seconds: state.weeklyLocked ? shopSecondsToNextWeek(now) : 0 })];
-    for (const line of Object.keys(state.steps)) if (state.steps[line] > 0) list.push(SHOP_PACK_ITEMS['sp_' + line + '_' + state.steps[line]]);
+    for (const line of Object.keys(state.steps)) for (let step = allSteps ? 1 : Math.max(1, state.steps[line]); step <= state.steps[line]; step++) list.push(SHOP_PACK_ITEMS['sp_' + line + '_' + step]);
     return list;
 }
 
@@ -14161,9 +14289,8 @@ async function shopPackProblem(caller, pack, quantity) {
         if (state.weeklyLocked) return 'Dein Wochenangebot hast du schon gekauft. Das nächste gibt es ab Montag.';
         return pack.pack_step === state.weekly ? null : 'Dieses Angebot ist gerade nicht verfügbar.';
     }
-    const step = state.steps[pack.pack_line];
-    if (pack.pack_step === step) return null;
-    return pack.pack_step < step ? 'Dieses Paket gibt es nur einmal. Öffne den Shop neu, dann siehst du das nächste.' : 'Dieses Paket ist für dich noch nicht verfügbar.';
+    // 01.01.2027 (Altan): auch alle kleineren Stufen bleiben kaufbar. Die hoechste erreichte Stufe sinkt dadurch nicht (shopPackState nimmt das Maximum).
+    return pack.pack_step <= state.steps[pack.pack_line] ? null : 'Dieses Paket ist für dich noch nicht verfügbar.';
 }
 
 async function shopPackRemember(playFabId, pack) {
@@ -14856,42 +14983,42 @@ app.get('/debris/list', async (req, res) => {
 // #####################################################################
 // §69  WRACKTEILE (NEU 03.12.2026; Altan: "Reparaturen starten NICHT automatisch", Wrackteile statt Sofort-/Auto-Reparatur)
 //      Schalter WRECKPARTS=on (Render-Variable, Standard AUS = alles wie bisher: Wrackfeld mit Rohstoffen §67 bzw. Auto-Reparatur §66).
-//      - Aus JEDEM gefallenen Kriegsschiff-Paar (Mensch und Piraten) entsteht 1 Wrackteil des Schiffstyps (Warship01-04; hoehere Indizes = "Unbekannt").
+//      - Aus JEDEM gefallenen Kriegsschiff-Paar (Mensch und Piraten) entsteht 1 Wrackteil des Schiffstyps (nur Warship01-04).
 //      - Verteilung nach einem Kampf (REGEL 23.12.2026, Altan): JEDER (Angreifer, Helfer, stationierter Gast, Planetenbesitzer) nimmt die Wrackteile seiner EIGENEN Verluste mit, soweit seine
 //        UEBERLEBENDEN Containerschiffe Platz haben. Ohne Container kein Abtransport. Was liegen bleibt: 25 % an die Kolonie, der Rest als WRACKFELD am Kampfort (7 Tage).
 //        Wrackteile werden ZUERST geladen, die Beute bekommt den restlichen Laderaum.
-//      - Piraten/NPC: Wer sie schlaegt, bekommt zusaetzlich "Wrackteile: Unbekannt" (je 3 Gefallene eins, max. 20), soweit Laderaum frei ist.
-//      - Laderaum je Wrackteil: Warship01 2.500 / 02 9.000 / 03 30.000 / 04 100.000; Unbekannt 4.000. Wrackteile sind NICHT transportierbar (kein Transport, kein Handel) - nur Bergen.
+//      - "Wrackteile: Unbekannt" gibt es seit 01.01.2027 nicht mehr (Altan). Der fuenfte Platz in den Tabellen (part_index 4, p4) bleibt leer, alte Bestaende zaehlen nirgends mehr.
+//      - Laderaum je Wrackteil: Warship01 2.500 / 02 9.000 / 03 30.000 / 04 100.000. Kein Transport mit Flotten; seit 01.01.2027 im Spielerhandel handelbar (Marktart wreck).
 //      - Bergen (Mission 11): nur Containerschiffe (Ship01/02) zaehlen, ein Wrackteil passt nur, wenn der Gesamt-Laderaum reicht; 5 Min. je EINGESETZTEM Containerschiff,
 //        waehrend dieser Zeit steht die Bergungsflotte sichtbar am Feld (wreck_ops). Kein Vorrecht: wer zuerst kommt, nimmt zuerst. Teile liegen nach dem Rueckflug auf der Abflug-Kolonie.
-//      - Reparatur: POST /repair/start { coord, shipIndex, count } - kostet je Schiff 10 Wrackteile des Typs (Feldreparatur -1 % je Stufe auf den ganzen Auftrag, hoechstens 50 %) oder 25 "Unbekannt" (gemischt moeglich),
+//      - Reparatur: POST /repair/start { coord, shipIndex, count } - kostet je Schiff 10 Wrackteile des Typs (Feldreparatur -1 % je Stufe auf den ganzen Auftrag, hoechstens 50 %),
 //        Werft am Ort mit der Stufe des Schiffs (Warship01 3 / 02 5 / 03 9 / 04 7), Zeitschleife wie §66 (repair_jobs). Erst nach dem Klick beginnt eine Reparatur.
 //      GET /wreck/list: mein Bestand je Kolonie, offene Wrackfelder mit laufenden Bergungen, Konstanten fuer die Anzeige.
 // #####################################################################
 const WRECK = {
-    weights: [2500, 9000, 30000, 100000], unknownWeight: 4000,
+    weights: [2500, 9000, 30000, 100000],
     partsPerLoss: 0.5, colonyShare: 0.25, expiryHours: 168,
     minutesPerShip: 5, salvageShips: [1, 2],
-    repairCost: 10, repairUnknownUnits: 4, repairKnownUnits: 10, repairCutPerLevel: 1, repairCutMax: 50, salvageBonusPerLevel: 0.01, yardReq: [3, 5, 9, 7],
-    npcDropLossesPerPart: 3, npcDropMax: 20, maxList: 200, maxRepairCount: 1000
+    repairCost: 10, repairCutPerLevel: 1, repairCutMax: 50, salvageBonusPerLevel: 0.01, yardReq: [3, 5, 9, 7],
+    maxList: 200, maxRepairCount: 1000
 };
 function wreckEnabled() { return String(process.env.WRECKPARTS || 'off').toLowerCase() === 'on'; }
 const wreckZero = () => [0, 0, 0, 0, 0];
 const wreckSum = a => (a || []).reduce((x, y) => x + (Number(y) || 0), 0);
 const wreckAddArr = (a, b) => a.map((n, i) => (Number(n) || 0) + (Number((b || [])[i]) || 0));
 const wreckSubArr = (a, b) => a.map((n, i) => Math.max(0, (Number(n) || 0) - (Number((b || [])[i]) || 0)));
-function wreckUnit(i) { return i === 4 ? WRECK.unknownWeight : WRECK.weights[i]; }
-function wreckName(i) { return i === 4 ? 'Wrackteile: Unbekannt' : 'Wrackteile: ' + marketItemName('warship', i); }   // LOCALIZE
+function wreckUnit(i) { return WRECK.weights[i] || 0; }
+function wreckName(i) { return 'Wrackteile: ' + marketItemName('warship', i); }   // LOCALIZE
 function wreckWeight(parts) { return (parts || []).reduce((a, n, i) => a + (Math.max(0, Math.floor(Number(n) || 0)) * wreckUnit(i)), 0); }
 function wreckText(parts) { const t = []; (parts || []).forEach((n, i) => { if (n > 0) t.push(n + ' x ' + wreckName(i)); }); return t.join(', '); }
 // Zufallsrundung, damit auch kleine Mengen im Mittel stimmen (rnd 0..1)
 function wreckRound(x, rnd) { const b = Math.floor(x); return b + ((rnd() < x - b) ? 1 : 0); }
-// Verluste je Kriegsschiff-Typ (10 Werte) -> Wrackteile [W01, W02, W03, W04, Unbekannt]
+// Verluste je Kriegsschiff-Typ (10 Werte) -> Wrackteile [W01, W02, W03, W04, 0]
 function wreckPartsFromLosses(lost, rnd) {
     const out = wreckZero();
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 4; i++) {
         const n = Math.max(0, Math.floor(Number((lost || [])[i]) || 0));
-        if (n > 0) out[i < 4 ? i : 4] += wreckRound(n * WRECK.partsPerLoss, rnd);
+        if (n > 0) out[i] += wreckRound(n * WRECK.partsPerLoss, rnd);
     }
     return out;
 }
@@ -14904,7 +15031,7 @@ function wreckSplit(parts, share, rnd) {
 // Was passt in den Laderaum? Schwerste Teile zuerst (die wertvollsten), nur ganze Teile. want = gewuenschte Menge je Sorte.
 function wreckFit(want, capacity) {
     const take = wreckZero(); let left = Math.max(0, Math.floor(Number(capacity) || 0));
-    const order = [0, 1, 2, 3, 4].sort((a, b) => wreckUnit(b) - wreckUnit(a));
+    const order = [0, 1, 2, 3].sort((a, b) => wreckUnit(b) - wreckUnit(a));
     for (const i of order) {
         const have = Math.max(0, Math.floor(Number((want || [])[i]) || 0)); if (have <= 0) continue;
         const n = Math.min(have, Math.floor(left / wreckUnit(i)));
@@ -14940,26 +15067,20 @@ function wreckSalvageBonus(parts, recyclingLevel, rnd) {
     const l = Math.max(0, Math.floor(Number(recyclingLevel) || 0));
     return (parts || []).map(n => wreckRound(Math.max(0, Math.floor(Number(n) || 0)) * l * WRECK.salvageBonusPerLevel, rnd));
 }
-// Abbuchungsplan fuer 'count' Schiffe des Typs idx: erst Teile des Typs, den Rest mit Unbekannt (10 Einheiten = 1 bekanntes, 4 = 1 unbekanntes). null = nicht genug.
+// Abbuchung fuer 'count' Schiffe des Typs idx: so viele Teile dieses Typs. null = nicht genug.
 function wreckRepairPlan(stockParts, idx, count, reparaturLevel) {
     if (!(idx >= 0 && idx < 4) || !(count >= 1)) return null;
-    const needUnits = wreckRepairParts(count, reparaturLevel) * WRECK.repairKnownUnits;
-    const known = Math.max(0, Math.floor(Number((stockParts || [])[idx]) || 0)), unk = Math.max(0, Math.floor(Number((stockParts || [])[4]) || 0));
-    const useKnown = Math.min(known, Math.floor(needUnits / WRECK.repairKnownUnits));
-    const restUnits = needUnits - useKnown * WRECK.repairKnownUnits;
-    const useUnk = Math.ceil(restUnits / WRECK.repairUnknownUnits);
-    if (useUnk > unk) return null;
-    return { useKnown, useUnknown: useUnk };
+    const need = wreckRepairParts(count, reparaturLevel);
+    return need <= (Number((stockParts || [])[idx]) || 0) ? { useKnown: need } : null;
 }
 // Hoechste Anzahl Schiffe, die der Bestand hergibt (fuer die Anzeige)
 function wreckRepairMax(stockParts, idx, reparaturLevel) {
-    const units = (Math.max(0, Number((stockParts || [])[idx]) || 0)) * WRECK.repairKnownUnits + (Math.max(0, Number((stockParts || [])[4]) || 0)) * WRECK.repairUnknownUnits;
-    return Math.floor(Math.floor(units / WRECK.repairKnownUnits) * 100 / (WRECK.repairCost * wreckRepairKeep(reparaturLevel)));
+    return Math.floor(Math.max(0, Number((stockParts || [])[idx]) || 0) * 100 / (WRECK.repairCost * wreckRepairKeep(reparaturLevel)));
 }
 // §69-REINE-RECHNUNG-ENDE
 
 async function wreckStockAdd(q, commanderId, coord, parts) {
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 4; i++) {
         const n = Math.max(0, Math.floor(Number((parts || [])[i]) || 0)); if (n <= 0) continue;
         await q.query('INSERT INTO wreck_stock (commander_id, coord, part_index, count) VALUES ($1, $2, $3, $4) ON CONFLICT (commander_id, coord, part_index) DO UPDATE SET count = wreck_stock.count + EXCLUDED.count',
             [Number(commanderId), String(coord), i, n]);
@@ -15009,7 +15130,7 @@ function wreckOwnShipment(ownerCommander, commanderId, fleet, fromCoord, originC
     return { commanderId: Number(commanderId), shipmentId: String((fleet && fleet.fleetId) || commanderId) + '-W-' + String(reportId), coord, loss, arriveAt: new Date(now.getTime() + sec * 1000) };
 }
 
-// Nach einem Kampf (aus dem Kampfablauf): verteilt die Wrackteile (Kolonie / Abschleppen / Feld / Piraten-Beute) und schreibt sie.
+// Nach einem Kampf (aus dem Kampfablauf): verteilt die Wrackteile (Kolonie / Abschleppen / Feld) und schreibt sie.
 // c = { destCoord, attackerCommanderId, planetOwnerId, carriers, guests, defLoss[10], hostCapacity, npc, expel, attackerWins }
 //   carriers = angreifende Flotten [{ commanderId, leader, power, fleetId, coord, loss[10], capacity, arriveAt }], guests = stationierte Flotten [{ commanderId, shipmentId, coord, loss[10], capacity, arriveAt }]
 // REGEL 23.12.2026 (Altan, "ohne Abschleppwagen kein Abschleppen"): Jeder laedt zuerst die Wrackteile seiner EIGENEN Verluste, soweit seine ueberlebenden CONTAINERSCHIFFE reichen (Besitzer: Container
@@ -15017,26 +15138,19 @@ function wreckOwnShipment(ownerCommander, commanderId, fleet, fromCoord, originC
 // Setzt je carrier used = belegter Laderaum (die Beute bekommt den Rest).
 async function wreckHandleBattle(c, now, rnd) {
     rnd = rnd || Math.random;
-    const out = { colony: wreckZero(), tow: wreckZero(), field: wreckZero(), drop: 0, own: [] };
+    const out = { colony: wreckZero(), tow: wreckZero(), field: wreckZero(), own: [] };
     const carriers = c.carriers || [], guests = c.guests || [];
     const lossSum = list => list.reduce((a, x) => a.map((n, i) => n + (Number((x.loss || [])[i]) || 0)), new Array(10).fill(0));
     let rest = wreckZero();
     if (c.expel) out.colony = wreckAddArr(wreckPartsFromLosses(lossSum(carriers), rnd), wreckPartsFromLosses(c.defLoss, rnd));   // Vertreiben: alles auf den eigenen Planeten
     else {
         rest = wreckAddArr(wreckLoadOwn(carriers, rnd), wreckLoadOwn(guests, rnd));
-        if (!c.npc) {   // Piraten haben kein Lager (sie geben "Unbekannt" ab, s. u.)
+        if (!c.npc) {   // Piraten hinterlassen keine Wrackteile (nur ein besiegter Boss, §70)
             const defParts = wreckPartsFromLosses(c.defLoss, rnd), mine = Number(c.planetOwnerId) >= 1000000 ? wreckFit(defParts, c.hostCapacity).take : wreckZero();
             out.colony = mine;
             rest = wreckAddArr(rest, wreckSubArr(defParts, mine));
             if (Number(c.planetOwnerId) >= 1000000) { const s = wreckSplit(rest, WRECK.colonyShare, rnd); out.colony = wreckAddArr(out.colony, s.part); rest = s.rest; }
         }
-    }
-    const drops = carriers.map(() => 0);
-    if (c.npc && c.attackerWins && !c.expel) {   // §76: Universal-Teile werden wie die Beute geteilt
-        const n = Math.min(WRECK.npcDropMax, Math.ceil(wreckSum(c.defLoss) / WRECK.npcDropLossesPerPart));
-        const room = carriers.map(k => Math.floor(Math.max(0, (Number(k.capacity) || 0) - wreckWeight(k.load)) / WRECK.unknownWeight));
-        jointSplit(n, carriers.map((k, i) => ({ commanderId: k.commanderId, leader: k.leader, power: k.power, room: room[i] }))).forEach((x, i) => { drops[i] = x; });
-        out.drop = drops.reduce((a, b) => a + b, 0);
     }
     out.field = rest;
     if (wreckSum(out.colony) > 0) await wreckStockAdd(pool, c.expel ? c.attackerCommanderId : c.planetOwnerId, c.destCoord, out.colony);
@@ -15044,14 +15158,13 @@ async function wreckHandleBattle(c, now, rnd) {
         const same = out.own.find(x => x.commanderId === Number(o.commanderId) && x.coord === String(o.coord));
         if (same) same.parts = wreckAddArr(same.parts, parts); else out.own.push({ commanderId: Number(o.commanderId), coord: String(o.coord), parts });
     };
-    for (const [i, k] of carriers.entries()) {
-        const load = k.load || wreckZero(), carry = load.slice(); carry[4] += drops[i];
-        k.used = wreckWeight(carry);
-        if (wreckSum(carry) <= 0) continue;
+    for (const k of carriers) {
+        const load = k.load || wreckZero();
+        k.used = wreckWeight(load);
+        if (wreckSum(load) <= 0) continue;
         try {
-            await wreckShipmentAdd(k.fleetId + '-R', k.commanderId, k.coord, carry, k.arriveAt);
-            if (k.leader) out.tow = wreckAddArr(out.tow, load); else if (wreckSum(load) > 0) note(k, load);
-            if (drops[i] > 0) { out.drops = out.drops || []; const d = out.drops.find(x => x.commanderId === Number(k.commanderId)); if (d) d.n += drops[i]; else out.drops.push({ commanderId: Number(k.commanderId), n: drops[i] }); }
+            await wreckShipmentAdd(k.fleetId + '-R', k.commanderId, k.coord, load, k.arriveAt);
+            if (k.leader) out.tow = wreckAddArr(out.tow, load); else note(k, load);
         } catch (e) { console.error('[Wrackteile] Ladung nicht gutgeschrieben:', k.fleetId, e.message); }
     }
     for (const g of guests) {
@@ -15087,7 +15200,7 @@ async function wreckSalvageArrival(playFabId, commander, fleet, now) {
     const home = reason => sendMail(commander, 'Bergung nicht möglich', `Flotte ${fleet.fleetId}: ${reason} Die Flotte kehrt nach ${fleet.originCoord} zurück.`, 1);   // LOCALIZE
     const r = await pool.query('SELECT p0, p1, p2, p3, p4, expires_at FROM wreck_fields WHERE coord = $1', [coord]);
     const fld = r.rows[0];
-    const have = fld ? [fld.p0, fld.p1, fld.p2, fld.p3, fld.p4].map(n => Math.max(0, Number(n) || 0)) : wreckZero();
+    const have = fld ? [fld.p0, fld.p1, fld.p2, fld.p3, 0].map(n => Math.max(0, Number(n) || 0)) : wreckZero();
     if (!fld || new Date(fld.expires_at) <= now || wreckSum(have) <= 0) { await home('Hier liegen keine Wrackteile mehr.'); return back(); }   // LOCALIZE
     const cap = wreckSalvageCapacity(fleet.ships, fleet.ressources);
     const fit = wreckFit(have, cap);
@@ -15122,18 +15235,18 @@ app.get('/wreck/list', async (req, res) => {
         await wreckShipmentsSettleSafe(who.commanderId);
         const sector = /^\d+$/.test(String(req.query.sector || '')) ? Number(req.query.sector) : null;
         const inSector = c => sector === null || Number(String(c).split(':')[1]) === sector;
-        const st = await pool.query('SELECT coord, part_index, count FROM wreck_stock WHERE commander_id = $1 AND count > 0', [who.commanderId]);
+        const st = await pool.query('SELECT coord, part_index, count FROM wreck_stock WHERE commander_id = $1 AND count > 0 AND part_index < 4', [who.commanderId]);
         const stock = {};
-        for (const x of st.rows) { if (!stock[x.coord]) stock[x.coord] = wreckZero(); const i = Number(x.part_index); if (i >= 0 && i < 5) stock[x.coord][i] = Number(x.count); }
-        const f = await pool.query('SELECT coord, p0, p1, p2, p3, p4, expires_at FROM wreck_fields WHERE expires_at > now() AND (p0 + p1 + p2 + p3 + p4) > 0 ORDER BY expires_at LIMIT $1', [WRECK.maxList * 4]);
+        for (const x of st.rows) { if (!stock[x.coord]) stock[x.coord] = wreckZero(); const i = Number(x.part_index); if (i >= 0 && i < 4) stock[x.coord][i] = Number(x.count); }
+        const f = await pool.query('SELECT coord, p0, p1, p2, p3, expires_at FROM wreck_fields WHERE expires_at > now() AND (p0 + p1 + p2 + p3) > 0 ORDER BY expires_at LIMIT $1', [WRECK.maxList * 4]);
         const o = await pool.query('SELECT coord, commander_id, commander_name, ships, ends_at, origin_coord FROM wreck_ops WHERE ends_at > now() ORDER BY ends_at LIMIT 500');
         const ops = o.rows.filter(x => inSector(x.coord)).map(x => ({ coord: x.coord, name: x.commander_name, commanderId: Number(x.commander_id), from: x.origin_coord || '', ships: Number(x.ships), endsAt: new Date(x.ends_at).toISOString(), mine: Number(x.commander_id) === who.commanderId }));
         const sh = await pool.query('SELECT dest_coord, parts, arrive_at FROM wreck_shipments WHERE commander_id = $1 AND settled = false ORDER BY arrive_at', [who.commanderId]);
         res.json({
             success: true, enabled: wreckEnabled(),
-            config: { weights: WRECK.weights, unknownWeight: WRECK.unknownWeight, repairCost: WRECK.repairCost, repairUnknownCost: Math.ceil(WRECK.repairCost * WRECK.repairKnownUnits / WRECK.repairUnknownUnits), yardReq: WRECK.yardReq, minutesPerShip: WRECK.minutesPerShip, expiryHours: WRECK.expiryHours },
+            config: { weights: WRECK.weights, unknownWeight: 4000, repairCost: WRECK.repairCost, repairUnknownCost: 25 /* beide nur noch fuer Clients vor dem naechsten Build */, yardReq: WRECK.yardReq, minutesPerShip: WRECK.minutesPerShip, expiryHours: WRECK.expiryHours },
             stock: Object.keys(stock).map(c => ({ coord: c, parts: stock[c] })),
-            fields: f.rows.filter(x => inSector(x.coord)).slice(0, WRECK.maxList).map(x => ({ coord: x.coord, parts: [x.p0, x.p1, x.p2, x.p3, x.p4].map(Number), expiresAt: new Date(x.expires_at).toISOString() })),
+            fields: f.rows.filter(x => inSector(x.coord)).slice(0, WRECK.maxList).map(x => ({ coord: x.coord, parts: [x.p0, x.p1, x.p2, x.p3, 0].map(Number), expiresAt: new Date(x.expires_at).toISOString() })),
             ops,
             incoming: sh.rows.map(x => ({ coord: x.dest_coord, parts: Array.isArray(x.parts) ? x.parts : JSON.parse(x.parts), arriveAt: new Date(x.arrive_at).toISOString() }))
         });
@@ -15158,7 +15271,7 @@ app.post('/repair/start', async (req, res) => {
             const yard = repairYardLevel(player.planets[coord]), req0 = WRECK.yardReq[idx];
             if (yard < req0) return { status: 400, body: { success: false, code: 'yard', error: 'Dafür braucht die Werft Stufe ' + req0 + ' (hier: ' + yard + ').' } };   // LOCALIZE
             const st = await pool.query('SELECT part_index, count FROM wreck_stock WHERE commander_id = $1 AND coord = $2', [who.commanderId, coord]);
-            const parts = wreckZero(); for (const x of st.rows) { const i = Number(x.part_index); if (i >= 0 && i < 5) parts[i] = Number(x.count); }
+            const parts = wreckZero(); for (const x of st.rows) { const i = Number(x.part_index); if (i >= 0 && i < 4) parts[i] = Number(x.count); }
             const plan = wreckRepairPlan(parts, idx, count, commander.reparatur);
             if (!plan) return { status: 400, body: { success: false, code: 'parts', error: 'Nicht genug Wrackteile auf dieser Kolonie.' } };   // LOCALIZE
             const client = await pool.connect();
@@ -15169,7 +15282,7 @@ app.post('/repair/start', async (req, res) => {
                     const u = await client.query('UPDATE wreck_stock SET count = count - $4 WHERE commander_id = $1 AND coord = $2 AND part_index = $3 AND count >= $4 RETURNING count', [who.commanderId, coord, i, n]);
                     return u.rows.length > 0;
                 };
-                if (!(await pay(idx, plan.useKnown)) || !(await pay(4, plan.useUnknown))) { await client.query('ROLLBACK'); return { status: 409, body: { success: false, code: 'parts', error: 'Nicht genug Wrackteile auf dieser Kolonie.' } }; }   // LOCALIZE
+                if (!(await pay(idx, plan.useKnown))) { await client.query('ROLLBACK'); return { status: 409, body: { success: false, code: 'parts', error: 'Nicht genug Wrackteile auf dieser Kolonie.' } }; }   // LOCALIZE
                 const q = await client.query('SELECT MAX(ready_at) AS e FROM repair_jobs WHERE commander_id = $1 AND coord = $2 AND done = false', [who.commanderId, coord]);
                 const endMs = q.rows[0] && q.rows[0].e ? new Date(q.rows[0].e).getTime() : 0;
                 const picked = new Array(10).fill(0); picked[idx] = count;
@@ -15178,7 +15291,7 @@ app.post('/repair/start', async (req, res) => {
                     await client.query('INSERT INTO repair_jobs (commander_id, coord, ship_index, count, report_id, start_at, ready_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
                         [who.commanderId, coord, j.idx, j.count, 'wreck', new Date(j.startMs), new Date(j.readyMs)]);
                 await client.query('COMMIT');
-                return { status: 200, body: { success: true, coord, shipIndex: idx, count, usedKnown: plan.useKnown, usedUnknown: plan.useUnknown, readyAt: new Date(sched.endMs).toISOString() } };
+                return { status: 200, body: { success: true, coord, shipIndex: idx, count, usedKnown: plan.useKnown, usedUnknown: 0, readyAt: new Date(sched.endMs).toISOString() } };
             } catch (e) { try { await client.query('ROLLBACK'); } catch (e2) { /* weg */ } throw e; }
             finally { client.release(); }
         });
@@ -15460,7 +15573,7 @@ app.post('/inventory/use', async (req, res) => {
     const target   = normalizeRegistryCoord(req.body && req.body.targetCoord);
     const def = INVENTORY_ITEMS[itemId];
     if (!def) return marketFail(res, 404, 'Unbekannter Gegenstand.');
-    if (def.plunder) return marketFail(res, 400, 'Plunder kann man nicht öffnen. Verkaufe ihn beim Schrotthändler oder biete ihn im Handel an.');   // §71 LOCALIZE
+    if (def.plunder) return marketFail(res, 400, 'Diesen Gegenstand kann man nicht öffnen. Verkaufe ihn beim Schrotthändler oder biete ihn im Handel an.');   // §71 LOCALIZE
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > INVENTORY_MAX_USE_QUANTITY)
         return marketFail(res, 400, `Ungültige Anzahl (1 bis ${INVENTORY_MAX_USE_QUANTITY}).`);
     const needsPlanet = inventoryNeedsPlanet(def);
@@ -15566,7 +15679,7 @@ function plunderRoll(stageIdx, sector, factor, room, rnd) {
     const give = id => { if (left > 0) { got[id] = (got[id] || 0) + 1; left--; } };
     const clan = PLUNDER.clans.find(c => c.sector === Number(sector));
     for (let i = 0; i < rolls; i++) {
-        if (rnd() < PLUNDER.commonChancePerRoll * f) give(plunderPickCommon(rnd));
+        if (rnd() < PLUNDER.commonChancePerRoll * f) { const c = plunderPickCommon(rnd); give(clan ? c.replace('plunder_', 'plunder_s' + clan.sector + '_') : c); }
         if (clan) {
             if (rnd() < PLUNDER.clanWeapon.chance * f) give('plunder_s' + clan.sector + '_w');
             if (rnd() < PLUNDER.clanEmblem.chance * f) give('plunder_s' + clan.sector + '_e');
@@ -15578,6 +15691,17 @@ function plunderRoll(stageIdx, sector, factor, room, rnd) {
 // Nur nach gewonnenem Raubzug gegen einen Piratenposten. Bedingungen wie bei der Piraten-Kiste: mindestens 1 Abschuss, graue Ziele geben nichts, Wiederholungsabschlag je Posten.
 async function plunderDecide(commanderId, ctx, kills, rng, opts) {
     if (!plunderEnabled() || !(Number(kills) >= 1) || !ctx) return [];
+    const rnd = typeof rng === 'function' ? rng : Math.random;
+    const out = await plunderDecideNormal(commanderId, ctx, rnd, opts);
+    if (ctx.special !== 'boss') return out;
+    // NEU 01.01.2027 (Altan): ein Piratenboss gibt IMMER 1-2 gruene Gegenstaende, auch bei uebermaechtiger Flotte und ueber die Tagesgrenze hinaus
+    const sector = Number(ctx.base && ctx.base.sector_id), clan = PLUNDER.clans.find(c => c.sector === sector) || PLUNDER.clans[Math.min(PLUNDER.clans.length - 1, Math.floor(rnd() * PLUNDER.clans.length))];
+    const id = 'plunder_s' + clan.sector + '_e', b = PLUNDER.bossEmblems, n = b.min + Math.min(b.max - b.min, Math.floor(rnd() * (b.max - b.min + 1)));
+    const same = out.find(p => p.id === id);
+    if (same) same.qty += n; else out.push({ id, qty: n });
+    return out;
+}
+async function plunderDecideNormal(commanderId, ctx, rnd, opts) {
     const o = opts || {};
     const attackerPower = Number(o.attackerPower) || 0, npcPower = Number(o.npcPower) || 0;
     if (npcPower > 0 && attackerPower >= npcPower * PIRATE_CRATE_GREY_RATIO) return [];
@@ -15585,7 +15709,7 @@ async function plunderDecide(commanderId, ctx, kills, rng, opts) {
     const room = PLUNDER.dailyMaxPieces - used.rows[0].n;
     if (room <= 0) return [];
     const factor = Math.min(1, (Number(ctx.lootFactor) || 0) * (ctx.crateFactor === undefined ? 1 : Number(ctx.crateFactor)));
-    return plunderRoll(ctx.stageIdx, ctx.base && ctx.base.sector_id, factor, room, typeof rng === 'function' ? rng : Math.random);
+    return plunderRoll(ctx.stageIdx, ctx.base && ctx.base.sector_id, factor, room, rnd);
 }
 
 async function plunderRecord(commanderId, returnFleetId, coord, list) {
@@ -20933,7 +21057,6 @@ async function npcRoamEnd(coord, reason, killerId, now) {
                 const start = first && Array.isArray(first.ships) ? first.ships : [];
                 const parts = [0, 0, 0, 0, 0];
                 for (let i = 0; i < 4; i++) parts[i] = Math.max(0, Math.round((Number(start[i]) || 0) * NPC_ROAM.boss.wreckShare));
-                parts[4] = Math.max(0, Math.round(wreckSum(parts) * 0.2));    // dazu ein Teil "Unbekannt"
                 let fieldText = ' (Wrackfelder sind gerade nicht eingeschaltet)';
                 if (wreckEnabled() && wreckSum(parts) > 0) { await wreckFieldAdd(coord, parts, now); fieldText = ` Trümmerfeld bei ${coord}: ${wreckText(parts)}.`; }
                 await npcLogEvent(base.sector_id, 'boss', `${base.name} (${clan.name}) wurde besiegt!${fieldText}`);
