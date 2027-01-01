@@ -6681,10 +6681,11 @@ async function shopDeliverySweep(now) {
 }
 
 // ---- HANDEL WIDERRUFEN (NEU 01.01.2027, Altan) ----
+// Im Spiel heisst das bewusst "Lieferung umkehren lassen" (Altan: "Widerruf" ist ein Rechtsbegriff und steht so nur in den AGB). Intern bleibt es 'widerruf'.
 // Solange die Lieferung noch fliegt, kann der Kaeufer widerrufen: Die Schiffe werden NICHT gutgeschrieben, die VC bleiben abgebucht, und der Support bekommt eine fertige Nachricht.
 // Erst der Support entscheidet, was passiert (VC zurueck, Schiffe doch liefern ...). Die Zeile gilt danach als erledigt (landed_at gesetzt), deshalb bucht weder Client noch Tick sie nach.
 function shopCancelMessage(d) {
-    return ['HANDEL WIDERRUFEN', 'Ich möchte diesen Kauf im Virgo-Shop widerrufen.', '', 'Handelsnummer: ' + d.fleet_id, 'Artikel: ' + (d.title || shopDeliveryText(d)), 'Schiffe: ' + shopDeliveryText(d),
+    return ['LIEFERUNG UMGEKEHRT', 'Ich habe diese Lieferung aus dem Virgo-Shop umkehren lassen.', '', 'Handelsnummer: ' + d.fleet_id, 'Artikel: ' + (d.title || shopDeliveryText(d)), 'Schiffe: ' + shopDeliveryText(d),
         'Preis: ' + marketNum(d.cost_vc) + ' VC', 'Gekauft: ' + formatTimestamp(new Date(d.departed_at)), 'Ankunft wäre gewesen: ' + formatTimestamp(new Date(d.arrive_at)), 'Zielkolonie: ' + d.coord, '',
         'Die Schiffe wurden nicht gutgeschrieben, die VC sind noch abgebucht.'].join('\n');
 }
@@ -6713,7 +6714,7 @@ app.post('/shop/delivery/cancel', async (req, res) => {
     await withPlayerLock(caller.playFabId, async () => {
         const d = (await pool.query(`UPDATE shop_deliveries SET landed_at = now(), cancelled_at = now() WHERE fleet_id = $1 AND playfab_id = $2 AND landed_at IS NULL AND arrive_at > now()
             RETURNING fleet_id, coord, warships, ships, departed_at, arrive_at, title, cost_vc`, [fleetId, caller.playFabId])).rows[0];
-        if (!d) return res.status(409).json({ success: false, error: 'Diese Lieferung ist schon gelandet oder wurde schon widerrufen.' });   // LOCALIZE
+        if (!d) return res.status(409).json({ success: false, error: 'Diese Lieferung ist schon gelandet oder schon umgekehrt.' });   // LOCALIZE
         let commander, ticketId;
         try {
             commander = await stationedLoadCommanderData(caller.playFabId);
@@ -6721,7 +6722,7 @@ app.post('/shop/delivery/cancel', async (req, res) => {
             const text = shopCancelMessage(d);
             ticketId = (await pool.query(`INSERT INTO support_messages (sender_commander_id, sender_name, message, source, verified_sender) VALUES ($1, $2, $3, 'widerruf', true) RETURNING id`,
                 [Number(caller.commanderId), cleanDisplayName(commander.visibleName || ''), text])).rows[0].id;
-            sendSupportEmail(`[VIRGO Support] Handel widerrufen #${ticketId} (#${caller.commanderId})`, text);
+            sendSupportEmail(`[VIRGO Support] Lieferung umgekehrt #${ticketId} (#${caller.commanderId})`, text);
         } catch (e) {   // ohne Support-Anfrage kein Widerruf: die Lieferung fliegt weiter
             await pool.query('UPDATE shop_deliveries SET landed_at = NULL, cancelled_at = NULL WHERE fleet_id = $1', [fleetId]);
             throw e;
@@ -6741,7 +6742,7 @@ app.post('/shop/delivery/cancel', async (req, res) => {
     });
     } catch (error) {
         console.error('[Server] shop/delivery/cancel Fehler:', error.message);
-        res.status(500).json({ success: false, error: 'Der Widerruf hat nicht geklappt. Bitte versuche es gleich noch einmal.' });   // LOCALIZE
+        res.status(500).json({ success: false, error: 'Der Funkspruch kam nicht durch. Bitte versuche es gleich noch einmal.' });   // LOCALIZE
     }
 });
 
@@ -6759,7 +6760,7 @@ app.post('/shop/purchase', async (req, res) => {
     try {
     await withPlayerLock(playFabId, async () => {   // NEU 25.12.2026: gemeinsame Reihenfolge je Spieler (withPlayerLock)
         const ticket = await shopOpenTicket(shopCaller.commanderId);   // 01.01.2027: offene Support-Anfrage sperrt den Shop
-        if (ticket) return res.status(409).json({ success: false, locked: true, error: 'Es ist noch eine Support-Anfrage von dir offen (Ticket ' + ticket.id + '). Sobald sie erledigt ist, kannst du hier wieder einkaufen.' });   // LOCALIZE
+        if (ticket) return res.status(409).json({ success: false, locked: true, error: 'Der Virgo-Shop macht für dich kurz Pause: Unser Support kümmert sich noch um deine Anfrage (Ticket ' + ticket.id + '). Danach geht es hier weiter.' });   // LOCALIZE
         const pack = shopPackItem(itemId);   // 31.12.2026: Schiffspakete stehen im Code (§28), nicht in der Datenbank
         const itemResult = pack ? { rows: [pack] } : await pool.query(
             'SELECT * FROM shop_items WHERE item_id = $1 AND active = true',
@@ -18080,7 +18081,7 @@ function fleetJournalProblems(rows, activeIds, now) {
 const SUPPORT_LOG_MAX = 8000;
 const SUPPORT_LOG_MISSIONS = ['Verlegen', 'Transport', 'Verladen', 'Angriff', 'Kolonisieren', 'Expedition', 'Stationieren', 'Spionage', 'Invasion', 'Zerstörung', 'Rückflug', 'Bergung', 'Belagerung'];
 const SUPPORT_LOG_PROBLEMS = { doppelt: 'DOPPELT VERARBEITET', verschollen: 'NICHT GELANDET', ohne_start: 'GELANDET OHNE START', nach_ende: 'GESTARTET NACH ENDE DES VORGÄNGERS' };
-const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', lieferung: 'Lieferung aus dem Virgo-Shop gestartet', widerruf: 'HANDEL WIDERRUFEN, nicht gutgeschrieben', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
+const SUPPORT_LOG_NOTES = { gesehen: 'gestartet', lieferung: 'Lieferung aus dem Virgo-Shop gestartet', widerruf: 'LIEFERUNG UMGEKEHRT (auf Wunsch des Spielers), nicht gutgeschrieben', aus_belagerung: 'aus Belagerung gestartet', heimflug: 'Heimflug gestartet', terraform_abbruch: 'Heimflug nach Terraform-Abbruch',
     rueckflug: 'Rückflug gestartet', zurueckgerufen: 'zurückgerufen', verlegt: 'verlegt, gelandet', verladen: 'verladen, gelandet', entladen: 'entladen', geliefert: 'geliefert', kampf: 'Kampf',
     verband_heimgeschickt: 'aus dem Angriffsverband heimgeschickt', keine_rueckkehr: 'keine Rückkehr', stationierung_abgewiesen: 'Stationierung abgewiesen', kolonisierung_abgewiesen: 'Kolonisierung abgewiesen', nicht_verfuegbar: 'Mission nicht verfügbar' };
 function fleetJournalSupportTime(d) {
